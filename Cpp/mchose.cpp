@@ -542,8 +542,34 @@ enum OnlineState { ST_UNKNOWN = -1, ST_OFFLINE = 0, ST_ONLINE = 1 };
 static volatile LONG g_online = ST_UNKNOWN;
 static volatile LONG g_pause = 0;
 static volatile LONG g_stop = 0;
+// 另一个版本（C# 版）是否正在运行：1 = 在跑，本程序不会生效
+static volatile LONG g_conflict = 0;
 static HANDLE g_engineThread = NULL;
 static std::wstring g_lastSwitchTo;
+
+// 两个版本抢同一个接收器通道和同一个默认播放设备，所以只允许一个生效。
+// 判断方式只是试探对方那个命名互斥量，不做进程枚举，开销可以忽略。
+#define MUTEX_COMMON L"Global\\MCHOSE-AutoSwitch-Common-v1"
+#define MUTEX_CSHARP L"Global\\MCHOSE-AutoSwitch-Exe-v1"
+#define MUTEX_CPP    L"Global\\MCHOSE-AutoSwitch-Cpp-v1"
+
+static bool OtherVersionRunning()
+{
+    HANDLE h = OpenMutexW(SYNCHRONIZE, FALSE, MUTEX_CSHARP);
+    if (!h) return false;
+    CloseHandle(h);
+    return true;
+}
+
+static void SetRunningMark(const wchar_t* who)
+{
+    HKEY k = NULL;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\MCHOSE-AutoSwitch", 0, NULL,
+        0, KEY_SET_VALUE, NULL, &k, NULL) != ERROR_SUCCESS) return;
+    RegSetValueExW(k, L"RunningVersion", 0, REG_SZ, (const BYTE*)who,
+        (DWORD)((wcslen(who) + 1) * sizeof(wchar_t)));
+    RegCloseKey(k);
+}
 
 #define WM_APP_STATE   (WM_APP + 1)
 #define WM_APP_LOG     (WM_APP + 2)
@@ -1081,6 +1107,26 @@ static void PaintWindow(HWND hwnd, HDC hdcTarget)
             DT_CENTER | DT_SINGLELINE | DT_VCENTER);
     }
 
+    // 双版本冲突：整块盖住「运行状态」卡片，红底红字，一眼能看到
+    if (InterlockedCompareExchange(&g_conflict, 0, 0) != 0)
+    {
+        Graphics gc(mem);
+        gc.SetSmoothingMode(SmoothingModeAntiAlias);
+        DrawRoundRect(gc, rCard1, S(10), RGB(0xFD, 0xEC, 0xEA), RGB(0xE8, 0xA0, 0x97));
+
+        RECT rcT = { S(34), S(28), S(492), S(56) };
+        DrawTextGdi(mem, g_fStatus, RGB(0xC0, 0x39, 0x2B), rcT,
+            L"⚠ 检测到 C# 版同时在运行", DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+
+        RECT rcB = { S(34), S(58), S(492), S(76) };
+        DrawTextGdi(mem, g_fBody, RGB(0xC0, 0x39, 0x2B), rcB,
+            L"本程序（C++ 版）的自动切换不会生效。", DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+
+        RECT rcC = { S(34), S(76), S(492), S(94) };
+        DrawTextGdi(mem, g_fBody, RGB(0xC0, 0x39, 0x2B), rcC,
+            L"请到托盘退出其中一个版本，只保留一个在运行。", DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+    }
+
     BitBlt(hdcTarget, 0, 0, w, h, mem, 0, 0, SRCCOPY);
 
     SelectObject(mem, oldBmp);
@@ -1280,6 +1326,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         RefreshEndpointList(hwnd, false);
         LoadRecentLog();
         SetTimer(hwnd, 1, 500, NULL);
+        SetTimer(hwnd, 2, 3000, NULL);   // 每 3 秒探一次另一个版本是否也在跑
         TrayAdd(hwnd);
         TrayUpdateTip();
         return 0;
@@ -1504,6 +1551,15 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 InvalidateRect(hwnd, NULL, FALSE);
             }
         }
+        if (wp == 2)
+        {
+            LONG now = OtherVersionRunning() ? 1 : 0;
+            if (now != InterlockedCompareExchange(&g_conflict, 0, 0))
+            {
+                InterlockedExchange(&g_conflict, now);
+                InvalidateRect(hwnd, NULL, FALSE);
+            }
+        }
         return 0;
     }
 
@@ -1572,7 +1628,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int)
     }
 
     // 单实例
-    HANDLE mutex = CreateMutexW(NULL, TRUE, L"Global\\MCHOSE-AutoSwitch-Cpp-v1");
+    HANDLE mutex = CreateMutexW(NULL, TRUE, MUTEX_CPP);
     if (mutex && GetLastError() == ERROR_ALREADY_EXISTS)
     {
         std::wstring flag = g_pref.Dir + L"\\show.request";
@@ -1580,6 +1636,23 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int)
         if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
         return 0;
     }
+
+    // 两版共享的互斥量：抢不到说明 C# 版已经在管设备，本版直接退出
+    HANDLE mutexCommon = CreateMutexW(NULL, TRUE, MUTEX_COMMON);
+    if (mutexCommon && GetLastError() == ERROR_ALREADY_EXISTS)
+    {
+        MessageBoxW(NULL,
+            L"检测到另一个版本（C# 版 MCHOSE-AutoSwitch.exe）已经在运行。\n\n"
+            L"两个版本会抢同一个耳机接收器通道，只能有一个生效。\n"
+            L"本程序（C++ 版）现在退出，不会接管设备。\n\n"
+            L"想换用本版本的话，请先在托盘退出另一个版本，再启动本程序。",
+            L"MCHOSE 耳机自动切换", MB_OK | MB_ICONWARNING);
+        return 0;
+    }
+    SetRunningMark(L"C++");
+    // 这两个句柄要一直持有到进程结束，别被当成未使用变量清掉
+    (void)mutex;
+    (void)mutexCommon;
 
     // 首次运行：挑一个默认目标
     if (g_pref.OfflineId.empty())

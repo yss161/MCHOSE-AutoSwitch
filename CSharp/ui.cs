@@ -217,6 +217,10 @@ namespace MchoseAutoSwitch
         private CheckBox _chkPause;
         private NumericUpDown _numPoll;
         private TextBox _txtLog;
+        private CardPanel _cardConflict;
+        private Label _lblConflictTitle;
+        private Label _lblConflictBody;
+        private System.Windows.Forms.Timer _guardTimer;
         private PillButton _btnSave, _btnTest, _btnRefresh, _btnLogDir;
 
         // 字体只建一次并复用：每开一次界面 new 十几个 Font 会不断累积 GDI 句柄
@@ -437,6 +441,35 @@ namespace MchoseAutoSwitch
             UpdateLabels();
             LoadRecentLog();
             CommitIfEmpty();
+
+            // ---------- 双版本冲突提示（盖在「运行状态」卡片上，只有真冲突时才显示） ----------
+            _cardConflict = new CardPanel();
+            _cardConflict.FillColor = Color.FromArgb(0xFD, 0xEC, 0xEA);
+            _cardConflict.BorderColor = Color.FromArgb(0xE8, 0xA0, 0x97);
+            B(_cardConflict, 16, 16, 488, 96);
+            _cardConflict.Visible = false;
+            Controls.Add(_cardConflict);
+
+            _lblConflictTitle = new Label();
+            _lblConflictTitle.Font = F(11f, FontStyle.Bold);
+            _lblConflictTitle.ForeColor = Color.FromArgb(0xC0, 0x39, 0x2B);
+            _lblConflictTitle.BackColor = Color.FromArgb(0xFD, 0xEC, 0xEA);
+            _lblConflictTitle.Text = "⚠ 检测到 C++ 版同时在运行";
+            B(_lblConflictTitle, 20, 14, 450, 26);
+            _cardConflict.Controls.Add(_lblConflictTitle);
+
+            _lblConflictBody = new Label();
+            _lblConflictBody.Font = F(8.5f);
+            _lblConflictBody.ForeColor = Color.FromArgb(0xC0, 0x39, 0x2B);
+            _lblConflictBody.BackColor = Color.FromArgb(0xFD, 0xEC, 0xEA);
+            _lblConflictBody.Text = "本程序（C# 版）的自动切换不会生效。\r\n请到托盘退出其中一个版本，只保留一个在运行。";
+            B(_lblConflictBody, 20, 44, 450, 44);
+            _cardConflict.Controls.Add(_lblConflictBody);
+
+            _guardTimer = new System.Windows.Forms.Timer();
+            _guardTimer.Interval = 3000;
+            _guardTimer.Tick += delegate { UpdateConflict(); };
+            _guardTimer.Start();
         }
 
         protected override void OnShown(EventArgs e)
@@ -454,6 +487,7 @@ namespace MchoseAutoSwitch
             // 先退订，否则每次打开界面都会多挂一份事件
             try
             {
+                if (_guardTimer != null) { _guardTimer.Stop(); _guardTimer.Dispose(); _guardTimer = null; }
                 _engine.OnLog -= OnEngineLog;
                 _engine.OnState -= OnEngineState;
                 _engine.OnSwitched -= OnEngineSwitched;
@@ -462,6 +496,21 @@ namespace MchoseAutoSwitch
             base.OnFormClosed(e);
             // 关闭后把界面占的内存还回去，下次点托盘再重建
             Mem.Trim();
+        }
+
+        private void UpdateConflict()
+        {
+            if (IsDisposed) return;
+            try
+            {
+                bool other = Guard.OtherRunning(true);
+                if (other != _cardConflict.Visible)
+                {
+                    _cardConflict.Visible = other;
+                    if (other) _cardConflict.BringToFront();
+                }
+            }
+            catch { }
         }
 
         private void OnEngineLog(string m) { AppendLog(m); }

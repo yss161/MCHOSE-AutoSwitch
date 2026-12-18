@@ -904,10 +904,58 @@ namespace MchoseAutoSwitch
         }
     }
 
+    // ========================= 双版本互斥 =========================
+    // C# 版和 C++ 版抢同一个 HID 通道和同一个默认播放设备，所以只允许一个生效。
+    // 用命名互斥量做判断：一次内核调用，进程只多 1 个句柄，几乎不占资源。
+    internal static class Guard
+    {
+        public const string MutexCommon = "Global\\MCHOSE-AutoSwitch-Common-v1";
+        public const string MutexCSharp = "Global\\MCHOSE-AutoSwitch-Exe-v1";
+        public const string MutexCpp = "Global\\MCHOSE-AutoSwitch-Cpp-v1";
+
+        private const string RegPath = "Software\\MCHOSE-AutoSwitch";
+        private const string RegValue = "RunningVersion";
+
+        // 试探另一个版本的互斥量是否被占用，不做任何进程枚举
+        public static bool OtherRunning(bool selfIsCSharp)
+        {
+            try
+            {
+                using (Mutex m = Mutex.OpenExisting(selfIsCSharp ? MutexCpp : MutexCSharp)) { return true; }
+            }
+            catch { return false; }
+        }
+
+        public static void SetRunningMark(string who)
+        {
+            try
+            {
+                Microsoft.Win32.RegistryKey k = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(RegPath);
+                if (k != null) { k.SetValue(RegValue, who); k.Close(); }
+            }
+            catch { }
+        }
+
+        public static string GetRunningMark()
+        {
+            try
+            {
+                Microsoft.Win32.RegistryKey k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(RegPath);
+                if (k == null) return "";
+                object v = k.GetValue(RegValue);
+                k.Close();
+                return v == null ? "" : v.ToString();
+            }
+            catch { return ""; }
+        }
+    }
+
     // ========================= 入口 =========================
     internal static class Program
     {
         private static Mutex _mutex;
+        // 共享互斥量必须用静态字段一直持有，否则被 GC 终结就等于放弃防呆
+        private static Mutex _mutexCommon;
 
         [STAThread]
         private static void Main(string[] args)
@@ -950,6 +998,25 @@ namespace MchoseAutoSwitch
                 }
                 return;
             }
+
+            // 再抢两版共享的互斥量：抢不到说明另一个版本已经在管设备了
+            bool createdCommon;
+            _mutexCommon = new Mutex(true, Guard.MutexCommon, out createdCommon);
+            if (!createdCommon)
+            {
+                string who = Guard.GetRunningMark();
+                string other = who == "C++"
+                    ? "C++ 版（MCHOSE-AutoSwitch-Cpp.exe）"
+                    : (who == "C#" ? "C# 版（MCHOSE-AutoSwitch.exe）" : "另一个版本");
+                MessageBox.Show(
+                    "检测到 " + other + " 已经在运行。\n\n"
+                    + "两个版本会抢同一个耳机接收器通道，只能有一个生效。\n"
+                    + "本程序（C# 版）现在退出，不会接管设备。\n\n"
+                    + "想换用本版本的话，请先在托盘退出另一个版本，再启动本程序。",
+                    "MCHOSE 耳机自动切换", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            Guard.SetRunningMark("C#");
 
             Prefs.Init();
 

@@ -1628,6 +1628,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int)
     }
 
     // 单实例
+    SetLastError(0);   // CreateMutexW 新建时不写 last error，必须先清掉再判断
     HANDLE mutex = CreateMutexW(NULL, TRUE, MUTEX_CPP);
     if (mutex && GetLastError() == ERROR_ALREADY_EXISTS)
     {
@@ -1638,6 +1639,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int)
     }
 
     // 两版共享的互斥量：抢不到说明 C# 版已经在管设备，本版直接退出
+    SetLastError(0);
     HANDLE mutexCommon = CreateMutexW(NULL, TRUE, MUTEX_COMMON);
     if (mutexCommon && GetLastError() == ERROR_ALREADY_EXISTS)
     {

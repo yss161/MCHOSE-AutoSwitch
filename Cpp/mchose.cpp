@@ -1139,6 +1139,14 @@ static void ShowMainWindow(HWND hwnd)
     ShowWindow(hwnd, SW_SHOW);
     ShowWindow(hwnd, SW_RESTORE);
     SetForegroundWindow(hwnd);
+    // 显示后重新定位到日志末尾：窗口一显示控件尺寸才确定，之前滚的位置会失准
+    if (g_editLog)
+    {
+        int len = GetWindowTextLengthW(g_editLog);
+        SendMessageW(g_editLog, EM_SETSEL, (WPARAM)len, (LPARAM)len);
+        SendMessageW(g_editLog, EM_SCROLLCARET, 0, 0);
+        SendMessageW(g_editLog, WM_VSCROLL, SB_BOTTOM, 0);
+    }
 }
 
 static void ShowTrayMenu(HWND hwnd)

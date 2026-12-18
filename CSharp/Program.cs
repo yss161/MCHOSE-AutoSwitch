@@ -728,9 +728,10 @@ namespace MchoseAutoSwitch
         {
             try
             {
-                GC.Collect();
+                // 强制一次阻塞式全量回收（含大对象堆），再等终结器跑完，再收一次
+                GC.Collect(2, GCCollectionMode.Forced, true, true);
                 GC.WaitForPendingFinalizers();
-                GC.Collect();
+                GC.Collect(2, GCCollectionMode.Forced, true, true);
                 EmptyWorkingSet(GetCurrentProcess());
             }
             catch { }
@@ -846,11 +847,38 @@ namespace MchoseAutoSwitch
 
         private void ShowForm()
         {
-            if (_form == null || _form.IsDisposed) _form = new MainForm(_engine);
+            if (_form == null || _form.IsDisposed)
+            {
+                _form = new MainForm(_engine);
+                _form.FormClosed += OnMainFormClosed;
+            }
             _form.Show();
             if (_form.WindowState == FormWindowState.Minimized) _form.WindowState = FormWindowState.Normal;
             _form.Activate();
             _form.BringToFront();
+        }
+
+        // 关闭主界面后必须把字段引用清掉，否则整个窗体+控件树一直被 _form 挂着，GC 回收不了
+        private void OnMainFormClosed(object sender, FormClosedEventArgs e)
+        {
+            MainForm f = sender as MainForm;
+            try
+            {
+                if (f != null) { f.FormClosed -= OnMainFormClosed; f.Dispose(); }
+            }
+            catch { }
+            if (object.ReferenceEquals(_form, f)) _form = null;
+            Mem.Trim();
+            // 关闭瞬间可能还有待处理的窗口消息/终结器，300ms 后再收一次更干净
+            System.Windows.Forms.Timer t = new System.Windows.Forms.Timer();
+            t.Interval = 300;
+            t.Tick += delegate
+            {
+                t.Stop();
+                t.Dispose();
+                Mem.Trim();
+            };
+            t.Start();
         }
 
         // 监听「再次启动程序」的唤醒请求（UI 线程 Timer 轮询请求文件，最可靠）

@@ -8,6 +8,27 @@ using System.Windows.Forms;
 
 namespace MchoseAutoSwitch
 {
+    // ========================= 字体缓存 =========================
+    // Font 是 GDI+ 对象，每次打开界面都新建一遍会留下大量句柄；
+    // 这里按「字体名 + 字号 + 样式」缓存，全进程只建一份。
+    internal static class FontCache
+    {
+        private static readonly Dictionary<string, Font> _cache = new Dictionary<string, Font>();
+
+        public static Font Get(string name, float size, FontStyle style)
+        {
+            string key = name + "|" + size.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture) + "|" + (int)style;
+            lock (_cache)
+            {
+                Font f;
+                if (_cache.TryGetValue(key, out f) && f != null) return f;
+                f = new Font(name, size, style);
+                _cache[key] = f;
+                return f;
+            }
+        }
+    }
+
     // ========================= DPI 支持 =========================
     // 不做 DPI 感知时，150% 缩放下整个窗口会被系统位图放大，字体就会发虚
     internal static class Dpi
@@ -125,7 +146,7 @@ namespace MchoseAutoSwitch
             FlatAppearance.BorderSize = 0;
             Cursor = Cursors.Hand;
             BackColor = Color.FromArgb(0xF5, 0xF7, 0xFA); // 与窗体底色一致，圆角外侧清底用
-            Font = new Font("Microsoft YaHei UI", primary ? 9.5f : 9f,
+            Font = FontCache.Get("Microsoft YaHei UI", primary ? 9.5f : 9f,
                 primary ? FontStyle.Bold : FontStyle.Regular);
             TabStop = true;
         }
@@ -198,8 +219,9 @@ namespace MchoseAutoSwitch
         private TextBox _txtLog;
         private PillButton _btnSave, _btnTest, _btnRefresh, _btnLogDir;
 
-        private static Font F(float size) { return new Font("Microsoft YaHei UI", size, FontStyle.Regular); }
-        private static Font F(float size, FontStyle style) { return new Font("Microsoft YaHei UI", size, style); }
+        // 字体只建一次并复用：每开一次界面 new 十几个 Font 会不断累积 GDI 句柄
+        private static Font F(float size) { return FontCache.Get("Microsoft YaHei UI", size, FontStyle.Regular); }
+        private static Font F(float size, FontStyle style) { return FontCache.Get("Microsoft YaHei UI", size, style); }
 
         private static void B(Control c, int x, int y, int w, int h)
         {
@@ -402,7 +424,7 @@ namespace MchoseAutoSwitch
             _txtLog.BorderStyle = BorderStyle.FixedSingle;
             _txtLog.BackColor = Color.White;
             _txtLog.ForeColor = Color.FromArgb(0x4A, 0x55, 0x63);
-            _txtLog.Font = new Font("Consolas", 8.5f);
+            _txtLog.Font = FontCache.Get("Consolas", 8.5f, FontStyle.Regular);
             _txtLog.WordWrap = false;
             B(_txtLog, 16, 472, 488, 142);
             Controls.Add(_txtLog);

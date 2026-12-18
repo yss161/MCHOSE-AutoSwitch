@@ -1532,6 +1532,24 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int)
     InitCommonControls();
     PrefsInit();
 
+    // 自检：验证 IPolicyConfig 切换链路（切到自身，不改变听感）
+    if (wcsstr(lpCmdLine, L"--selftest") != NULL)
+    {
+        CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+        std::wstring cur = AudioGetDefaultId();
+        Log(L"[自检] 当前默认端点: " + cur + L"  " + NameOf(cur));
+        std::wstring res = AudioSetDefault(cur);
+        Log(L"[自检] SetDefaultEndpoint(自身) => " + res);
+        std::wstring after = AudioGetDefaultId();
+        Log(L"[自检] 调用后默认端点 = " + after + L"，与之前一致: " + (after == cur ? L"是" : L"否"));
+        std::vector<Endpoint> eps = ListRender();
+        Log(Fmt(L"[自检] 枚举到 %d 个播放端点", (int)eps.size()));
+        for (size_t i = 0; i < eps.size() && i < 8; i++)
+            Log(Fmt(L"[自检]   [%d] %s  %s", (int)i, eps[i].Name.c_str(), eps[i].Id.c_str()));
+        CoUninitialize();
+        return 0;
+    }
+
     // 单实例
     HANDLE mutex = CreateMutexW(NULL, TRUE, L"Global\\MCHOSE-AutoSwitch-Cpp-v1");
     if (mutex && GetLastError() == ERROR_ALREADY_EXISTS)

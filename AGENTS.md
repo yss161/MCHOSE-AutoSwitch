@@ -1,0 +1,251 @@
+# AGENTS.md —— 给接手这个项目的 AI Agent
+
+> 你大概率是被用户丢了一个压缩包，然后说「我这个耳机也想实现断连自动切扬声器」。
+> 这份文件就是接手说明。**先读完，再动手。** 里面每一条「不要试」都是踩过的坑。
+
+---
+
+## 0. 一句话说明这个项目
+
+一个 Windows 托盘小工具：**2.4G 无线耳机断电（关机 / 没电 / 走远）时，自动把系统默认播放设备切到内置扬声器；耳机重新开机后，自动切回耳机。**
+
+它由两部分能力组成：
+
+1. **检测耳机在不在线** —— 这部分 Windows 自己做不到，必须靠私有 HID 命令问接收器（核心难点，见第 2 节）
+2. **切换默认播放设备** —— 用 `IPolicyConfig::SetDefaultEndpoint` 实现，是通用手段，任何型号都一样
+
+**你接手后要做的事只有一件：把第 1 部分的探针命令换成你那个型号的。** 第 2 部分不用动。
+
+---
+
+## 1. 目录结构
+
+```
+CSharp/Program.cs        引擎：HID 探针、音频端点 COM、配置、托盘、日志、单实例
+CSharp/ui.cs             WinForms 主界面（卡片布局、自绘圆角按钮、日志框）
+CSharp/app.manifest      DPI 感知声明（permonitorv2）—— 缺了它 150% 缩放下字体整个发虚
+CSharp/app.ico           图标（9 档尺寸）
+CSharp/build.bat         本地编译脚本
+
+Cpp/mchose.cpp           单文件 C++ 版，功能与 C# 版等价（约 1600 行）
+Cpp/res.rc               图标资源
+Cpp/build.bat            MinGW 编译脚本
+
+.github/workflows/build.yml   双 job 云编译 + 打 tag 自动发 Release
+docs/                    界面截图、Logo
+```
+
+两版**功能等价**，选一版改就行。选哪版见 README 的「两个版本的区别」。
+
+---
+
+## 2. 为什么必须自己发 HID 命令（重要，别浪费时间）
+
+Windows 上能观察到的所有「耳机状态」信号，对 2.4G 接收器**全部无效**。已验证做不通的路径：
+
+| 方案 | 为什么不行 |
+|---|---|
+| PnP 设备变化事件 | 耳机断电时接收器一直插着，设备树没有任何变化 |
+| 音频端点状态（`IMMDevice::GetState`） | 端点始终是 `DEVICE_STATE_ACTIVE`，耳机断电也不变 |
+| 端点属性 / 端口连接状态（`KSPROPERTY_JACK_DESCRIPTION`） | 无线链路，物理插孔状态恒为「已连接」 |
+| HID 主动上报（等接收器自己推消息） | 接收器不会主动报告耳机状态，只在收到命令时回显 |
+| `HidD_GetFeature` / `HidD_GetInputReport` | 该设备 report id 0~15 全部失败 |
+| 现成工具：SoundSwitch / Monitor Audio Switcher / dcAudioPriorityAdjuster / SonicRoute / AudioDeviceCmdlets | 它们监听的是音频端点事件，同样感知不到 |
+
+**唯一可行的路径**：接收器暴露了一个厂商自定义 HID 集合（UsagePage `0xFF90`，输入/输出各 64 字节）。往里写一条命令，如果耳机在线，接收器会**原样回显**；耳机断电后回显立刻停止。
+
+所以判定逻辑就是：
+
+```
+每 PollMs 毫秒 → 写探针命令 → 读输入报告
+  收到以 55 11 开头的应答 → 在线
+  读超时                    → 离线
+连续 Debounce 次结果一致才认定状态翻转
+```
+
+**这条命令本身不含耳机状态位**（就是纯回显），断电瞬间偶尔能看到 `55 65 00 1A` / `55 65 3C 02` 这类接收器自答心跳，比回显中断晚约 0.7 秒，**没有预警价值，别拿它做判据**。
+
+---
+
+## 3. 适配新型号：改这四处
+
+这四处是全部硬编码点。其余逻辑与型号无关。
+
+| 要改什么 | C# 位置 | C++ 位置 |
+|---|---|---|
+| ① 接收器 VID 过滤 | `Program.cs` → `Hid.Paths()` 内 `p.ToLower().Contains("vid_291d")` | `mchose.cpp` → `ListHidPaths()` 内 `Contains(lo, L"vid_291d")` |
+| ② 探针集合 UsagePage | `Program.cs` → `Engine.OpenProbe()` 内 `Hid.Caps(h).Contains("FF90")` | `mchose.cpp` → `OpenProbe()` 内 `caps.UsagePage == 0xFF90` |
+| ③ 探针命令字节 | `Program.cs` → `Hid.ProbeCmd = "55110200"` | `mchose.cpp` → `PROBE_CMD[4] = { 0x55, 0x11, 0x02, 0x00 }` |
+| ④ 应答判据 | `Program.cs` → `Loop()` 内 `r.StartsWith("55 11")` | `mchose.cpp` → `ProbeOnce()` 内 `in[0]==0x55 && in[1]==0x11` |
+
+改完这四处，功能就应该能跑。如果跑不起来，问题几乎一定在 ③④ 的抓包结论上，回第 4 节重抓。
+
+---
+
+## 4. 抓包找探针命令的完整步骤
+
+### 4.1 先确认接收器挂在哪个 HID 集合上
+
+设备管理器 → 找到你的接收器（名字通常是 `<耳机型号>` 或 `USB Input Device`）→ 属性 → 详细信息 → 硬件 ID：
+
+```
+USB\VID_1B1C&PID_0A0B\...
+```
+
+然后列出它的所有 HID 接口，找 UsagePage 是厂商自定义段（通常 `0xFF00`~`0xFFFF`）且 in/out 各 64 字节的那个。用项目自带的 `hidlog.exe` 或者随便写 20 行代码调 `HidD_GetPreparsedData` + `HidP_GetCaps` 就能看到。
+
+**注意**：不要选 UsagePage 是 `0x01`（Generic Desktop）或 `0x0C`（Consumer）的集合，那些是鼠标键盘 / 多媒体键，不会有你要的东西。
+
+### 4.2 用 USBPcap 抓流量
+
+1. 装 USBPcap（会要求重启，因为要挂 USB 类过滤驱动）
+2. Wireshark 里选 `USBPcap1/2/3...`，逐个试，直到看到一个周期性出现 64 字节的 `URB_FUNCTION_BULK_OR_INTERRUPT_TRANSFER` 输出
+3. 静置记录 30 秒，找到**重复出现的固定内容**
+
+### 4.3 判定这条命令是不是探针（关键判据）
+
+必须同时满足：
+
+- ✅ 耳机**开机**时发出去有回包
+- ✅ 耳机**断电**后回包立刻消失（1 秒内）
+- ✅ 回包内容是命令原样回显（不是固定值）
+- ✅ 收发周期稳定，不依赖是否有音频在播放
+- ❌ 只在播放声音时才发的命令 —— 不能用
+- ❌ 只在按键时发的一次性命令 —— 不能用
+
+拿 MCHOSE V9 PRO 举例：输出 `55 11 02 00` + 60 字节零填充，回包是 `55 11 02 00 ...`，往返 0~2 ms，断电后立即零应答。
+
+### 4.4 验证你找到的命令
+
+改完 ③④ 之后，直接看 `%APPDATA%\<程序名>\app.log`：
+
+```
+[2026-12-18 23:30:12.345] [心跳] 判定在线，本次应答=有
+[2026-12-18 23:33:45.176] 检测到耳机断开（判定 296 ms，距最后一次应答 190 ms）
+```
+
+断电 → 心跳变「无」、日志 300ms 内出现「检测到耳机断开」→ 成功。
+
+---
+
+## 5. 时序参数怎么调
+
+| 参数 | 位置 | 默认 | 作用与调节方向 |
+|---|---|---|---|
+| `PollMs` | `settings.ini`（界面可改，范围 60~3000） | 100 | 轮询间隔。调小更快但更吃 CPU 和 USB 带宽；60 是实测下限 |
+| 首次读超时 | `Loop()` 内 `readTo = (fail > 0) ? 100 : 50` | 50 ms | 正常态读超时。**这是断连延迟的主要来源** |
+| 失败后再读超时 | 同上，`fail > 0` 分支 | 100 ms | 已怀疑断连时的复查超时，给多点时间防误判 |
+| `Debounce` | `Engine` 字段 | 2 | 连续几次结果一致才翻转状态。调大更稳但更慢 |
+| 写命令超时 | `Hid.WriteCmd(..., 120)` | 120 ms | 写命令超时 |
+| 失败后 sleep | `Loop()` 内 `if (!answered) sleepMs = 0` | 0 | 没应答就立刻复查，不空等一整轮 —— 这是把延迟从 700ms 压到 300ms 的关键 |
+| 恢复后 sleep | `sleepMs = 40` | 40 ms | 刚恢复应答时尽快确认连上 |
+| 切换后唤醒 | `Sleep(60)` + `PlaySound(NULL, NULL, 0)` | — | 切完默认设备后发一次静音唤醒，让音频栈立刻生效，不加会有 100~200ms 额外延迟 |
+
+**实测基准（MCHOSE V9 PRO）**：断连判定到切换完成 296~370 ms；重连 66 + 4 + 188 ms。
+
+**调优原则**：先保证不误判（抖动导致的假断连比慢 100ms 更烦人），再往快压。压的时候一次只改一个参数，改完拔耳机电源实测。
+
+---
+
+## 6. 配置与数据目录
+
+C# 版 `%APPDATA%\MCHOSE-AutoSwitch\`，C++ 版 `%APPDATA%\MCHOSE-AutoSwitch-Cpp\`（两版独立，互不干扰）。
+
+`settings.ini`：
+
+```ini
+[cfg]
+OfflineId={0.0.0.00000000}.{...}     ; 耳机断开后切到这个端点
+OfflineName=Realtek(R) Audio (扬声器)  ; 仅用于界面显示
+OnlineId=                             ; 耳机连上后切到的端点，留空 = 自动识别耳机端点
+PollMs=100
+PauseMonitor=0
+```
+
+端点 ID 可以从「声音设置」的注册表看，也可以直接在界面下拉框里选（推荐，不用手写 GUID）。
+
+---
+
+## 7. 构建
+
+### C# 版（不需要装 SDK，用系统自带的编译器）
+
+```powershell
+& "$env:SystemRoot\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /target:winexe /platform:anycpu /optimize+ `
+  /win32icon:"app.ico" /win32manifest:"app.manifest" `
+  /out:"MCHOSE-AutoSwitch.exe" `
+  /r:System.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll `
+  Program.cs ui.cs
+```
+
+**两个必须注意的点**：
+
+1. **`/win32manifest:app.manifest` 不能省**。只用 P/Invoke 调 `SetProcessDpiAwarenessContext` 而不嵌 manifest，窗口仍会按 100% 布局在 150% 屏幕上被位图拉伸 —— 字体就是糊的。
+2. **编译前先杀掉正在运行的进程**，否则文件被占用会编译失败。
+
+编译器是 .NET Framework 4.x 的 csc，语法上限约 **C# 5**：不能用字符串插值 `$"..."`、不能用 `?.`、不能用 `nameof`。
+
+### C++ 版（MinGW-w64 / MSYS2 / w64devkit）
+
+```bat
+windres res.rc -O coff -o res.o
+g++ mchose.cpp res.o -o MCHOSE-AutoSwitch-Cpp.exe -std=c++17 -O2 -municode -mwindows -static -s ^
+  -lgdiplus -lcomctl32 -lshell32 -lsetupapi -lhid -lole32 -loleaut32 -luuid ^
+  -luser32 -lgdi32 -ladvapi32 -lwinmm -lpsapi
+```
+
+`-municode` 必需（入口是 `wWinMain`），`-static` 保证不依赖 libgcc/libstdc++ DLL。
+
+### 没有编译器怎么办
+
+推 GitHub，`.github/workflows/build.yml` 已配好双 job（`windows-latest` 自带 csc；`msys2/setup-msys2` 装 MINGW64）。打 `v*` tag 会自动发 Release。
+
+---
+
+## 8. 调试工具箱
+
+| 需求 | 手段 |
+|---|---|
+| 看原始 HID 报文 | `hidlog.exe <输出csv> <抓取秒数>` —— **必须先退出主程序**，HID 通道是独占的，不退出打不开 |
+| 验证音频切换链路 | `MCHOSE-AutoSwitch.exe --test-switch`：立即切一次默认设备后退出，日志里会打印目标 / 当前 / 返回值 / 是否生效 |
+| 验证 COM 接口（仅 C++） | `MCHOSE-AutoSwitch-Cpp.exe --selftest`：把自己设为默认端点再读回确认，打印 `SetDefaultEndpoint(自身) => r0=... r1=... r2=...`，`0x00000000` 是 S_OK |
+| 看运行状态 | `%APPDATA%\<程序名>\app.log`，每约 60 秒一行 `[心跳]` |
+| 抓界面截图（自动化） | 先给 PowerShell 宿主调 `SetProcessDpiAwarenessContext(-4)`，再 `PrintWindow(hwnd, hdc, 0)`；`FindWindowW` 传 class 必须用 `[NullString]::Value`（传 `$null` 会变空串匹配不到） |
+
+---
+
+## 9. 已知的坑（省你几个小时）
+
+1. **HID 通道独占**：主程序跑着的时候，`hidlog.exe` 打不开同一个集合。抓包前先退出程序。
+2. **不要用除了探针命令以外的操作码**：往这个通道写别的命令很可能把它打死（返回错误 1167），只能拔插接收器恢复。
+3. **`55 65` 系列不能用**：断电瞬间接收器会自答 `55 65 00 1A` / `55 65 3C 02`，看着像状态上报，其实是接收器自己的心跳，比回显中断还晚 0.7 秒。
+4. **改图标后必须清 iconcache**：Windows 按文件路径缓存图标，不认内容变化。要杀 explorer → 删 `%LOCALAPPDATA%\Microsoft\Windows\Explorer\iconcache_*.db` 和 `IconCache.db` → 重启 explorer，否则任务栏/快捷方式还是旧图标。
+5. **自绘控件必须清底**：`OnPaint` 第一行 `g.Clear(BackColor)`，否则圆角外侧的像素不画，会透出壁纸形成「奇奇怪怪的色块」。
+6. **ComboBox 高度给大会吃掉点击**：Win32 的 ComboBox 高度只影响下拉列表，但给成 200 会把下方控件的点击全挡住。用 28 并 `CB_SETMINVISIBLE` 撑开下拉。
+7. **两版不能同时跑**：抢同一个 HID 通道和同一个默认设备。已用共享命名互斥量 `Global\MCHOSE-AutoSwitch-Common-v1` 做启动拦截，界面还有 3 秒轮询的运行中提示。
+8. **`CreateMutexW` 不写 last error**：新建成功时 `GetLastError()` 保留之前的值，判断「是否已存在」前必须先 `SetLastError(0)`。
+9. **ApplyOffline 的策略是「只抢耳机」**：切换前会检查当前默认设备确实是耳机端点，是的话才切。不要改成无条件切换，否则会抢走用户手动选的设备。
+10. **`EventWaitHandle` / `SynchronizationContext` 唤出窗体不可靠**：单实例第二进程唤醒已有实例的做法，最后用的是「UI 线程 500ms 轮询 `show.request` 文件」，这是唯一稳定跑通的方案。
+
+---
+
+## 10. 验收清单
+
+改完适配之后，按这个顺序验：
+
+- [ ] `--test-switch` 输出里「生效=是」
+- [ ] 启动后 `app.log` 出现「探针通道已打开」+「初始状态：耳机已连接」
+- [ ] 拔耳机电源（或长按关机），**1 秒内**日志出现「检测到耳机断开」，默认设备变成配置的扬声器
+- [ ] 耳机重新开机，日志出现「检测到耳机已连上」，默认设备变回耳机
+- [ ] 反复 3 次，不出现「假断连」（戴着耳机没断电却切走了）
+- [ ] 手动在系统里选另一个输出设备，程序**不应该**把它抢回来
+- [ ] 关闭主界面再打开，日志停在最新一行，内存不持续涨
+- [ ] 开机自启勾上后，重启电脑托盘有图标
+
+---
+
+## 11. 参考
+
+- 协议结论的抓包复现过程见 README「抓包复现」章节
+- 两版实现差异、实测内存/体积对比见 README「两个版本的区别」
+- License: MIT

@@ -205,6 +205,13 @@ static void Log(const std::wstring& msg)
     EnterCriticalSection(&g_logLock);
     AppendUtf8(g_pref.LogPath, line);
     LeaveCriticalSection(&g_logLock);
+
+    // 同步一行到界面日志框（WM_APP+2 由 UI 线程处理）
+    if (g_hWnd)
+    {
+        std::wstring* p = new std::wstring(line.size() >= 2 ? line.substr(0, line.size() - 2) : line);
+        if (!PostMessageW(g_hWnd, (UINT)(WM_APP + 2), (WPARAM)p, 0)) delete p;
+    }
 }
 
 // ---------------- COM 接口（自己声明，避免额外依赖）----------------
@@ -873,28 +880,26 @@ static void LoadRecentLog()
 
 static void LayoutControls(HWND hwnd)
 {
-    const int cs = S(630);   // 客户区逻辑高
-    (void)cs;
+    (void)hwnd;
 
-    // 卡片区域
-    RECT rCard1 = { S(16), S(16), S(504), S(112) };
-    RECT rCard2 = { S(16), S(122), S(504), S(298) };
-    RECT rCard3 = { S(16), S(310), S(504), S(406) };
+    // 下拉框只按「显示高度」放置；高度给大会把下面控件的点击挡住，
+    // 下拉列表的可见项数用 CB_SETMINVISIBLE 撑开。
+    MoveWindow(g_cmbOffline, S(34), S(180), S(452), S(28), TRUE);
+    MoveWindow(g_cmbOnline, S(34), S(236), S(452), S(28), TRUE);
+    SendMessageW(g_cmbOffline, CB_SETMINVISIBLE, 10, 0);
+    SendMessageW(g_cmbOnline, CB_SETMINVISIBLE, 10, 0);
 
-    // ComboBox：高度参数要含下拉列表
-    MoveWindow(g_cmbOffline, S(18), S(58), S(452), S(200), TRUE);
-    MoveWindow(g_cmbOnline, S(18), S(114), S(452), S(200), TRUE);
-    MoveWindow(g_chkAutoStart, S(18), S(38), S(330), S(22), TRUE);
-    MoveWindow(g_chkPause, S(18), S(64), S(110), S(22), TRUE);
-    MoveWindow(g_editPoll, S(220), S(62), S(60), S(26), TRUE);
-    MoveWindow(g_updownPoll, S(280), S(62), S(18), S(26), TRUE);
+    MoveWindow(g_chkAutoStart, S(34), S(348), S(340), S(24), TRUE);
+    MoveWindow(g_chkPause, S(34), S(374), S(116), S(24), TRUE);
+    MoveWindow(g_editPoll, S(224), S(373), S(54), S(25), TRUE);
+    MoveWindow(g_updownPoll, S(278), S(373), S(18), S(25), TRUE);
     MoveWindow(g_editLog, S(16), S(472), S(488), S(142), TRUE);
 
     g_btnCount = 0;
     Btn b;
     memset(&b, 0, sizeof(b));
 
-    b.rc = rCard2; b.rc.left = S(380); b.rc.top = S(144); b.rc.right = S(470); b.rc.bottom = S(174);
+    b.rc.left = S(380); b.rc.top = S(266); b.rc.right = S(470); b.rc.bottom = S(296);
     b.text = L"刷新列表"; b.primary = false; b.id = BTN_REFRESH; g_btns[g_btnCount++] = b;
 
     b.rc.left = S(16); b.rc.top = S(418); b.rc.right = S(176); b.rc.bottom = S(456);
@@ -906,7 +911,7 @@ static void LayoutControls(HWND hwnd)
     b.rc.left = S(350); b.rc.top = S(418); b.rc.right = S(504); b.rc.bottom = S(456);
     b.text = L"打开数据目录"; b.primary = false; b.id = BTN_LOGDIR; g_btns[g_btnCount++] = b;
 
-    (void)rCard1; (void)rCard3;
+
 }
 
 static void PaintWindow(HWND hwnd, HDC hdcTarget)

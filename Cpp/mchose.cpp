@@ -551,12 +551,8 @@ static std::wstring g_lastSwitchTo;
 
 static void LogAndNotify(const std::wstring& msg)
 {
+    // Log() 内部已经把带时间戳的这一行推到界面日志框了，这里再推一次会重复两行
     Log(msg);
-    if (g_hWnd)
-    {
-        std::wstring* p = new std::wstring(msg);
-        if (!PostMessageW(g_hWnd, WM_APP_LOG, (WPARAM)p, 0)) delete p;
-    }
 }
 
 static void SwitchTo(const std::wstring& target, const wchar_t* reason)

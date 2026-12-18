@@ -1359,7 +1359,6 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     {
         POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
         int hit = HitButton(pt);
-        Log(Fmt(L"[dbg] LBTNDOWN x=%d y=%d hit=%d cnt=%d", pt.x, pt.y, hit, g_btnCount));
         if (hit >= 0) { g_btns[hit].down = true; InvalidateRect(hwnd, NULL, FALSE); SetCapture(hwnd); }
         return 0;
     }
@@ -1368,7 +1367,6 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     {
         POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
         int hit = HitButton(pt);
-        Log(Fmt(L"[dbg] LBTNUP x=%d y=%d hit=%d", pt.x, pt.y, hit));
         for (int i = 0; i < g_btnCount; i++)
             if (g_btns[i].down) { g_btns[i].down = false; InvalidateRect(hwnd, NULL, FALSE); }
         if (GetCapture() == hwnd) ReleaseCapture();

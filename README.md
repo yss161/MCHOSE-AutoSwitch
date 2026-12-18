@@ -12,7 +12,9 @@
 
 </div>
 
-<img src="docs/screenshot.png" width="520" alt="主界面">
+<img src="docs/screenshot.png" width="470" alt="C# 版主界面"> <img src="docs/screenshot-cpp.png" width="470" alt="C++ 版主界面">
+
+*左：C# 版（GDI+） 右：C++ 版（GDI ClearType + 全自绘控件）*
 
 ---
 
@@ -69,11 +71,15 @@ MCHOSE V9 PRO 这类 2.4G 无线耳机关机后，Windows **不会**自动把默
 
 | | `MCHOSE-AutoSwitch.exe`（C#） | `MCHOSE-AutoSwitch-Cpp.exe`（C++） |
 |---|---|---|
-| 运行依赖 | .NET Framework 4.x（Win10/11 自带） | 无，静态链接 |
-| 内存占用 | 34~62 MB | 6~10 MB |
-| 体积 | 约 160 KB | 约 150 KB |
-| 启动 | 100~300 ms | 30~60 ms |
-| 字体渲染 | GDI+ | GDI ClearType（小字更锐利） |
+| 运行依赖 | .NET Framework 4.x（Win10/11 自带） | 无，静态链接，拷走就能跑 |
+| 体积 | 159 KB | 454 KB（静态链接的代价） |
+| 内存（未开界面） | 33.6 MB 工作集 | **16.6 MB** 工作集 / 2.6 MB 私有 |
+| 内存（开过界面） | 43~62 MB | **19~21 MB** 工作集 / 3.1 MB 私有 |
+| 线程 / 句柄 | 10 / 430 | 6 / 254 |
+| 字体渲染 | GDI+ 抗锯齿 | GDI ClearType，小字更实 |
+| 界面观感 | 标准 WinForms 控件 | 卡片、按钮、复选框全部自绘 |
+
+> C++ 版体积更大是因为静态链接了整个运行库和 GDI+，换来的是不依赖 .NET、内存低一个数量级。
 
 功能完全一致，配置目录各自独立：
 
@@ -143,6 +149,25 @@ build.bat
 - 耳机开机后接收器要几秒才恢复回显，这段时间程序会认为「离线」，属于正常现象。
 - 界面用自绘卡片 + 系统原生下拉框/复选框混搭，观感上不算完全统一。
 
+## 自检
+
+C++ 版带一个不改变听感的自检开关：切到「当前本来就默认的设备」，验证 COM 通道与 `SetDefaultEndpoint` 是否正常，结果写进日志后立即退出。
+
+```bat
+MCHOSE-AutoSwitch-Cpp.exe --selftest
+```
+
+日志会输出类似：
+
+```
+[自检] 当前默认端点: {0.0.0.00000000}.{...}  MCHOSE V9 PRO (扬声器)
+[自检] SetDefaultEndpoint(自身) => r0=0x00000000 r1=0x00000000 r2=0x00000000
+[自检] 调用后默认端点 = {0.0.0.00000000}.{...}，与之前一致: 是
+[自检] 枚举到 19 个播放端点
+```
+
+`0x00000000` 是 S_OK；三个 role（Console / Multimedia / Communications）都会设一遍。
+
 ## 抓包复现
 
 项目里的协议结论是用 USBPcap + 一个自写的采样器抓出来的。如果你想给自己的设备做适配，思路是：用 USBPcap 抓 `MCHOSE HUB` 与接收器的全部 HID 流量，找出周期性出现的 64 字节输出报告，那就是探针命令；再确认它的应答模式（回显 / 固定值 / 带状态位）。
@@ -150,3 +175,8 @@ build.bat
 ## License
 
 [MIT](LICENSE)
+
+## 更新记录
+
+- **v1.0.1** — C++ 版修正控件坐标（之前卡片内容整体错位）、下拉框改用显示高度 + `CB_SETMINVISIBLE` 避免遮挡点击、复选框改自绘去掉系统灰底、日志实时同步到界面（带毫秒时间戳）、新增 `--selftest`。
+- **v1.0.0** — 首个版本，C# 与 C++ 双版本。

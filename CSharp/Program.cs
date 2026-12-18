@@ -1,0 +1,956 @@
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using System.Windows.Forms;
+using Microsoft.Win32;
+
+namespace MchoseAutoSwitch
+{
+    // ========================= 配置与日志 =========================
+    internal static class Prefs
+    {
+        public static readonly string Dir = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "MCHOSE-AutoSwitch");
+        public static readonly string IniPath = Path.Combine(Dir, "settings.ini");
+        public static readonly string LogPath = Path.Combine(Dir, "app.log");
+        private static readonly object _logLock = new object();
+
+        public static string OfflineId = "";
+        public static string OfflineName = "";
+        public static string OnlineId = "";
+        public static int PollMs = 100;
+        public static bool PauseMonitor = false;
+
+        public static void Init()
+        {
+            try { if (!Directory.Exists(Dir)) Directory.CreateDirectory(Dir); } catch { }
+            Load();
+        }
+
+        public static void Load()
+        {
+            try
+            {
+                if (!File.Exists(IniPath)) return;
+                foreach (string raw in File.ReadAllLines(IniPath, Encoding.UTF8))
+                {
+                    string line = raw.Trim();
+                    if (line.Length == 0 || line.StartsWith("#") || line.StartsWith("[")) continue;
+                    int eq = line.IndexOf('=');
+                    if (eq <= 0) continue;
+                    string k = line.Substring(0, eq).Trim();
+                    string v = line.Substring(eq + 1).Trim();
+                    if (k == "OfflineId") OfflineId = v;
+                    else if (k == "OfflineName") OfflineName = v;
+                    else if (k == "OnlineId") OnlineId = v;
+                    else if (k == "PollMs") { int n; if (int.TryParse(v, out n)) PollMs = n; }
+                    else if (k == "PauseMonitor") PauseMonitor = (v == "1");
+                }
+            }
+            catch { }
+            if (PollMs < 60) PollMs = 100;
+        }
+
+        public static void Save()
+        {
+            try
+            {
+                if (!Directory.Exists(Dir)) Directory.CreateDirectory(Dir);
+                var sb = new StringBuilder();
+                sb.AppendLine("# MCHOSE 耳机自动切换 配置");
+                sb.AppendLine("OfflineId=" + OfflineId);
+                sb.AppendLine("OfflineName=" + OfflineName);
+                sb.AppendLine("OnlineId=" + OnlineId);
+                sb.AppendLine("PollMs=" + PollMs);
+                sb.AppendLine("PauseMonitor=" + (PauseMonitor ? "1" : "0"));
+                File.WriteAllText(IniPath, sb.ToString(), Encoding.UTF8);
+            }
+            catch { }
+        }
+
+        public static void Log(string msg)
+        {
+            string line = string.Format("[{0}] {1}", DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff"), msg);
+            try
+            {
+                lock (_logLock)
+                {
+                    if (!Directory.Exists(Dir)) Directory.CreateDirectory(Dir);
+                    File.AppendAllText(LogPath, line + Environment.NewLine, Encoding.UTF8);
+                    FileInfo fi = new FileInfo(LogPath);
+                    if (fi.Exists && fi.Length > 1024 * 512)
+                    {
+                        string old = LogPath + ".1";
+                        try { if (File.Exists(old)) File.Delete(old); File.Move(LogPath, old); } catch { }
+                    }
+                }
+            }
+            catch { }
+        }
+
+        // ---- 开机自启（当前用户 Run 项）----
+        private const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
+        private const string RunName = "MCHOSE AutoSwitch";
+
+        public static bool GetAutoStart()
+        {
+            try
+            {
+                using (RegistryKey k = Registry.CurrentUser.OpenSubKey(RunKey, false))
+                {
+                    if (k == null) return false;
+                    return k.GetValue(RunName) != null;
+                }
+            }
+            catch { return false; }
+        }
+
+        public static void SetAutoStart(bool on)
+        {
+            try
+            {
+                using (RegistryKey k = Registry.CurrentUser.OpenSubKey(RunKey, true))
+                {
+                    if (k == null) return;
+                    if (on) k.SetValue(RunName, "\"" + Application.ExecutablePath + "\"");
+                    else k.DeleteValue(RunName, false);
+                }
+            }
+            catch (Exception ex) { Log("设置自启动失败: " + ex.Message); }
+        }
+    }
+
+    // ========================= HID 探针 =========================
+    internal static class Hid
+    {
+        public const string ProbeCmd = "55110200";
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct DID { public int cbSize; public Guid g; public int Flags; public IntPtr Reserved; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct OVL
+        {
+            public IntPtr Internal; public IntPtr InternalHigh;
+            public int Offset; public int OffsetHigh; public IntPtr hEvent;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct CAPS
+        {
+            public ushort Usage; public ushort UsagePage; public ushort InLen; public ushort OutLen; public ushort FeatLen;
+            [MarshalAs(UnmanagedType.ByValArray, SizeConst = 17)] public ushort[] R;
+            public ushort A1, A2, A3, A4, A5, A6, A7, A8, A9, A10;
+        }
+
+        [DllImport("setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr SetupDiGetClassDevs(ref Guid g, IntPtr e, IntPtr h, int f);
+        [DllImport("setupapi.dll", SetLastError = true)]
+        private static extern bool SetupDiEnumDeviceInterfaces(IntPtr s, IntPtr d, ref Guid g, int i, ref DID data);
+        [DllImport("setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool SetupDiGetDeviceInterfaceDetail(IntPtr s, ref DID d, IntPtr det, int sz, out int req, IntPtr di);
+        [DllImport("setupapi.dll")]
+        private static extern bool SetupDiDestroyDeviceInfoList(IntPtr s);
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        private static extern IntPtr CreateFileW(string n, uint a, uint sh, IntPtr sec, uint disp, uint fl, IntPtr t);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool CloseHandle(IntPtr h);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool WriteFile(IntPtr h, byte[] b, int n, IntPtr w, IntPtr ov);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool ReadFile(IntPtr h, byte[] b, int n, IntPtr r, IntPtr ov);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GetOverlappedResult(IntPtr h, IntPtr ov, out int n, bool wait);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool CancelIo(IntPtr h);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr CreateEvent(IntPtr a, bool m, bool i, IntPtr n);
+        [DllImport("kernel32.dll")]
+        private static extern uint WaitForSingleObject(IntPtr e, int ms);
+        [DllImport("hid.dll")]
+        private static extern bool HidD_GetPreparsedData(IntPtr h, out IntPtr pp);
+        [DllImport("hid.dll")]
+        private static extern bool HidD_FreePreparsedData(IntPtr pp);
+        [DllImport("hid.dll")]
+        private static extern int HidP_GetCaps(IntPtr pp, ref CAPS caps);
+
+        public static string[] Paths()
+        {
+            List<string> list = new List<string>();
+            Guid hid = new Guid("4d1e55b2-f16f-11cf-88cb-001111000030");
+            IntPtr set = SetupDiGetClassDevs(ref hid, IntPtr.Zero, IntPtr.Zero, 0x12);
+            DID d = new DID();
+            d.cbSize = Marshal.SizeOf(typeof(DID));
+            for (int i = 0; ; i++)
+            {
+                if (!SetupDiEnumDeviceInterfaces(set, IntPtr.Zero, ref hid, i, ref d)) break;
+                int req;
+                SetupDiGetDeviceInterfaceDetail(set, ref d, IntPtr.Zero, 0, out req, IntPtr.Zero);
+                IntPtr buf = Marshal.AllocHGlobal(req);
+                Marshal.WriteInt32(buf, IntPtr.Size == 8 ? 8 : 6);
+                if (SetupDiGetDeviceInterfaceDetail(set, ref d, buf, req, out req, IntPtr.Zero))
+                {
+                    string p = Marshal.PtrToStringUni(new IntPtr(buf.ToInt64() + 4));
+                    if (p.ToLower().Contains("vid_291d")) list.Add(p);
+                }
+                Marshal.FreeHGlobal(buf);
+            }
+            SetupDiDestroyDeviceInfoList(set);
+            return list.ToArray();
+        }
+
+        public static long Open(string path)
+        {
+            IntPtr h = CreateFileW(path, 0xC0000000, 3, IntPtr.Zero, 3, 0x40000000, IntPtr.Zero);
+            if (h == (IntPtr)(-1)) return -Marshal.GetLastWin32Error();
+            return h.ToInt64();
+        }
+
+        public static void Close(long h)
+        {
+            try { CloseHandle(new IntPtr(h)); } catch { }
+        }
+
+        public static string Caps(long hl)
+        {
+            IntPtr h = new IntPtr(hl);
+            IntPtr pp;
+            if (!HidD_GetPreparsedData(h, out pp)) return "CapsFail";
+            CAPS c = new CAPS();
+            c.R = new ushort[17];
+            HidP_GetCaps(pp, ref c);
+            HidD_FreePreparsedData(pp);
+            return string.Format("pg=0x{0:X4} in={1} out={2} feat={3}", c.UsagePage, c.InLen, c.OutLen, c.FeatLen);
+        }
+
+        private static byte[] Hex(string s)
+        {
+            s = s.Replace(" ", "").Replace("-", "");
+            byte[] b = new byte[s.Length / 2];
+            for (int i = 0; i < b.Length; i++) b[i] = Convert.ToByte(s.Substring(i * 2, 2), 16);
+            return b;
+        }
+
+        private static IntPtr NewOvl(IntPtr ev)
+        {
+            OVL o = new OVL();
+            o.hEvent = ev;
+            IntPtr p = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(OVL)));
+            Marshal.StructureToPtr(o, p, false);
+            return p;
+        }
+
+        public static bool WriteCmd(long hl, string cmdHex, int waitMs)
+        {
+            IntPtr h = new IntPtr(hl);
+            IntPtr ev = CreateEvent(IntPtr.Zero, true, false, IntPtr.Zero);
+            IntPtr ov = NewOvl(ev);
+            try
+            {
+                byte[] ob = new byte[64];
+                byte[] cmd = Hex(cmdHex);
+                Array.Copy(cmd, ob, Math.Min(cmd.Length, 64));
+                int w;
+                bool ok = WriteFile(h, ob, 64, IntPtr.Zero, ov);
+                if (ok) return true;
+                int e = Marshal.GetLastWin32Error();
+                if (e != 997) return false;
+                if (WaitForSingleObject(ev, waitMs) != 0) { CancelIo(h); return false; }
+                GetOverlappedResult(h, ov, out w, false);
+                return true;
+            }
+            catch { return false; }
+            finally { Marshal.FreeHGlobal(ov); CloseHandle(ev); }
+        }
+
+        // 返回 "55 11 ..." 十六进制串；超时返回 "TIMEOUT"；出错返回 "ERR:..."
+        public static string ReadIn(long hl, int waitMs)
+        {
+            IntPtr h = new IntPtr(hl);
+            IntPtr ev = CreateEvent(IntPtr.Zero, true, false, IntPtr.Zero);
+            IntPtr ov = NewOvl(ev);
+            try
+            {
+                byte[] ib = new byte[64];
+                int got = 0;
+                bool ok = ReadFile(h, ib, 64, IntPtr.Zero, ov);
+                if (!ok)
+                {
+                    int e = Marshal.GetLastWin32Error();
+                    if (e != 997) return "ERR:" + e;
+                    if (WaitForSingleObject(ev, waitMs) != 0) { CancelIo(h); return "TIMEOUT"; }
+                    GetOverlappedResult(h, ov, out got, false);
+                }
+                else got = 64;
+                if (got <= 0) return "TIMEOUT";
+                return BitConverter.ToString(ib, 0, Math.Min(got, 64)).Replace("-", " ");
+            }
+            catch (Exception ex) { return "ERR:" + ex.Message; }
+            finally { Marshal.FreeHGlobal(ov); CloseHandle(ev); }
+        }
+    }
+
+    // ========================= 音频设备 =========================
+    internal class Endpoint
+    {
+        public string Id = "";
+        public string Name = "";
+        public bool Active = false;
+        public override string ToString() { return Name; }
+    }
+
+    internal static class Audio
+    {
+        [ComImport, Guid("f8679f50-850a-41cf-9c72-430f290290c8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IPolicyConfig
+        {
+            void GetMixFormat([MarshalAs(UnmanagedType.LPWStr)] string id, out IntPtr fmt);
+            void GetDeviceFormat([MarshalAs(UnmanagedType.LPWStr)] string id, bool def, out IntPtr fmt);
+            void ResetDeviceFormat([MarshalAs(UnmanagedType.LPWStr)] string id);
+            void SetDeviceFormat([MarshalAs(UnmanagedType.LPWStr)] string id, IntPtr a, IntPtr b);
+            void GetProcessingPeriod([MarshalAs(UnmanagedType.LPWStr)] string id, bool def, out long a, out long b);
+            void SetProcessingPeriod([MarshalAs(UnmanagedType.LPWStr)] string id, out long a);
+            void GetShareMode([MarshalAs(UnmanagedType.LPWStr)] string id, out IntPtr m);
+            void SetShareMode([MarshalAs(UnmanagedType.LPWStr)] string id, IntPtr m);
+            void GetPropertyValue([MarshalAs(UnmanagedType.LPWStr)] string id, IntPtr key, out IntPtr v);
+            void SetPropertyValue([MarshalAs(UnmanagedType.LPWStr)] string id, IntPtr key, IntPtr v);
+            int SetDefaultEndpoint([MarshalAs(UnmanagedType.LPWStr)] string id, int role);
+            int SetEndpointVisibility([MarshalAs(UnmanagedType.LPWStr)] string id, bool visible);
+        }
+
+        [ComImport, Guid("870af99c-171d-4f9e-af0d-e63df40c2bc9")]
+        private class CPolicyConfigClient { }
+
+        [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")]
+        private class MMDeviceEnumerator { }
+
+        [ComImport, Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IMMDeviceEnumerator
+        {
+            int EnumAudioEndpoints(int dataFlow, int stateMask, out IntPtr devices);
+            int GetDefaultAudioEndpoint(int dataFlow, int role, out IMMDevice device);
+            int GetDevice([MarshalAs(UnmanagedType.LPWStr)] string id, out IMMDevice device);
+        }
+
+        [ComImport, Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IMMDevice
+        {
+            int Activate(ref Guid iid, int ctx, IntPtr p, out IntPtr iface);
+            int OpenPropertyStore(int access, out IntPtr store);
+            int GetId([MarshalAs(UnmanagedType.LPWStr)] out string id);
+            int GetState(out int state);
+        }
+
+        private const string RenderKey = @"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render";
+        private const string PkName = "{b3f8fa53-0004-438e-9003-51a46e139bfc},6";
+        private const string PkForm = "{a45c254e-df1c-4efd-8020-67d146a850e0},2";
+
+        public static string SetDefault(string deviceId)
+        {
+            try
+            {
+                IPolicyConfig pc = (IPolicyConfig)new CPolicyConfigClient();
+                string r = "";
+                for (int role = 0; role <= 2; role++)
+                {
+                    int hr = pc.SetDefaultEndpoint(deviceId, role);
+                    r += "r" + role + "=0x" + hr.ToString("X8") + " ";
+                }
+                Marshal.ReleaseComObject(pc);
+                return r.Trim();
+            }
+            catch (Exception ex) { return "异常: " + ex.Message; }
+        }
+
+        public static string GetDefaultId()
+        {
+            try
+            {
+                IMMDeviceEnumerator en = (IMMDeviceEnumerator)new MMDeviceEnumerator();
+                IMMDevice dev;
+                int hr = en.GetDefaultAudioEndpoint(0, 1, out dev);
+                if (hr != 0) { Marshal.ReleaseComObject(en); return ""; }
+                string id;
+                dev.GetId(out id);
+                Marshal.ReleaseComObject(dev);
+                Marshal.ReleaseComObject(en);
+                return id;
+            }
+            catch { return ""; }
+        }
+
+        // 枚举所有渲染端点（从注册表读，无需额外 COM 封送）
+        public static List<Endpoint> ListRender()
+        {
+            List<Endpoint> list = new List<Endpoint>();
+            try
+            {
+                using (RegistryKey root = Registry.LocalMachine.OpenSubKey(RenderKey, false))
+                {
+                    if (root == null) return list;
+                    foreach (string guidName in root.GetSubKeyNames())
+                    {
+                        string devName = "";
+                        string formName = "";
+                        int state = 0;
+                        try
+                        {
+                            using (RegistryKey sub = root.OpenSubKey(guidName, false))
+                            {
+                                if (sub == null) continue;
+                                object st = sub.GetValue("DeviceState");
+                                if (st is int) state = (int)st;
+                                using (RegistryKey props = sub.OpenSubKey("Properties", false))
+                                {
+                                    if (props != null)
+                                    {
+                                        object n = props.GetValue(PkName);
+                                        if (n != null) devName = n.ToString();
+                                        object f = props.GetValue(PkForm);
+                                        if (f != null) formName = f.ToString();
+                                    }
+                                }
+                            }
+                        }
+                        catch { continue; }
+                        if (devName.Length == 0) continue;
+                        Endpoint ep = new Endpoint();
+                        ep.Id = "{0.0.0.00000000}." + guidName;
+                        ep.Name = formName.Length > 0 ? (devName + " (" + formName + ")") : devName;
+                        ep.Active = (state == 1);
+                        list.Add(ep);
+                    }
+                }
+            }
+            catch { }
+            list.Sort(delegate (Endpoint a, Endpoint b)
+            {
+                if (a.Active != b.Active) return a.Active ? -1 : 1;
+                return string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase);
+            });
+            return list;
+        }
+
+        public static string NameOf(string id)
+        {
+            if (string.IsNullOrEmpty(id)) return "(无)";
+            foreach (Endpoint ep in ListRender())
+                if (ep.Id == id) return ep.Name;
+            return id;
+        }
+
+        // 自动识别耳机端点（活动 + 名称含 MCHOSE）
+        public static string FindHeadsetId()
+        {
+            foreach (Endpoint ep in ListRender())
+                if (ep.Active && ep.Name.ToUpper().Contains("MCHOSE")) return ep.Id;
+            return null;
+        }
+
+        public static bool IsHeadset(string id)
+        {
+            if (string.IsNullOrEmpty(id)) return false;
+            string n = NameOf(id);
+            if (n.ToUpper().Contains("MCHOSE")) return true;
+            string h = FindHeadsetId();
+            return h != null && h == id;
+        }
+
+        // 挑一个合理的默认「断开后切换到」设备
+        public static Endpoint PickDefaultOffline()
+        {
+            List<Endpoint> list = ListRender();
+            foreach (Endpoint ep in list)
+                if (ep.Active && ep.Name.ToUpper().Contains("REALTEK")) return ep;
+            foreach (Endpoint ep in list)
+            {
+                string un = ep.Name.ToUpper();
+                if (ep.Active && !un.Contains("MCHOSE") && !un.Contains("MIXLINE") && !un.Contains("网易") && !un.Contains("NVIDIA"))
+                    return ep;
+            }
+            foreach (Endpoint ep in list)
+                if (ep.Active && !ep.Name.ToUpper().Contains("MCHOSE")) return ep;
+            return null;
+        }
+    }
+
+    // ========================= 监控引擎 =========================
+    internal class Engine
+    {
+        public const int Debounce = 2;
+
+        public event Action<string> OnLog;
+        public event Action OnState;
+        public event Action<string> OnSwitched;
+
+        public bool? Online = null;
+        public string LastSwitchTo = "";
+
+        private Thread _thread;
+        private volatile bool _stop;
+        private long _probe;
+        private int _openFail;
+        private DateTime _failAt, _okAt, _lastOkAt, _tJudge;
+
+        private void Log(string m) { Prefs.Log(m); if (OnLog != null) OnLog(m); }
+        private void Fire() { if (OnState != null) OnState(); }
+
+        public void Start()
+        {
+            _stop = false;
+            _thread = new Thread(Loop);
+            _thread.IsBackground = true;
+            _thread.Start();
+        }
+
+        public void Stop()
+        {
+            _stop = true;
+            Thread t = _thread;
+            if (t != null) t.Join(1500);
+        }
+
+        private long OpenProbe()
+        {
+            foreach (string p in Hid.Paths())
+            {
+                long h = Hid.Open(p);
+                if (h <= 0) continue;
+                if (Hid.Caps(h).Contains("FF90")) return h;
+                Hid.Close(h);
+            }
+            return 0;
+        }
+
+        private void Loop()
+        {
+            int ok = 0, fail = 0, beat = 0;
+            Log("监控线程启动");
+            while (!_stop)
+            {
+                bool answered = false;
+                bool wasOnline = false;
+                int sleepMs = Prefs.PollMs;
+                try
+                {
+                    if (Prefs.PauseMonitor) { Thread.Sleep(300); continue; }
+
+                    if (_probe <= 0)
+                    {
+                        _probe = OpenProbe();
+                        if (_probe <= 0)
+                        {
+                            _openFail++;
+                            if (_openFail >= 5 && Online != false)
+                            {
+                                Online = false;
+                                Log("接收器通道不可用（可能已拔出）");
+                                Fire();
+                                ApplyOffline("接收器不在");
+                            }
+                            Thread.Sleep(500);
+                            continue;
+                        }
+                        _openFail = 0;
+                        Log("探针通道已打开");
+                    }
+
+                    // 应答往返实测 0~2ms（预热 25ms）；首次 80ms、二次确认 140ms 足够，
+                    // 二次确认比原来的 250ms 快一大截，仍能挡掉单次无线抖动
+                    wasOnline = Online == true;
+                    int readTo = (fail > 0) ? 100 : 50;
+                    Hid.WriteCmd(_probe, Hid.ProbeCmd, 120);
+                    string r = Hid.ReadIn(_probe, readTo);
+                    answered = r.StartsWith("55 11");
+
+                    if (answered) { if (ok == 0) _okAt = DateTime.Now; ok++; fail = 0; _lastOkAt = DateTime.Now; }
+                    else { if (fail == 0) _failAt = DateTime.Now; fail++; ok = 0; }
+
+                    if (r.StartsWith("ERR:"))
+                    {
+                        Hid.Close(_probe); _probe = 0;
+                        Log("通道异常(" + r + ")，将重开");
+                    }
+
+                    if (Online == null)
+                    {
+                        if (ok >= Debounce) { Online = true; Log("初始状态：耳机已连接"); Fire(); }
+                        else if (fail >= Debounce) { Online = false; Log("初始状态：耳机未连接"); Fire(); ApplyOffline("启动时未连接"); }
+                    }
+                    else if (Online == true && fail >= Debounce)
+                    {
+                        int judge = (int)(DateTime.Now - _failAt).TotalMilliseconds;
+                        int sinceOk = _lastOkAt == DateTime.MinValue ? -1 : (int)(DateTime.Now - _lastOkAt).TotalMilliseconds;
+                        Online = false;
+                        Log("检测到耳机断开（判定 " + judge + " ms，距最后一次应答 " + sinceOk + " ms）");
+                        Fire(); ApplyOffline("断连");
+                    }
+                    else if (Online == false && ok >= Debounce)
+                    {
+                        Online = true; Log("检测到耳机已连上（判定耗时 " + (int)(DateTime.Now - _okAt).TotalMilliseconds + " ms）"); Fire(); ApplyOnline("重连");
+                    }
+
+                    // 没应答就立刻复查，别空等一整轮；刚恢复应答时也尽快确认连上
+                    if (!answered) sleepMs = 0;
+                    else if (answered != wasOnline || Online == null) sleepMs = 40;
+
+                    // 每约 60 秒留一行心跳，确认监控线程真的在跑（排查「日志一片空白」用）
+                    if (++beat >= 400)
+                    {
+                        beat = 0;
+                        Log("[心跳] " + (Online == true ? "判定在线" : "判定离线") + "，本次应答=" + (answered ? "有" : "无"));
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Log("监控异常: " + ex.Message);
+                    if (_probe > 0) { Hid.Close(_probe); _probe = 0; }
+                    Thread.Sleep(800);
+                    continue;
+                }
+                Thread.Sleep(sleepMs);
+            }
+            if (_probe > 0) { Hid.Close(_probe); _probe = 0; }
+            Log("监控线程结束");
+        }
+
+        private void ApplyOffline(string reason)
+        {
+            _tJudge = DateTime.Now;
+            string target = Prefs.OfflineId;
+            if (string.IsNullOrEmpty(target)) { Log("未设置「断开后切换到」，跳过"); return; }
+            string cur = Audio.GetDefaultId();
+            if (cur == target) { Log("当前已是目标设备，无需切换"); return; }
+            if (!Audio.IsHeadset(cur)) { Log("当前默认不是耳机（" + Audio.NameOf(cur) + "），不抢"); return; }
+            SwitchTo(target, reason);
+        }
+
+        private void ApplyOnline(string reason)
+        {
+            _tJudge = DateTime.Now;
+            string target = Prefs.OnlineId;
+            if (string.IsNullOrEmpty(target)) target = Audio.FindHeadsetId();
+            if (string.IsNullOrEmpty(target)) { Log("没找到耳机的输出端点，跳过"); return; }
+            string cur = Audio.GetDefaultId();
+            if (cur == target) { Log("当前已是耳机，无需切换"); return; }
+            bool okToTake = (cur == "") || (Prefs.OfflineId.Length > 0 && cur == Prefs.OfflineId);
+            if (!okToTake) { Log("当前默认是别的设备（" + Audio.NameOf(cur) + "），不抢"); return; }
+            SwitchTo(target, reason);
+        }
+
+        public void SwitchTo(string target, string reason)
+        {
+            DateTime t0 = DateTime.Now;
+            int prep = _tJudge == DateTime.MinValue ? -1 : (int)(t0 - _tJudge).TotalMilliseconds;
+            string res = Audio.SetDefault(target);
+            int callMs = (int)(DateTime.Now - t0).TotalMilliseconds;
+            Thread.Sleep(60);
+            string now = Audio.GetDefaultId();
+            string nm = Audio.NameOf(target);
+            Log("切换(" + reason + ") -> " + nm + " : " + res + " ; 生效=" + (now == target ? "是" : "否(" + Audio.NameOf(now) + ")") + " ; 判定→调用 " + prep + " ms, 调用 " + callMs + " ms");
+            LastSwitchTo = nm;
+            if (now == target)
+            {
+                // 目标端点空闲时会被 Windows 挂起，切换后要重新唤醒才能出声。
+                // 播一段静音把音频引擎叫起来，能明显缩短「切完到真的听得到声音」的间隔。
+                Wake.Warm();
+                if (OnSwitched != null) OnSwitched(nm);
+            }
+        }
+    }
+
+    // ========================= 唤醒音频引擎 =========================
+    internal static class Wake
+    {
+        [DllImport("winmm.dll", SetLastError = true)]
+        private static extern bool PlaySound(IntPtr data, IntPtr hmod, uint flags);
+
+        private static byte[] _wav;
+        private static GCHandle _pin;
+
+        private static byte[] BuildWave(int ms, int rate)
+        {
+            int samples = rate * ms / 1000;
+            int dataLen = samples;
+            using (MemoryStream ms2 = new MemoryStream())
+            {
+                BinaryWriter w = new BinaryWriter(ms2);
+                w.Write(new char[] { 'R', 'I', 'F', 'F' });
+                w.Write(36 + dataLen);
+                w.Write(new char[] { 'W', 'A', 'V', 'E', 'f', 'm', 't', ' ' });
+                w.Write(16);
+                w.Write((short)1);          // PCM
+                w.Write((short)1);          // 单声道
+                w.Write(rate);
+                w.Write(rate);              // byte rate = rate * 1ch * 1byte
+                w.Write((short)1);          // block align
+                w.Write((short)8);          // 8 bit
+                w.Write(new char[] { 'd', 'a', 't', 'a' });
+                w.Write(dataLen);
+                for (int i = 0; i < dataLen; i++) w.Write((byte)0x80);  // 8bit 静音中点
+                w.Flush();
+                return ms2.ToArray();
+            }
+        }
+
+        public static void Warm()
+        {
+            try
+            {
+                if (_wav == null)
+                {
+                    _wav = BuildWave(120, 8000);
+                    _pin = GCHandle.Alloc(_wav, GCHandleType.Pinned);
+                }
+                // SND_MEMORY | SND_ASYNC | SND_NODEFAULT
+                PlaySound(_pin.AddrOfPinnedObject(), IntPtr.Zero, 0x0004 | 0x0001 | 0x0002);
+            }
+            catch { }
+        }
+    }
+
+    // 主界面（MainForm）已移到 ui.cs，与 Dpi/圆角控件放在一起
+
+
+    // ========================= 内存回收 =========================
+    internal static class Mem
+    {
+        [DllImport("kernel32.dll")]
+        private static extern IntPtr GetCurrentProcess();
+        [DllImport("psapi.dll")]
+        private static extern bool EmptyWorkingSet(IntPtr h);
+
+        public static void Trim()
+        {
+            try
+            {
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+                GC.Collect();
+                EmptyWorkingSet(GetCurrentProcess());
+            }
+            catch { }
+        }
+    }
+
+    // ========================= 托盘 =========================
+    internal class TrayApp : ApplicationContext
+    {
+        private readonly NotifyIcon _ni;
+        private readonly Engine _engine;
+        private MainForm _form;
+        private readonly ToolStripMenuItem _miPause;
+        private readonly ToolStripMenuItem _miAutoStart;
+
+        public TrayApp()
+        {
+            _engine = new Engine();
+
+            ContextMenuStrip menu = new ContextMenuStrip();
+            menu.Font = new Font("Microsoft YaHei UI", 9f);
+
+            ToolStripMenuItem miOpen = new ToolStripMenuItem("打开主界面");
+            miOpen.Font = new Font("Microsoft YaHei UI", 9f, FontStyle.Bold);
+            miOpen.Click += delegate { ShowForm(); };
+            menu.Items.Add(miOpen);
+            menu.Items.Add(new ToolStripSeparator());
+
+            _miPause = new ToolStripMenuItem("暂停监控");
+            _miPause.Click += delegate
+            {
+                Prefs.PauseMonitor = !Prefs.PauseMonitor;
+                Prefs.Save();
+                _miPause.Checked = Prefs.PauseMonitor;
+                Prefs.Log("暂停监控 = " + (Prefs.PauseMonitor ? "是" : "否"));
+                UpdateTip();
+                if (_form != null && !_form.IsDisposed) _form.UpdateLabels();
+            };
+            menu.Items.Add(_miPause);
+
+            _miAutoStart = new ToolStripMenuItem("开机自动启动");
+            _miAutoStart.Click += delegate
+            {
+                bool target = !Prefs.GetAutoStart();
+                Prefs.SetAutoStart(target);
+                _miAutoStart.Checked = target;
+                Prefs.Log("开机自启 = " + (target ? "开" : "关"));
+            };
+            menu.Items.Add(_miAutoStart);
+
+            menu.Items.Add(new ToolStripSeparator());
+            ToolStripMenuItem miExit = new ToolStripMenuItem("退出");
+            miExit.Click += delegate
+            {
+                Prefs.Log("用户退出程序");
+                _engine.Stop();
+                _ni.Visible = false;
+                ExitThread();
+            };
+            menu.Items.Add(miExit);
+
+            Icon ico = null;
+            try { ico = new Icon(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "app.ico"), SystemInformation.SmallIconSize); }
+            catch { ico = SystemIcons.Application; }
+
+            _ni = new NotifyIcon();
+            _ni.Icon = ico;
+            _ni.Text = "MCHOSE 耳机自动切换";
+            _ni.Visible = true;
+            _ni.ContextMenuStrip = menu;
+            _ni.DoubleClick += delegate { ShowForm(); };
+
+            _miPause.Checked = Prefs.PauseMonitor;
+            _miAutoStart.Checked = Prefs.GetAutoStart();
+
+            _engine.OnState += delegate { UpdateTipSafe(); };
+            _engine.OnSwitched += delegate (string name)
+            {
+                if (_ni.Visible)
+                {
+                    try { _ni.ShowBalloonTip(1500, "已切换播放设备", name, ToolTipIcon.Info); } catch { }
+                }
+                UpdateTipSafe();
+            };
+            _engine.Start();
+
+            Prefs.Log("程序启动，耳机端点=" + (Audio.FindHeadsetId() == null ? "(未找到)" : Audio.NameOf(Audio.FindHeadsetId())));
+            UpdateTip();
+            StartShowListener();
+        }
+
+        private void UpdateTipSafe()
+        {
+            try
+            {
+                if (_ni.ContextMenuStrip != null && _ni.ContextMenuStrip.InvokeRequired)
+                    _ni.ContextMenuStrip.BeginInvoke(new Action(UpdateTip));
+                else UpdateTip();
+            }
+            catch { }
+        }
+
+        private void UpdateTip()
+        {
+            string s;
+            if (Prefs.PauseMonitor) s = "MCHOSE 自动切换 · 已暂停";
+            else if (_engine.Online == true) s = "MCHOSE 耳机：已连接";
+            else if (_engine.Online == false) s = "MCHOSE 耳机：已断开";
+            else s = "MCHOSE 耳机：检测中";
+            if (s.Length > 60) s = s.Substring(0, 60);
+            try { _ni.Text = s; } catch { }
+        }
+
+        private void ShowForm()
+        {
+            if (_form == null || _form.IsDisposed) _form = new MainForm(_engine);
+            _form.Show();
+            if (_form.WindowState == FormWindowState.Minimized) _form.WindowState = FormWindowState.Normal;
+            _form.Activate();
+            _form.BringToFront();
+        }
+
+        // 监听「再次启动程序」的唤醒请求（UI 线程 Timer 轮询请求文件，最可靠）
+        public void StartShowListener()
+        {
+            string flag = Path.Combine(Prefs.Dir, "show.request");
+            try { if (File.Exists(flag)) File.Delete(flag); } catch { }
+            System.Windows.Forms.Timer tm = new System.Windows.Forms.Timer();
+            tm.Interval = 500;
+            tm.Tick += delegate
+            {
+                try
+                {
+                    if (File.Exists(flag))
+                    {
+                        try { File.Delete(flag); } catch { }
+                        ShowForm();
+                    }
+                }
+                catch { }
+            };
+            tm.Start();
+        }
+    }
+
+    // ========================= 入口 =========================
+    internal static class Program
+    {
+        private static Mutex _mutex;
+
+        [STAThread]
+        private static void Main(string[] args)
+        {
+            // 必须先声明 DPI 感知，再创建任何窗口，否则 150% 缩放下整窗会被位图拉伸、字体发虚
+            Dpi.Init();
+
+            // 命令行自检：--test-switch 立即切到配置的目标设备后退出
+            if (args != null && args.Length > 0 && args[0] == "--test-switch")
+            {
+                Prefs.Init();
+                string target = Prefs.OfflineId;
+                if (string.IsNullOrEmpty(target))
+                {
+                    Endpoint d = Audio.PickDefaultOffline();
+                    if (d != null) target = d.Id;
+                }
+                Prefs.Log("[自检] 目标=" + Audio.NameOf(target) + " 当前=" + Audio.NameOf(Audio.GetDefaultId()));
+                string res = Audio.SetDefault(target);
+                Thread.Sleep(200);
+                bool ok = Audio.GetDefaultId() == target;
+                Prefs.Log("[自检] SetDefault 返回 " + res + " 生效=" + (ok ? "是" : "否"));
+                Environment.Exit(ok ? 0 : 2);
+            }
+
+            bool created;
+            _mutex = new Mutex(true, "Global\\MCHOSE-AutoSwitch-Exe-v1", out created);
+            if (!created)
+            {
+                // 已经在运行：写请求文件让它把主界面弹出来，然后退出
+                try
+                {
+                    Prefs.Init();
+                    File.WriteAllText(Path.Combine(Prefs.Dir, "show.request"), DateTime.Now.ToString("O"));
+                }
+                catch
+                {
+                    MessageBox.Show("MCHOSE 自动切换已经在运行了，请查看任务栏右下角的托盘图标。",
+                        "MCHOSE 自动切换", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                }
+                return;
+            }
+
+            Prefs.Init();
+
+            // 首次运行：自动选一个合理的默认目标扬声器
+            if (string.IsNullOrEmpty(Prefs.OfflineId))
+            {
+                Endpoint def = Audio.PickDefaultOffline();
+                if (def != null)
+                {
+                    Prefs.OfflineId = def.Id;
+                    Prefs.OfflineName = def.Name;
+                    Prefs.Save();
+                    Prefs.Log("首次运行，默认「断开后切换到」=" + def.Name);
+                }
+                else Prefs.Log("首次运行但没找到可用的输出设备");
+            }
+
+            Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
+            Application.ThreadException += delegate (object s, ThreadExceptionEventArgs e)
+            {
+                Prefs.Log("未处理异常: " + e.Exception.Message);
+            };
+            AppDomain.CurrentDomain.UnhandledException += delegate (object s, UnhandledExceptionEventArgs e)
+            {
+                Prefs.Log("致命异常: " + e.ExceptionObject);
+            };
+            Application.Run(new TrayApp());
+        }
+    }
+}
+

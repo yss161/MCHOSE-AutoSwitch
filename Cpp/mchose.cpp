@@ -1,0 +1,1529 @@
+// ============================================================
+//  MCHOSE 耳机自动切换 —— 原生 C++ 版
+//  Win32 + GDI/GDI+ 自绘界面，不依赖任何运行时
+//  功能与 C# 版一致：HID 探针判定耳机在线、自动切默认播放设备、
+//  托盘常驻、开机自启、配置与日志
+// ============================================================
+#ifndef UNICODE
+#define UNICODE
+#endif
+
+#include <windows.h>
+#include <windowsx.h>
+#include <commctrl.h>
+#include <shellapi.h>
+#include <setupapi.h>
+#include <hidsdi.h>
+#include <gdiplus.h>
+#include <objbase.h>
+#include <mmsystem.h>
+#include <stdlib.h>
+#include <cwctype>
+
+#include <string>
+#include <vector>
+#include <cstdio>
+#include <cstdarg>
+#include <cstring>
+#include <hidpi.h>
+#include <cwchar>
+#include <algorithm>
+
+#pragma comment(lib, "comctl32.lib")
+
+using namespace Gdiplus;
+
+// ---------------- 颜色 ----------------
+static const COLORREF C_BG = RGB(0xF5, 0xF7, 0xFA);
+static const COLORREF C_CARD = RGB(0xFF, 0xFF, 0xFF);
+static const COLORREF C_BORDER = RGB(0xE6, 0xEB, 0xF2);
+static const COLORREF C_TEXT_MAIN = RGB(0x1F, 0x27, 0x33);
+static const COLORREF C_TEXT_SUB = RGB(0x5C, 0x67, 0x75);
+static const COLORREF C_TEXT_MUTED = RGB(0x8A, 0x94, 0xA6);
+static const COLORREF C_PRIMARY = RGB(0x2E, 0x94, 0x8C);
+static const COLORREF C_PRIMARY_HOVER = RGB(0x37, 0xA6, 0x9D);
+static const COLORREF C_PRIMARY_DOWN = RGB(0x20, 0x6E, 0x69);
+static const COLORREF C_BTN_BORDER = RGB(0xDC, 0xE3, 0xEC);
+static const COLORREF C_BTN_HOVER = RGB(0xF4, 0xF8, 0xFC);
+static const COLORREF C_BTN_DOWN = RGB(0xE9, 0xF0, 0xF6);
+static const COLORREF C_BTN_TEXT = RGB(0x33, 0x40, 0x4F);
+
+// ---------------- 全局 ----------------
+static HINSTANCE g_hInst = NULL;
+static HWND g_hWnd = NULL;
+static int g_dpi = 96;
+static float g_scale = 1.0f;
+static GdiplusStartupInput g_gdiIn;
+static ULONG_PTR g_gdiToken = 0;
+
+static int S(int v) { return (int)(v * g_scale + 0.5f); }
+
+// ---------------- 工具 ----------------
+static std::wstring Fmt(const wchar_t* fmt, ...)
+{
+    wchar_t buf[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    _vsnwprintf(buf, 1023, fmt, ap);
+    va_end(ap);
+    buf[1023] = 0;
+    return std::wstring(buf);
+}
+
+static std::wstring Upper(std::wstring s)
+{
+    for (size_t i = 0; i < s.size(); i++) s[i] = towupper(s[i]);
+    return s;
+}
+
+static bool Contains(const std::wstring& s, const wchar_t* sub)
+{
+    return s.find(sub) != std::wstring::npos;
+}
+
+// UTF-8 追加写文件
+static void AppendUtf8(const std::wstring& path, const std::wstring& text)
+{
+    HANDLE h = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+        NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return;
+    int len = WideCharToMultiByte(CP_UTF8, 0, text.c_str(), (int)text.size(), NULL, 0, NULL, NULL);
+    if (len > 0)
+    {
+        std::string u8(len, 0);
+        WideCharToMultiByte(CP_UTF8, 0, text.c_str(), (int)text.size(), &u8[0], len, NULL, NULL);
+        DWORD w = 0;
+        WriteFile(h, u8.data(), (DWORD)u8.size(), &w, NULL);
+    }
+    CloseHandle(h);
+}
+
+// ---------------- 配置 ----------------
+struct Endpoint
+{
+    std::wstring Id;
+    std::wstring Name;
+    bool Active;
+};
+
+struct PrefsT
+{
+    std::wstring Dir;
+    std::wstring IniPath;
+    std::wstring LogPath;
+    std::wstring OfflineId;
+    std::wstring OfflineName;
+    std::wstring OnlineId;
+    int PollMs;
+    bool Pause;
+
+    PrefsT() : PollMs(100), Pause(false) {}
+};
+
+static PrefsT g_pref;
+static CRITICAL_SECTION g_logLock;
+static CRITICAL_SECTION g_cfgLock;
+
+static void PrefsInit()
+{
+    wchar_t appdata[MAX_PATH];
+    DWORD n = GetEnvironmentVariableW(L"APPDATA", appdata, MAX_PATH);
+    g_pref.Dir = (n > 0 && n < MAX_PATH) ? appdata : L".";
+    g_pref.Dir += L"\\MCHOSE-AutoSwitch-Cpp";
+    CreateDirectoryW(g_pref.Dir.c_str(), NULL);
+    g_pref.IniPath = g_pref.Dir + L"\\settings.ini";
+    g_pref.LogPath = g_pref.Dir + L"\\app.log";
+
+    if (GetFileAttributesW(g_pref.IniPath.c_str()) == INVALID_FILE_ATTRIBUTES) return;
+
+    wchar_t buf[2048];
+    auto rd = [&](const wchar_t* key) -> std::wstring {
+        buf[0] = 0;
+        GetPrivateProfileStringW(L"cfg", key, L"", buf, 2047, g_pref.IniPath.c_str());
+        return std::wstring(buf);
+    };
+    g_pref.OfflineId = rd(L"OfflineId");
+    g_pref.OfflineName = rd(L"OfflineName");
+    g_pref.OnlineId = rd(L"OnlineId");
+    std::wstring pm = rd(L"PollMs");
+    if (pm.size() > 0) g_pref.PollMs = _wtoi(pm.c_str());
+    g_pref.Pause = (rd(L"PauseMonitor") == L"1");
+    if (g_pref.PollMs < 60) g_pref.PollMs = 100;
+}
+
+static void PrefsSave()
+{
+    EnterCriticalSection(&g_cfgLock);
+    WritePrivateProfileStringW(L"cfg", L"OfflineId", g_pref.OfflineId.c_str(), g_pref.IniPath.c_str());
+    WritePrivateProfileStringW(L"cfg", L"OfflineName", g_pref.OfflineName.c_str(), g_pref.IniPath.c_str());
+    WritePrivateProfileStringW(L"cfg", L"OnlineId", g_pref.OnlineId.c_str(), g_pref.IniPath.c_str());
+    WritePrivateProfileStringW(L"cfg", L"PollMs", Fmt(L"%d", g_pref.PollMs).c_str(), g_pref.IniPath.c_str());
+    WritePrivateProfileStringW(L"cfg", L"PauseMonitor", g_pref.Pause ? L"1" : L"0", g_pref.IniPath.c_str());
+    LeaveCriticalSection(&g_cfgLock);
+}
+
+static void Log(const std::wstring& msg);
+
+// 开机自启
+static const wchar_t* RUNKEY = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+static const wchar_t* RUNNAME = L"MCHOSE AutoSwitch Cpp";
+
+static bool GetAutoStart()
+{
+    HKEY k = NULL;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, RUNKEY, 0, KEY_READ, &k) != ERROR_SUCCESS) return false;
+    bool has = false;
+    wchar_t buf[1024];
+    DWORD sz = sizeof(buf), type = 0;
+    has = (RegQueryValueExW(k, RUNNAME, NULL, &type, (LPBYTE)buf, &sz) == ERROR_SUCCESS);
+    RegCloseKey(k);
+    return has;
+}
+
+static void SetAutoStart(bool on)
+{
+    HKEY k = NULL;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, RUNKEY, 0, KEY_SET_VALUE, &k) != ERROR_SUCCESS) return;
+    if (on)
+    {
+        wchar_t path[MAX_PATH]; path[0] = 0;
+        GetModuleFileNameW(NULL, path, MAX_PATH);
+        std::wstring v = Fmt(L"\"%s\"", path);
+        RegSetValueExW(k, RUNNAME, 0, REG_SZ, (const BYTE*)v.c_str(), (DWORD)((v.size() + 1) * sizeof(wchar_t)));
+    }
+    else RegDeleteValueW(k, RUNNAME);
+    RegCloseKey(k);
+}
+
+// ---------------- 日志 ----------------
+static void Log(const std::wstring& msg)
+{
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    std::wstring line = Fmt(L"[%04d-%02d-%02d %02d:%02d:%02d.%03d] ",
+        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds) + msg + L"\r\n";
+    EnterCriticalSection(&g_logLock);
+    AppendUtf8(g_pref.LogPath, line);
+    LeaveCriticalSection(&g_logLock);
+}
+
+// ---------------- COM 接口（自己声明，避免额外依赖）----------------
+static const CLSID CLSID_Enumerator = { 0xBCDE0395, 0xE52F, 0x467C, { 0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E } };
+static const IID IID_IMMDeviceEnumeratorX = { 0xA95664D2, 0x9614, 0x4F35, { 0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6 } };
+static const IID IID_IMMDeviceX = { 0xD666063F, 0x1587, 0x4E43, { 0x81, 0xF1, 0xB9, 0x48, 0xE8, 0x07, 0x36, 0x3F } };
+static const CLSID CLSID_PolicyConfig = { 0x870AF99C, 0x171D, 0x4F9E, { 0xAF, 0x0D, 0xE6, 0x3D, 0xF4, 0x0C, 0x2B, 0xC9 } };
+static const IID IID_IPolicyConfigX = { 0xF8679F50, 0x850A, 0x41CF, { 0x9C, 0x72, 0x43, 0x0F, 0x29, 0x02, 0x90, 0xC8 } };
+
+struct IMMDeviceX : public IUnknown
+{
+    virtual HRESULT STDMETHODCALLTYPE Activate(const IID& iid, DWORD ctx, void* p, void** out) = 0;
+    virtual HRESULT STDMETHODCALLTYPE OpenPropertyStore(DWORD access, void** store) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetId(LPWSTR* id) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetState(DWORD* state) = 0;
+};
+
+struct IMMDeviceEnumeratorX : public IUnknown
+{
+    virtual HRESULT STDMETHODCALLTYPE EnumAudioEndpoints(int flow, DWORD mask, void** out) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetDefaultAudioEndpoint(int flow, int role, IMMDeviceX** dev) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetDevice(LPCWSTR id, IMMDeviceX** dev) = 0;
+    virtual HRESULT STDMETHODCALLTYPE RegisterEndpointNotificationCallback(void* cb) = 0;
+    virtual HRESULT STDMETHODCALLTYPE UnregisterEndpointNotificationCallback(void* cb) = 0;
+};
+
+struct IPolicyConfigX : public IUnknown
+{
+    virtual HRESULT STDMETHODCALLTYPE GetMixFormat(LPCWSTR, void**) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetDeviceFormat(LPCWSTR, int, void**) = 0;
+    virtual HRESULT STDMETHODCALLTYPE ResetDeviceFormat(LPCWSTR) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetDeviceFormat(LPCWSTR, void*, void*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetProcessingPeriod(LPCWSTR, int, void*, void*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetProcessingPeriod(LPCWSTR, void*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetShareMode(LPCWSTR, void*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetShareMode(LPCWSTR, void*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetPropertyValue(LPCWSTR, const void*, void*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetPropertyValue(LPCWSTR, const void*, void*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetDefaultEndpoint(LPCWSTR id, int role) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetEndpointVisibility(LPCWSTR, int) = 0;
+};
+
+// ---------------- 音频 ----------------
+static const wchar_t* RENDER_KEY = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\MMDevices\\Audio\\Render";
+static const wchar_t* PK_NAME = L"{b3f8fa53-0004-438e-9003-51a46e139bfc},6";
+static const wchar_t* PK_FORM = L"{a45c254e-df1c-4efd-8020-67d146a850e0},2";
+
+static std::wstring RegStr(HKEY root, const std::wstring& sub, const wchar_t* val)
+{
+    std::wstring out;
+    HKEY k = NULL;
+    if (RegOpenKeyExW(root, sub.c_str(), 0, KEY_READ, &k) != ERROR_SUCCESS) return out;
+    wchar_t buf[1024];
+    DWORD sz = sizeof(buf), type = 0;
+    if (RegQueryValueExW(k, val, NULL, &type, (LPBYTE)buf, &sz) == ERROR_SUCCESS && (type == REG_SZ || type == REG_EXPAND_SZ))
+    {
+        buf[(sz / sizeof(wchar_t)) < 1023 ? (sz / sizeof(wchar_t)) : 1023] = 0;
+        out = buf;
+    }
+    RegCloseKey(k);
+    return out;
+}
+
+static std::vector<Endpoint> ListRender()
+{
+    std::vector<Endpoint> list;
+    HKEY root = NULL;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, RENDER_KEY, 0, KEY_READ, &root) != ERROR_SUCCESS) return list;
+
+    DWORD idx = 0;
+    wchar_t name[256];
+    DWORD nlen = 0;
+    while (true)
+    {
+        nlen = 255;
+        if (RegEnumKeyExW(root, idx++, name, &nlen, NULL, NULL, NULL, NULL) != ERROR_SUCCESS) break;
+        std::wstring guid(name, nlen);
+        std::wstring sub = std::wstring(RENDER_KEY) + L"\\" + guid;
+
+        DWORD state = 0, sz = sizeof(state), type = 0;
+        HKEY k = NULL;
+        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, sub.c_str(), 0, KEY_READ, &k) == ERROR_SUCCESS)
+        {
+            RegQueryValueExW(k, L"DeviceState", NULL, &type, (LPBYTE)&state, &sz);
+            RegCloseKey(k);
+        }
+        std::wstring props = sub + L"\\Properties";
+        std::wstring devName = RegStr(HKEY_LOCAL_MACHINE, props, PK_NAME);
+        if (devName.empty()) continue;
+        std::wstring formName = RegStr(HKEY_LOCAL_MACHINE, props, PK_FORM);
+
+        Endpoint ep;
+        ep.Id = L"{0.0.0.00000000}." + guid;
+        ep.Name = formName.empty() ? devName : (devName + L" (" + formName + L")");
+        ep.Active = (state == 1);
+        list.push_back(ep);
+    }
+    RegCloseKey(root);
+
+    std::sort(list.begin(), list.end(), [](const Endpoint& a, const Endpoint& b) {
+        if (a.Active != b.Active) return a.Active;
+        return _wcsicmp(a.Name.c_str(), b.Name.c_str()) < 0;
+        });
+    return list;
+}
+
+static std::wstring NameOf(const std::wstring& id)
+{
+    if (id.empty()) return L"(无)";
+    std::vector<Endpoint> list = ListRender();
+    for (size_t i = 0; i < list.size(); i++)
+        if (list[i].Id == id) return list[i].Name;
+    return id;
+}
+
+static std::wstring FindHeadsetId()
+{
+    std::vector<Endpoint> list = ListRender();
+    for (size_t i = 0; i < list.size(); i++)
+        if (list[i].Active && Contains(Upper(list[i].Name), L"MCHOSE")) return list[i].Id;
+    return L"";
+}
+
+static bool IsHeadset(const std::wstring& id)
+{
+    if (id.empty()) return false;
+    if (Contains(Upper(NameOf(id)), L"MCHOSE")) return true;
+    std::wstring h = FindHeadsetId();
+    return !h.empty() && h == id;
+}
+
+static Endpoint* PickDefaultOffline(std::vector<Endpoint>& holder)
+{
+    holder = ListRender();
+    for (size_t i = 0; i < holder.size(); i++)
+        if (holder[i].Active && Contains(Upper(holder[i].Name), L"REALTEK")) return &holder[i];
+    for (size_t i = 0; i < holder.size(); i++)
+    {
+        std::wstring un = Upper(holder[i].Name);
+        if (holder[i].Active && !Contains(un, L"MCHOSE") && !Contains(un, L"MIXLINE") && !Contains(un, L"NVIDIA") && !Contains(un, L"网易"))
+            return &holder[i];
+    }
+    for (size_t i = 0; i < holder.size(); i++)
+        if (holder[i].Active && !Contains(Upper(holder[i].Name), L"MCHOSE")) return &holder[i];
+    return NULL;
+}
+
+static std::wstring AudioGetDefaultId()
+{
+    std::wstring out;
+    IMMDeviceEnumeratorX* en = NULL;
+    if (FAILED(CoCreateInstance(CLSID_Enumerator, NULL, CLSCTX_ALL, IID_IMMDeviceEnumeratorX, (void**)&en)) || !en)
+        return out;
+    IMMDeviceX* dev = NULL;
+    if (SUCCEEDED(en->GetDefaultAudioEndpoint(0, 1, &dev)) && dev)
+    {
+        LPWSTR id = NULL;
+        if (SUCCEEDED(dev->GetId(&id)) && id)
+        {
+            out = id;
+            CoTaskMemFree(id);
+        }
+        dev->Release();
+    }
+    en->Release();
+    return out;
+}
+
+static std::wstring AudioSetDefault(const std::wstring& id)
+{
+    IPolicyConfigX* pc = NULL;
+    HRESULT hr = CoCreateInstance(CLSID_PolicyConfig, NULL, CLSCTX_ALL, IID_IPolicyConfigX, (void**)&pc);
+    if (FAILED(hr) || !pc) return Fmt(L"CoCreate 失败 0x%08X", hr);
+    std::wstring r;
+    for (int role = 0; role <= 2; role++)
+    {
+        HRESULT h = pc->SetDefaultEndpoint(id.c_str(), role);
+        r += Fmt(L"r%d=0x%08X ", role, h);
+    }
+    pc->Release();
+    return r;
+}
+
+// 播一小段静音，把目标端点的音频引擎叫起来，缩短「切完到真的出声」的间隔
+static void WakeAudio()
+{
+    // 用 PlaySound 播放内存里的静音 WAV
+    static std::vector<BYTE> wav;
+    if (wav.empty())
+    {
+        int rate = 8000, ms = 120;
+        int dataLen = rate * ms / 1000;
+        int total = 44 + dataLen;
+        wav.resize(total);
+        BYTE* p = &wav[0];
+        memcpy(p, "RIFF", 4);
+        *(int*)(p + 4) = 36 + dataLen;
+        memcpy(p + 8, "WAVEfmt ", 8);
+        *(int*)(p + 16) = 16;
+        *(short*)(p + 20) = 1;
+        *(short*)(p + 22) = 1;
+        *(int*)(p + 24) = rate;
+        *(int*)(p + 28) = rate;
+        *(short*)(p + 32) = 1;
+        *(short*)(p + 34) = 8;
+        memcpy(p + 36, "data", 4);
+        *(int*)(p + 40) = dataLen;
+        memset(p + 44, 0x80, dataLen);
+    }
+    PlaySoundA((LPCSTR)&wav[0], NULL, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
+}
+
+// ---------------- HID 探针 ----------------
+static const BYTE PROBE_CMD[4] = { 0x55, 0x11, 0x02, 0x00 };
+
+static std::vector<std::wstring> HidPaths()
+{
+    std::vector<std::wstring> list;
+    GUID hid = { 0x4d1e55b2, 0xf16f, 0x11cf, { 0x88, 0xcb, 0x00, 0x11, 0x11, 0x00, 0x00, 0x30 } };
+    HDEVINFO set = SetupDiGetClassDevsW(&hid, NULL, NULL, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
+    if (set == INVALID_HANDLE_VALUE) return list;
+
+    SP_DEVICE_INTERFACE_DATA did;
+    did.cbSize = sizeof(did);
+    for (DWORD i = 0; SetupDiEnumDeviceInterfaces(set, NULL, &hid, i, &did); i++)
+    {
+        DWORD req = 0;
+        SetupDiGetDeviceInterfaceDetailW(set, &did, NULL, 0, &req, NULL);
+        if (req == 0) continue;
+        std::vector<BYTE> buf(req);
+        SP_DEVICE_INTERFACE_DETAIL_DATA_W* det = (SP_DEVICE_INTERFACE_DETAIL_DATA_W*)&buf[0];
+        det->cbSize = sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W);
+        if (SetupDiGetDeviceInterfaceDetailW(set, &did, det, req, &req, NULL))
+        {
+            std::wstring p = det->DevicePath;
+            std::wstring lo = p;
+            for (size_t k = 0; k < lo.size(); k++) lo[k] = towlower(lo[k]);
+            if (Contains(lo, L"vid_291d")) list.push_back(p);
+        }
+    }
+    SetupDiDestroyDeviceInfoList(set);
+    return list;
+}
+
+static bool HidIsProbeChannel(HANDLE h)
+{
+    PHIDP_PREPARSED_DATA pp = NULL;
+    if (!HidD_GetPreparsedData(h, &pp)) return false;
+    HIDP_CAPS caps;
+    bool ok = (HidP_GetCaps(pp, &caps) == HIDP_STATUS_SUCCESS) && caps.UsagePage == 0xFF90;
+    HidD_FreePreparsedData(pp);
+    return ok;
+}
+
+struct Probe
+{
+    HANDLE h;
+
+    Probe() : h(INVALID_HANDLE_VALUE) {}
+
+    bool Open()
+    {
+        std::vector<std::wstring> paths = HidPaths();
+        for (size_t i = 0; i < paths.size(); i++)
+        {
+            HANDLE hh = CreateFileW(paths[i].c_str(), GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
+            if (hh == INVALID_HANDLE_VALUE) continue;
+            if (HidIsProbeChannel(hh)) { h = hh; return true; }
+            CloseHandle(hh);
+        }
+        return false;
+    }
+
+    void Close()
+    {
+        if (h != INVALID_HANDLE_VALUE) { CloseHandle(h); h = INVALID_HANDLE_VALUE; }
+    }
+
+    // 返回 true 表示有应答
+    bool Ask(int timeoutMs)
+    {
+        if (h == INVALID_HANDLE_VALUE) return false;
+
+        BYTE out[64];
+        memset(out, 0, sizeof(out));
+        memcpy(out, PROBE_CMD, 4);
+
+        OVERLAPPED ov;
+        memset(&ov, 0, sizeof(ov));
+        ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+        DWORD wrote = 0;
+        bool ok = false;
+        if (WriteFile(h, out, 64, NULL, &ov))
+            ok = true;
+        else if (GetLastError() == ERROR_IO_PENDING)
+        {
+            if (WaitForSingleObject(ov.hEvent, 120) == WAIT_OBJECT_0) { GetOverlappedResult(h, &ov, &wrote, FALSE); ok = true; }
+            else CancelIo(h);
+        }
+        ResetEvent(ov.hEvent);
+
+        bool answered = false;
+        if (ok)
+        {
+            BYTE in[64];
+            memset(in, 0, sizeof(in));
+            DWORD got = 0;
+            memset(&ov, 0, sizeof(ov));
+            ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+            if (ReadFile(h, in, 64, NULL, &ov))
+                got = 64;
+            else if (GetLastError() == ERROR_IO_PENDING)
+            {
+                if (WaitForSingleObject(ov.hEvent, timeoutMs) == WAIT_OBJECT_0) GetOverlappedResult(h, &ov, &got, FALSE);
+                else CancelIo(h);
+            }
+            if (got >= 2 && in[0] == 0x55 && in[1] == 0x11) answered = true;
+        }
+        if (ov.hEvent) CloseHandle(ov.hEvent);
+        return answered;
+    }
+};
+
+// ---------------- 监控引擎 ----------------
+enum OnlineState { ST_UNKNOWN = -1, ST_OFFLINE = 0, ST_ONLINE = 1 };
+
+static volatile LONG g_online = ST_UNKNOWN;
+static volatile LONG g_pause = 0;
+static volatile LONG g_stop = 0;
+static HANDLE g_engineThread = NULL;
+static std::wstring g_lastSwitchTo;
+
+#define WM_APP_STATE   (WM_APP + 1)
+#define WM_APP_LOG     (WM_APP + 2)
+#define WM_APP_SWITCH  (WM_APP + 3)
+
+static void LogAndNotify(const std::wstring& msg)
+{
+    Log(msg);
+    if (g_hWnd)
+    {
+        std::wstring* p = new std::wstring(msg);
+        if (!PostMessageW(g_hWnd, WM_APP_LOG, (WPARAM)p, 0)) delete p;
+    }
+}
+
+static void SwitchTo(const std::wstring& target, const wchar_t* reason)
+{
+    LARGE_INTEGER f, t0, t1;
+    QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&t0);
+    std::wstring res = AudioSetDefault(target);
+    QueryPerformanceCounter(&t1);
+    int callMs = (int)((t1.QuadPart - t0.QuadPart) * 1000 / f.QuadPart);
+
+    Sleep(60);
+    std::wstring now = AudioGetDefaultId();
+    std::wstring nm = NameOf(target);
+    bool ok = (now == target);
+    LogAndNotify(Fmt(L"切换(%s) -> %s : %s; 生效=%s ; 调用 %d ms",
+        reason, nm.c_str(), res.c_str(), ok ? L"是" : L"否", callMs));
+    if (ok)
+    {
+        WakeAudio();
+        g_lastSwitchTo = nm;
+        if (g_hWnd)
+        {
+            std::wstring* p = new std::wstring(nm);
+            if (!PostMessageW(g_hWnd, WM_APP_SWITCH, (WPARAM)p, 0)) delete p;
+        }
+    }
+}
+
+static void ApplyOffline(const wchar_t* reason)
+{
+    if (g_pref.OfflineId.empty()) { LogAndNotify(L"未设置「断开后切换到」，跳过"); return; }
+    std::wstring cur = AudioGetDefaultId();
+    if (cur == g_pref.OfflineId) { LogAndNotify(L"当前已是目标设备，无需切换"); return; }
+    if (!IsHeadset(cur)) { LogAndNotify(L"当前默认不是耳机（" + NameOf(cur) + L"），不抢"); return; }
+    SwitchTo(g_pref.OfflineId, reason);
+}
+
+static void ApplyOnline(const wchar_t* reason)
+{
+    std::wstring target = g_pref.OnlineId;
+    if (target.empty()) target = FindHeadsetId();
+    if (target.empty()) { LogAndNotify(L"没找到耳机的输出端点，跳过"); return; }
+    std::wstring cur = AudioGetDefaultId();
+    if (cur == target) { LogAndNotify(L"当前已是耳机，无需切换"); return; }
+    bool okToTake = cur.empty() || (!g_pref.OfflineId.empty() && cur == g_pref.OfflineId);
+    if (!okToTake) { LogAndNotify(L"当前默认是别的设备（" + NameOf(cur) + L"），不抢"); return; }
+    SwitchTo(target, reason);
+}
+
+static void NotifyState()
+{
+    if (g_hWnd) PostMessageW(g_hWnd, WM_APP_STATE, 0, 0);
+}
+
+static DWORD WINAPI EngineProc(LPVOID)
+{
+    CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    Log(L"监控线程启动");
+
+    Probe probe;
+    int ok = 0, fail = 0, beat = 0;
+    int openFail = 0;
+    bool lastAnswered = false;
+
+    while (InterlockedCompareExchange(&g_stop, 0, 0) == 0)
+    {
+        int sleepMs = g_pref.PollMs;
+
+        if (InterlockedCompareExchange(&g_pause, 0, 0) != 0) { Sleep(300); continue; }
+
+        if (probe.h == INVALID_HANDLE_VALUE)
+        {
+            if (!probe.Open())
+            {
+                if (++openFail >= 5 && InterlockedCompareExchange(&g_online, 0, 0) != ST_OFFLINE)
+                {
+                    InterlockedExchange(&g_online, ST_OFFLINE);
+                    LogAndNotify(L"接收器通道不可用（可能已拔出）");
+                    NotifyState();
+                    ApplyOffline(L"接收器不在");
+                }
+                Sleep(500);
+                continue;
+            }
+            openFail = 0;
+            LogAndNotify(L"探针通道已打开");
+        }
+
+        LONG online = InterlockedCompareExchange(&g_online, 0, 0);
+        bool wasOnline = (online == ST_ONLINE);
+        int readTo = (fail > 0) ? 100 : 50;
+        bool answered = probe.Ask(readTo);
+
+        if (answered) { ok++; fail = 0; }
+        else { fail++; ok = 0; }
+
+        if (online == ST_UNKNOWN)
+        {
+            if (ok >= 2) { InterlockedExchange(&g_online, ST_ONLINE); LogAndNotify(L"初始状态：耳机已连接"); NotifyState(); }
+            else if (fail >= 2) { InterlockedExchange(&g_online, ST_OFFLINE); LogAndNotify(L"初始状态：耳机未连接"); NotifyState(); ApplyOffline(L"启动时未连接"); }
+        }
+        else if (online == ST_ONLINE && fail >= 2)
+        {
+            InterlockedExchange(&g_online, ST_OFFLINE);
+            LogAndNotify(L"检测到耳机断开");
+            NotifyState();
+            ApplyOffline(L"断连");
+        }
+        else if (online == ST_OFFLINE && ok >= 2)
+        {
+            InterlockedExchange(&g_online, ST_ONLINE);
+            LogAndNotify(L"检测到耳机已连上");
+            NotifyState();
+            ApplyOnline(L"重连");
+        }
+
+        if (!answered) sleepMs = 0;
+        else if (answered != lastAnswered) sleepMs = 40;
+        lastAnswered = answered;
+
+        if (++beat >= 400)
+        {
+            beat = 0;
+            LONG st = InterlockedCompareExchange(&g_online, 0, 0);
+            LogAndNotify(Fmt(L"[心跳] %s，本次应答=%s",
+                st == ST_ONLINE ? L"判定在线" : L"判定离线", answered ? L"有" : L"无"));
+        }
+
+        Sleep(sleepMs);
+    }
+
+    probe.Close();
+    Log(L"监控线程结束");
+    CoUninitialize();
+    return 0;
+}
+
+static void EngineStart()
+{
+    InterlockedExchange(&g_stop, 0);
+    g_engineThread = CreateThread(NULL, 0, EngineProc, NULL, 0, NULL);
+}
+
+static void EngineStop()
+{
+    InterlockedExchange(&g_stop, 1);
+    if (g_engineThread) { WaitForSingleObject(g_engineThread, 2000); CloseHandle(g_engineThread); g_engineThread = NULL; }
+}
+
+// ---------------- 界面 ----------------
+static HFONT g_fBody = NULL;      // 9pt
+static HFONT g_fCaption = NULL;   // 8.5pt bold
+static HFONT g_fStatus = NULL;    // 13.5pt bold
+static HFONT g_fSmall = NULL;     // 8.5pt
+static HFONT g_fMono = NULL;      // Consolas 8.5pt
+static HFONT g_fBtn = NULL;       // 9pt
+static HFONT g_fBtnPrimary = NULL;// 9.5pt bold
+
+static HWND g_cmbOffline = NULL, g_cmbOnline = NULL;
+static HWND g_chkAutoStart = NULL, g_chkPause = NULL;
+static HWND g_editPoll = NULL, g_updownPoll = NULL;
+static HWND g_editLog = NULL;
+static HICON g_icon = NULL;
+
+// 自绘按钮
+struct Btn
+{
+    RECT rc;
+    std::wstring text;
+    bool primary;
+    bool hover;
+    bool down;
+    int id;
+};
+enum { BTN_SAVE = 1, BTN_TEST, BTN_LOGDIR, BTN_REFRESH };
+
+static Btn g_btns[4];
+static int g_btnCount = 0;
+
+static std::vector<Endpoint> g_eps;
+static std::wstring g_curDefaultName;
+
+static HFONT MakeFont(int pt10, bool bold, const wchar_t* face)
+{
+    LOGFONTW lf;
+    memset(&lf, 0, sizeof(lf));
+    lf.lfHeight = -(int)((pt10 / 10.0f) * g_dpi / 72.0f + 0.5f);
+    lf.lfWeight = bold ? FW_BOLD : FW_NORMAL;
+    lf.lfCharSet = DEFAULT_CHARSET;
+    lf.lfQuality = CLEARTYPE_QUALITY;
+    wcsncpy(lf.lfFaceName, face, 31);
+    return CreateFontIndirectW(&lf);
+}
+
+static void BuildFonts()
+{
+    if (g_fBody) DeleteObject(g_fBody);
+    if (g_fCaption) DeleteObject(g_fCaption);
+    if (g_fStatus) DeleteObject(g_fStatus);
+    if (g_fSmall) DeleteObject(g_fSmall);
+    if (g_fMono) DeleteObject(g_fMono);
+    if (g_fBtn) DeleteObject(g_fBtn);
+    if (g_fBtnPrimary) DeleteObject(g_fBtnPrimary);
+    g_fBody = MakeFont(90, false, L"Microsoft YaHei UI");
+    g_fCaption = MakeFont(85, true, L"Microsoft YaHei UI");
+    g_fStatus = MakeFont(135, true, L"Microsoft YaHei UI");
+    g_fSmall = MakeFont(85, false, L"Microsoft YaHei UI");
+    g_fMono = MakeFont(85, false, L"Consolas");
+    g_fBtn = MakeFont(90, false, L"Microsoft YaHei UI");
+    g_fBtnPrimary = MakeFont(95, true, L"Microsoft YaHei UI");
+}
+
+static void DrawRoundRect(Graphics& g, RECT r, int radius, COLORREF fill, COLORREF border)
+{
+    GraphicsPath path;
+    float d = (float)(radius * 2);
+    RectF rf((REAL)r.left, (REAL)r.top, (REAL)(r.right - r.left - 1), (REAL)(r.bottom - r.top - 1));
+    if (d <= 0 || d > rf.Width || d > rf.Height) path.AddRectangle(rf);
+    else
+    {
+        path.AddArc(rf.X, rf.Y, d, d, 180, 90);
+        path.AddArc(rf.X + rf.Width - d, rf.Y, d, d, 270, 90);
+        path.AddArc(rf.X + rf.Width - d, rf.Y + rf.Height - d, d, d, 0, 90);
+        path.AddArc(rf.X, rf.Y + rf.Height - d, d, d, 90, 90);
+        path.CloseFigure();
+    }
+    SolidBrush b(Color(255, GetRValue(fill), GetGValue(fill), GetBValue(fill)));
+    g.FillPath(&b, &path);
+    Pen pen(Color(255, GetRValue(border), GetGValue(border), GetBValue(border)), 1.0f);
+    g.DrawPath(&pen, &path);
+}
+
+static void DrawTextGdi(HDC dc, HFONT f, COLORREF c, RECT r, const std::wstring& s, UINT flags)
+{
+    HFONT old = (HFONT)SelectObject(dc, f);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, c);
+    DrawTextW(dc, s.c_str(), (int)s.size(), &r, flags | DT_NOPREFIX);
+    SelectObject(dc, old);
+}
+
+static void RefreshEndpointList(HWND hwnd, bool keepSel)
+{
+    std::wstring keep;
+    if (keepSel)
+    {
+        int sel = (int)SendMessageW(g_cmbOffline, CB_GETCURSEL, 0, 0);
+        if (sel >= 0 && sel < (int)g_eps.size()) keep = g_eps[sel].Id;
+    }
+
+    g_eps = ListRender();
+    SendMessageW(g_cmbOffline, CB_RESETCONTENT, 0, 0);
+    SendMessageW(g_cmbOnline, CB_RESETCONTENT, 0, 0);
+
+    int selOff = -1, selOn = 0;
+    for (size_t i = 0; i < g_eps.size(); i++)
+    {
+        const wchar_t* nm = g_eps[i].Name.c_str();
+        SendMessageW(g_cmbOffline, CB_ADDSTRING, 0, (LPARAM)nm);
+        SendMessageW(g_cmbOnline, CB_ADDSTRING, 0, (LPARAM)nm);
+        if (!keep.empty() && g_eps[i].Id == keep) selOff = (int)i;
+        else if (keep.empty() && !g_pref.OfflineId.empty() && g_eps[i].Id == g_pref.OfflineId) selOff = (int)i;
+    }
+    SendMessageW(g_cmbOnline, CB_INSERTSTRING, 0, (LPARAM)L"自动识别 MCHOSE 耳机");
+    // 自动识别项：把 selOn 默认指到 0
+    if (!g_pref.OnlineId.empty())
+    {
+        for (size_t i = 0; i < g_eps.size(); i++)
+            if (g_eps[i].Id == g_pref.OnlineId) selOn = (int)i + 1;
+    }
+    SendMessageW(g_cmbOffline, CB_SETCURSEL, selOff >= 0 ? selOff : 0, 0);
+    SendMessageW(g_cmbOnline, CB_SETCURSEL, selOn, 0);
+
+    InvalidateRect(hwnd, NULL, FALSE);
+}
+
+static void UpdateLabels(HWND hwnd)
+{
+    InvalidateRect(hwnd, NULL, FALSE);
+}
+
+static void AppendLogLine(const std::wstring& line)
+{
+    if (!g_editLog) return;
+    // 只读 Edit 会拒绝 EM_REPLACESEL，临时解除再恢复
+    SendMessageW(g_editLog, EM_SETREADONLY, FALSE, 0);
+    int len = GetWindowTextLengthW(g_editLog);
+    SendMessageW(g_editLog, EM_SETSEL, (WPARAM)len, (LPARAM)len);
+    std::wstring t = line + L"\r\n";
+    SendMessageW(g_editLog, EM_REPLACESEL, FALSE, (LPARAM)t.c_str());
+    SendMessageW(g_editLog, EM_SCROLLCARET, 0, 0);
+    SendMessageW(g_editLog, EM_SETREADONLY, TRUE, 0);
+}
+
+static void LoadRecentLog()
+{
+    if (!g_editLog) return;
+    HANDLE h = CreateFileW(g_pref.LogPath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+        NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return;
+    DWORD size = GetFileSize(h, NULL);
+    if (size > 4096)
+    {
+        LARGE_INTEGER li;
+        li.QuadPart = -(LONGLONG)4096;
+        SetFilePointerEx(h, li, NULL, FILE_END);
+    }
+    std::string buf(size > 4096 ? 4096 : size, 0);
+    DWORD got = 0;
+    ReadFile(h, &buf[0], (DWORD)buf.size(), &got, NULL);
+    CloseHandle(h);
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, buf.data(), (int)got, NULL, 0);
+    if (wlen <= 0) return;
+    std::wstring w(wlen, 0);
+    MultiByteToWideChar(CP_UTF8, 0, buf.data(), (int)got, &w[0], wlen);
+    SetWindowTextW(g_editLog, w.c_str());
+    int len = GetWindowTextLengthW(g_editLog);
+    SendMessageW(g_editLog, EM_SETSEL, (WPARAM)len, (LPARAM)len);
+}
+
+static void LayoutControls(HWND hwnd)
+{
+    const int cs = S(630);   // 客户区逻辑高
+    (void)cs;
+
+    // 卡片区域
+    RECT rCard1 = { S(16), S(16), S(504), S(112) };
+    RECT rCard2 = { S(16), S(122), S(504), S(298) };
+    RECT rCard3 = { S(16), S(310), S(504), S(406) };
+
+    // ComboBox：高度参数要含下拉列表
+    MoveWindow(g_cmbOffline, S(18), S(58), S(452), S(200), TRUE);
+    MoveWindow(g_cmbOnline, S(18), S(114), S(452), S(200), TRUE);
+    MoveWindow(g_chkAutoStart, S(18), S(38), S(330), S(22), TRUE);
+    MoveWindow(g_chkPause, S(18), S(64), S(110), S(22), TRUE);
+    MoveWindow(g_editPoll, S(220), S(62), S(60), S(26), TRUE);
+    MoveWindow(g_updownPoll, S(280), S(62), S(18), S(26), TRUE);
+    MoveWindow(g_editLog, S(16), S(472), S(488), S(142), TRUE);
+
+    g_btnCount = 0;
+    Btn b;
+    memset(&b, 0, sizeof(b));
+
+    b.rc = rCard2; b.rc.left = S(380); b.rc.top = S(144); b.rc.right = S(470); b.rc.bottom = S(174);
+    b.text = L"刷新列表"; b.primary = false; b.id = BTN_REFRESH; g_btns[g_btnCount++] = b;
+
+    b.rc.left = S(16); b.rc.top = S(418); b.rc.right = S(176); b.rc.bottom = S(456);
+    b.text = L"保存并应用"; b.primary = true; b.id = BTN_SAVE; g_btns[g_btnCount++] = b;
+
+    b.rc.left = S(184); b.rc.top = S(418); b.rc.right = S(342); b.rc.bottom = S(456);
+    b.text = L"立即切到所选设备"; b.primary = false; b.id = BTN_TEST; g_btns[g_btnCount++] = b;
+
+    b.rc.left = S(350); b.rc.top = S(418); b.rc.right = S(504); b.rc.bottom = S(456);
+    b.text = L"打开数据目录"; b.primary = false; b.id = BTN_LOGDIR; g_btns[g_btnCount++] = b;
+
+    (void)rCard1; (void)rCard3;
+}
+
+static void PaintWindow(HWND hwnd, HDC hdcTarget)
+{
+    RECT rc;
+    GetClientRect(hwnd, &rc);
+    int w = rc.right, h = rc.bottom;
+
+    HDC mem = CreateCompatibleDC(hdcTarget);
+    HBITMAP bmp = CreateCompatibleBitmap(hdcTarget, w, h);
+    HBITMAP oldBmp = (HBITMAP)SelectObject(mem, bmp);
+
+    // 背景
+    HBRUSH bg = CreateSolidBrush(C_BG);
+    FillRect(mem, &rc, bg);
+    DeleteObject(bg);
+
+    RECT rCard1 = { S(16), S(16), S(504), S(112) };
+    RECT rCard2 = { S(16), S(122), S(504), S(298) };
+    RECT rCard3 = { S(16), S(310), S(504), S(406) };
+
+    // GDI+ 画卡片与按钮底板
+    {
+        Graphics g(mem);
+        g.SetSmoothingMode(SmoothingModeAntiAlias);
+        DrawRoundRect(g, rCard1, S(10), C_CARD, C_BORDER);
+        DrawRoundRect(g, rCard2, S(10), C_CARD, C_BORDER);
+        DrawRoundRect(g, rCard3, S(10), C_CARD, C_BORDER);
+        for (int i = 0; i < g_btnCount; i++)
+        {
+            Btn& b = g_btns[i];
+            COLORREF fill, border;
+            if (b.primary)
+            {
+                fill = b.down ? C_PRIMARY_DOWN : (b.hover ? C_PRIMARY_HOVER : C_PRIMARY);
+                border = fill;
+            }
+            else
+            {
+                fill = b.down ? C_BTN_DOWN : (b.hover ? C_BTN_HOVER : C_CARD);
+                border = C_BTN_BORDER;
+            }
+            DrawRoundRect(g, b.rc, S(8), fill, border);
+        }
+    }
+
+    // GDI 文字（ClearType，比 GDI+ 更锐利）
+    RECT r;
+    r.left = S(34); r.top = S(28); r.right = S(480); r.bottom = S(44);
+    DrawTextGdi(mem, g_fCaption, C_TEXT_MUTED, r, L"运行状态", DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+
+    LONG st = InterlockedCompareExchange(&g_online, 0, 0);
+    std::wstring statusText;
+    COLORREF statusColor;
+    if (g_pause) { statusText = L"耳机：已暂停监控"; statusColor = C_TEXT_MUTED; }
+    else if (st == ST_ONLINE) { statusText = L"耳机：已连接"; statusColor = C_PRIMARY; }
+    else if (st == ST_OFFLINE) { statusText = L"耳机：已断开"; statusColor = RGB(0xC0, 0x51, 0x2E); }
+    else { statusText = L"耳机：检测中…"; statusColor = C_TEXT_MUTED; }
+
+    r.left = S(34); r.top = S(46); r.right = S(480); r.bottom = S(74);
+    DrawTextGdi(mem, g_fStatus, statusColor, r, statusText, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+
+    r.left = S(34); r.top = S(76); r.right = S(490); r.bottom = S(94);
+    DrawTextGdi(mem, g_fBody, C_TEXT_SUB, r, L"当前默认播放：" + (g_curDefaultName.empty() ? L"…" : g_curDefaultName),
+        DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+
+    r.left = S(34); r.top = S(94); r.right = S(490); r.bottom = S(110);
+    std::wstring mon = g_pause ? L"监控：已暂停" : Fmt(L"监控：运行中 · 每 %d ms 检测一次", g_pref.PollMs);
+    DrawTextGdi(mem, g_fSmall, C_TEXT_MUTED, r, mon, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+
+    // 卡片 2
+    r.left = S(34); r.top = S(134); r.right = S(480); r.bottom = S(150);
+    DrawTextGdi(mem, g_fCaption, C_TEXT_MUTED, r, L"切换规则", DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+
+    r.left = S(34); r.top = S(160); r.right = S(400); r.bottom = S(178);
+    DrawTextGdi(mem, g_fBody, C_TEXT_SUB, r, L"耳机断开后，切换到", DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+
+    r.left = S(34); r.top = S(216); r.right = S(400); r.bottom = S(234);
+    DrawTextGdi(mem, g_fBody, C_TEXT_SUB, r, L"耳机重新连上后，切换到", DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+
+    r.left = S(34); r.top = S(266); r.right = S(374); r.bottom = S(296);
+    DrawTextGdi(mem, g_fSmall, C_TEXT_MUTED, r, L"只在当前默认播放确实是耳机时才会自动切换，\r\n你手动选的其它设备不会被抢。",
+        DT_LEFT | DT_WORDBREAK);
+
+    // 卡片 3
+    r.left = S(34); r.top = S(322); r.right = S(480); r.bottom = S(338);
+    DrawTextGdi(mem, g_fCaption, C_TEXT_MUTED, r, L"启动与运行", DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+
+    r.left = S(160); r.top = S(66 + 310); r.right = S(220); r.bottom = S(84 + 310);
+    DrawTextGdi(mem, g_fBody, C_TEXT_SUB, r, L"检测间隔", DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+
+    r.left = S(304); r.top = S(66 + 310); r.right = S(344); r.bottom = S(84 + 310);
+    DrawTextGdi(mem, g_fSmall, C_TEXT_MUTED, r, L"毫秒", DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+
+    // 按钮文字
+    for (int i = 0; i < g_btnCount; i++)
+    {
+        Btn& b = g_btns[i];
+        COLORREF tc = b.primary ? RGB(255, 255, 255) : C_BTN_TEXT;
+        DrawTextGdi(mem, b.primary ? g_fBtnPrimary : g_fBtn, tc, b.rc, b.text,
+            DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+    }
+
+    BitBlt(hdcTarget, 0, 0, w, h, mem, 0, 0, SRCCOPY);
+
+    SelectObject(mem, oldBmp);
+    DeleteObject(bmp);
+    DeleteDC(mem);
+}
+
+// 托盘
+#define WM_TRAYICON (WM_APP + 10)
+static NOTIFYICONDATAW g_nid;
+static UINT g_taskbarCreated = 0;
+
+static void TrayAdd(HWND hwnd)
+{
+    memset(&g_nid, 0, sizeof(g_nid));
+    g_nid.cbSize = sizeof(g_nid);
+    g_nid.hWnd = hwnd;
+    g_nid.uID = 1;
+    g_nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    g_nid.uCallbackMessage = WM_TRAYICON;
+    g_nid.hIcon = g_icon;
+    wcscpy(g_nid.szTip, L"MCHOSE 耳机自动切换");
+    Shell_NotifyIconW(NIM_ADD, &g_nid);
+}
+
+static void TrayUpdateTip()
+{
+    LONG st = InterlockedCompareExchange(&g_online, 0, 0);
+    std::wstring s;
+    if (g_pause) s = L"MCHOSE 自动切换 · 已暂停";
+    else if (st == ST_ONLINE) s = L"MCHOSE 耳机：已连接";
+    else if (st == ST_OFFLINE) s = L"MCHOSE 耳机：已断开";
+    else s = L"MCHOSE 耳机：检测中";
+    wcsncpy(g_nid.szTip, s.c_str(), 127);
+    g_nid.szTip[127] = 0;
+    g_nid.uFlags = NIF_TIP;
+    Shell_NotifyIconW(NIM_MODIFY, &g_nid);
+}
+
+static void TrayBalloon(const std::wstring& title, const std::wstring& text)
+{
+    NOTIFYICONDATAW n = g_nid;
+    n.uFlags = NIF_INFO;
+    wcsncpy(n.szInfoTitle, title.c_str(), 63);
+    wcsncpy(n.szInfo, text.c_str(), 255);
+    n.dwInfoFlags = NIIF_INFO;
+    Shell_NotifyIconW(NIM_MODIFY, &n);
+}
+
+static void ShowMainWindow(HWND hwnd)
+{
+    ShowWindow(hwnd, SW_SHOW);
+    ShowWindow(hwnd, SW_RESTORE);
+    SetForegroundWindow(hwnd);
+}
+
+static void ShowTrayMenu(HWND hwnd)
+{
+    HMENU m = CreatePopupMenu();
+    AppendMenuW(m, MF_STRING, 1001, L"打开主界面");
+    AppendMenuW(m, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(m, MF_STRING | (g_pause ? MF_CHECKED : 0), 1002, L"暂停监控");
+    AppendMenuW(m, MF_STRING | (GetAutoStart() ? MF_CHECKED : 0), 1003, L"开机自动启动");
+    AppendMenuW(m, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(m, MF_STRING, 1004, L"退出");
+
+    POINT pt;
+    GetCursorPos(&pt);
+    SetForegroundWindow(hwnd);
+    TrackPopupMenu(m, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, pt.x, pt.y, 0, hwnd, NULL);
+    PostMessageW(hwnd, WM_NULL, 0, 0);
+    DestroyMenu(m);
+}
+
+static void SaveSettingsFromUI(HWND hwnd)
+{
+    int sel = (int)SendMessageW(g_cmbOffline, CB_GETCURSEL, 0, 0);
+    if (sel >= 0 && sel < (int)g_eps.size())
+    {
+        g_pref.OfflineId = g_eps[sel].Id;
+        g_pref.OfflineName = g_eps[sel].Name;
+    }
+    int selOn = (int)SendMessageW(g_cmbOnline, CB_GETCURSEL, 0, 0);
+    if (selOn <= 0) g_pref.OnlineId = L"";
+    else if (selOn - 1 < (int)g_eps.size()) g_pref.OnlineId = g_eps[selOn - 1].Id;
+
+    wchar_t buf[32];
+    GetWindowTextW(g_editPoll, buf, 31);
+    int pm = _wtoi(buf);
+    if (pm < 60) pm = 60;
+    if (pm > 3000) pm = 3000;
+    g_pref.PollMs = pm;
+    SetWindowTextW(g_editPoll, Fmt(L"%d", pm).c_str());
+
+    g_pref.Pause = (SendMessageW(g_chkPause, BM_GETCHECK, 0, 0) == BST_CHECKED);
+    InterlockedExchange(&g_pause, g_pref.Pause ? 1 : 0);
+
+    PrefsSave();
+    LogAndNotify(Fmt(L"已保存：断连→%s，间隔 %d ms", g_pref.OfflineName.c_str(), g_pref.PollMs));
+    UpdateLabels(hwnd);
+}
+
+// 命中测试自绘按钮
+static int HitButton(POINT pt)
+{
+    for (int i = 0; i < g_btnCount; i++)
+    {
+        RECT r = g_btns[i].rc;
+        if (pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom) return i;
+    }
+    return -1;
+}
+
+static void DoButton(int idx, HWND hwnd)
+{
+    if (idx < 0 || idx >= g_btnCount) return;
+    int id = g_btns[idx].id;
+    if (id == BTN_SAVE) SaveSettingsFromUI(hwnd);
+    else if (id == BTN_TEST)
+    {
+        int sel = (int)SendMessageW(g_cmbOffline, CB_GETCURSEL, 0, 0);
+        if (sel < 0 || sel >= (int)g_eps.size()) { MessageBoxW(hwnd, L"请先选择目标扬声器", L"提示", MB_OK); return; }
+        SwitchTo(g_eps[sel].Id, L"手动测试");
+        UpdateLabels(hwnd);
+    }
+    else if (id == BTN_LOGDIR)
+    {
+        ShellExecuteW(hwnd, L"open", g_pref.Dir.c_str(), NULL, NULL, SW_SHOWNORMAL);
+    }
+    else if (id == BTN_REFRESH) RefreshEndpointList(hwnd, true);
+}
+
+static void CreateChildControls(HWND hwnd)
+{
+    g_cmbOffline = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
+        0, 0, 100, 100, hwnd, (HMENU)2001, g_hInst, NULL);
+    g_cmbOnline = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
+        0, 0, 100, 100, hwnd, (HMENU)2002, g_hInst, NULL);
+
+    g_chkAutoStart = CreateWindowExW(0, L"BUTTON", L"开机自动启动（登录后在托盘静默运行）",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX, 0, 0, 100, 22, hwnd, (HMENU)2003, g_hInst, NULL);
+    g_chkPause = CreateWindowExW(0, L"BUTTON", L"暂停监控",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX, 0, 0, 100, 22, hwnd, (HMENU)2004, g_hInst, NULL);
+
+    g_editPoll = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"100",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER | ES_CENTER, 0, 0, 60, 26, hwnd, (HMENU)2005, g_hInst, NULL);
+    g_updownPoll = CreateWindowExW(0, UPDOWN_CLASSW, L"",
+        WS_CHILD | WS_VISIBLE | UDS_ALIGNRIGHT | UDS_ARROWKEYS | UDS_SETBUDDYINT | UDS_NOTHOUSANDS,
+        0, 0, 18, 26, hwnd, (HMENU)2006, g_hInst, NULL);
+    SendMessageW(g_updownPoll, UDM_SETBUDDY, (WPARAM)g_editPoll, 0);
+    SendMessageW(g_updownPoll, UDM_SETRANGE32, 60, 3000);
+
+    g_editLog = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+        WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL,
+        0, 0, 100, 100, hwnd, (HMENU)2007, g_hInst, NULL);
+
+    // 字体
+    SendMessageW(g_cmbOffline, WM_SETFONT, (WPARAM)g_fBody, TRUE);
+    SendMessageW(g_cmbOnline, WM_SETFONT, (WPARAM)g_fBody, TRUE);
+    SendMessageW(g_chkAutoStart, WM_SETFONT, (WPARAM)g_fBody, TRUE);
+    SendMessageW(g_chkPause, WM_SETFONT, (WPARAM)g_fBody, TRUE);
+    SendMessageW(g_editPoll, WM_SETFONT, (WPARAM)g_fBody, TRUE);
+    SendMessageW(g_editLog, WM_SETFONT, (WPARAM)g_fMono, TRUE);
+}
+
+static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    // 任务栏重建（explorer 重启）后要重新加托盘图标
+    if (g_taskbarCreated != 0 && msg == g_taskbarCreated)
+    {
+        TrayAdd(hwnd);
+        TrayUpdateTip();
+        return 0;
+    }
+
+    switch (msg)
+    {
+    case WM_CREATE:
+    {
+        g_hWnd = hwnd;
+        BuildFonts();
+        CreateChildControls(hwnd);
+
+        SendMessageW(g_chkAutoStart, BM_SETCHECK, GetAutoStart() ? BST_CHECKED : BST_UNCHECKED, 0);
+        SendMessageW(g_chkPause, BM_SETCHECK, g_pref.Pause ? BST_CHECKED : BST_UNCHECKED, 0);
+        SetWindowTextW(g_editPoll, Fmt(L"%d", g_pref.PollMs).c_str());
+
+        LayoutControls(hwnd);
+        RefreshEndpointList(hwnd, false);
+        LoadRecentLog();
+        SetTimer(hwnd, 1, 500, NULL);
+        TrayAdd(hwnd);
+        TrayUpdateTip();
+        return 0;
+    }
+
+    case WM_PAINT:
+    {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(hwnd, &ps);
+        PaintWindow(hwnd, dc);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+
+    case WM_ERASEBKGND:
+        return 1;
+
+    case WM_CTLCOLORSTATIC:
+    {
+        HDC dc = (HDC)wp;
+        HWND who = (HWND)lp;
+        if (who == g_editLog)      // 只读的多行 Edit 走 STATIC 通知
+        {
+            SetBkMode(dc, OPAQUE);
+            SetBkColor(dc, RGB(255, 255, 255));
+            SetTextColor(dc, RGB(0x4A, 0x55, 0x63));
+            return (LRESULT)GetStockObject(WHITE_BRUSH);
+        }
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, C_TEXT_MAIN);
+        return (LRESULT)GetStockObject(NULL_BRUSH);
+    }
+
+    case WM_CTLCOLOREDIT:
+    case WM_CTLCOLORLISTBOX:
+    {
+        HDC dc = (HDC)wp;
+        SetTextColor(dc, RGB(0x4A, 0x55, 0x63));
+        SetBkColor(dc, RGB(255, 255, 255));
+        return (LRESULT)GetStockObject(WHITE_BRUSH);
+    }
+
+    case WM_CTLCOLORBTN:
+    {
+        HDC dc = (HDC)wp;
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, C_TEXT_MAIN);
+        static HBRUSH whiteBrush = CreateSolidBrush(C_CARD);
+        return (LRESULT)whiteBrush;
+    }
+
+    case WM_MOUSEMOVE:
+    {
+        POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        int hit = HitButton(pt);
+        bool changed = false;
+        for (int i = 0; i < g_btnCount; i++)
+        {
+            bool hv = (i == hit);
+            if (g_btns[i].hover != hv) { g_btns[i].hover = hv; changed = true; }
+        }
+        if (changed) InvalidateRect(hwnd, NULL, FALSE);
+        // 手型光标
+        TRACKMOUSEEVENT tme;
+        tme.cbSize = sizeof(tme);
+        tme.dwFlags = TME_LEAVE;
+        tme.hwndTrack = hwnd;
+        TrackMouseEvent(&tme);
+        return 0;
+    }
+
+    case WM_MOUSELEAVE:
+    {
+        bool changed = false;
+        for (int i = 0; i < g_btnCount; i++)
+            if (g_btns[i].hover) { g_btns[i].hover = false; changed = true; }
+        if (changed) InvalidateRect(hwnd, NULL, FALSE);
+        return 0;
+    }
+
+    case WM_SETCURSOR:
+        if (LOWORD(lp) == HTCLIENT)
+        {
+            POINT pt;
+            GetCursorPos(&pt);
+            ScreenToClient(hwnd, &pt);
+            if (HitButton(pt) >= 0) { SetCursor(LoadCursorW(NULL, IDC_HAND)); return TRUE; }
+        }
+        break;
+
+    case WM_LBUTTONDOWN:
+    {
+        POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        int hit = HitButton(pt);
+        if (hit >= 0) { g_btns[hit].down = true; InvalidateRect(hwnd, NULL, FALSE); SetCapture(hwnd); }
+        return 0;
+    }
+
+    case WM_LBUTTONUP:
+    {
+        POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        int hit = HitButton(pt);
+        for (int i = 0; i < g_btnCount; i++)
+            if (g_btns[i].down) { g_btns[i].down = false; InvalidateRect(hwnd, NULL, FALSE); }
+        if (GetCapture() == hwnd) ReleaseCapture();
+        if (hit >= 0) DoButton(hit, hwnd);
+        return 0;
+    }
+
+    case WM_COMMAND:
+    {
+        int id = LOWORD(wp);
+        int code = HIWORD(wp);
+
+        // 托盘菜单
+        if (id == 1001) { ShowMainWindow(hwnd); return 0; }
+        if (id == 1002)
+        {
+            g_pref.Pause = !g_pref.Pause;
+            InterlockedExchange(&g_pause, g_pref.Pause ? 1 : 0);
+            PrefsSave();
+            SendMessageW(g_chkPause, BM_SETCHECK, g_pref.Pause ? BST_CHECKED : BST_UNCHECKED, 0);
+            Log(Fmt(L"暂停监控 = %s", g_pref.Pause ? L"是" : L"否"));
+            TrayUpdateTip();
+            InvalidateRect(hwnd, NULL, FALSE);
+            return 0;
+        }
+        if (id == 1003)
+        {
+            bool target = !GetAutoStart();
+            SetAutoStart(target);
+            SendMessageW(g_chkAutoStart, BM_SETCHECK, target ? BST_CHECKED : BST_UNCHECKED, 0);
+            Log(Fmt(L"开机自启 = %s", target ? L"开" : L"关"));
+            return 0;
+        }
+        if (id == 1004)
+        {
+            Log(L"用户退出程序");
+            DestroyWindow(hwnd);
+            return 0;
+        }
+        if (id == 2003 && code == BN_CLICKED)
+        {
+            bool on = (SendMessageW(g_chkAutoStart, BM_GETCHECK, 0, 0) == BST_CHECKED);
+            SetAutoStart(on);
+            Log(Fmt(L"开机自启 = %s", on ? L"开" : L"关"));
+        }
+        else if (id == 2004 && code == BN_CLICKED)
+        {
+            bool on = (SendMessageW(g_chkPause, BM_GETCHECK, 0, 0) == BST_CHECKED);
+            g_pref.Pause = on;
+            InterlockedExchange(&g_pause, on ? 1 : 0);
+            PrefsSave();
+            Log(Fmt(L"暂停监控 = %s", on ? L"是" : L"否"));
+            TrayUpdateTip();
+            InvalidateRect(hwnd, NULL, FALSE);
+        }
+        return 0;
+    }
+
+    case WM_APP_LOG:
+    {
+        std::wstring* p = (std::wstring*)wp;
+        if (p) { AppendLogLine(*p); delete p; }
+        return 0;
+    }
+
+    case WM_APP_STATE:
+        TrayUpdateTip();
+        InvalidateRect(hwnd, NULL, FALSE);
+        return 0;
+
+    case WM_APP_SWITCH:
+    {
+        std::wstring* p = (std::wstring*)wp;
+        if (p)
+        {
+            TrayBalloon(L"已切换播放设备", *p);
+            delete p;
+        }
+        TrayUpdateTip();
+        return 0;
+    }
+
+    case WM_TRAYICON:
+    {
+        if (lp == WM_LBUTTONDBLCLK) ShowMainWindow(hwnd);
+        else if (lp == WM_RBUTTONUP) ShowTrayMenu(hwnd);
+        return 0;
+    }
+
+    case WM_TIMER:
+    {
+        if (wp == 1)
+        {
+            // 唤出请求（再次启动 exe 时写文件）
+            std::wstring flag = g_pref.Dir + L"\\show.request";
+            if (GetFileAttributesW(flag.c_str()) != INVALID_FILE_ATTRIBUTES)
+            {
+                DeleteFileW(flag.c_str());
+                ShowMainWindow(hwnd);
+            }
+            static int tick = 0;
+            if (++tick % 4 == 0)
+            {
+                g_curDefaultName = NameOf(AudioGetDefaultId());
+                TrayUpdateTip();
+                InvalidateRect(hwnd, NULL, FALSE);
+            }
+        }
+        return 0;
+    }
+
+    case WM_CLOSE:
+        ShowWindow(hwnd, SW_HIDE);
+        return 0;
+
+    case WM_ENDSESSION:
+        if (wp) { EngineStop(); }
+        return 0;
+
+    case WM_DESTROY:
+        KillTimer(hwnd, 1);
+        Shell_NotifyIconW(NIM_DELETE, &g_nid);
+        PostQuitMessage(0);
+        return 0;
+
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+// ---------------- 入口 ----------------
+static void DoTrayExit()
+{
+    Log(L"用户退出程序");
+}
+
+int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int)
+{
+    g_hInst = hInst;
+
+    InitializeCriticalSection(&g_logLock);
+    InitializeCriticalSection(&g_cfgLock);
+
+    // DPI：manifest 已声明 per-monitor v2，这里取系统 DPI 用于布局换算
+    {
+        HDC dc = GetDC(NULL);
+        g_dpi = GetDeviceCaps(dc, LOGPIXELSX);
+        ReleaseDC(NULL, dc);
+        if (g_dpi <= 0) g_dpi = 96;
+        g_scale = g_dpi / 96.0f;
+        if (g_scale < 1.0f) g_scale = 1.0f;
+    }
+
+    GdiplusStartup(&g_gdiToken, &g_gdiIn, NULL);
+    CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    InitCommonControls();
+    PrefsInit();
+
+    // 单实例
+    HANDLE mutex = CreateMutexW(NULL, TRUE, L"Global\\MCHOSE-AutoSwitch-Cpp-v1");
+    if (mutex && GetLastError() == ERROR_ALREADY_EXISTS)
+    {
+        std::wstring flag = g_pref.Dir + L"\\show.request";
+        HANDLE h = CreateFileW(flag.c_str(), GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+        return 0;
+    }
+
+    // 首次运行：挑一个默认目标
+    if (g_pref.OfflineId.empty())
+    {
+        std::vector<Endpoint> holder;
+        Endpoint* d = PickDefaultOffline(holder);
+        if (d) { g_pref.OfflineId = d->Id; g_pref.OfflineName = d->Name; PrefsSave(); }
+    }
+
+    g_icon = LoadIconW(hInst, MAKEINTRESOURCEW(1));
+    if (!g_icon) g_icon = LoadIconW(NULL, IDI_APPLICATION);
+
+    WNDCLASSEXW wc;
+    memset(&wc, 0, sizeof(wc));
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = WndProc;
+    wc.hInstance = hInst;
+    wc.hIcon = g_icon;
+    wc.hIconSm = g_icon;
+    wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
+    wc.hbrBackground = NULL;
+    wc.lpszClassName = L"MCHOSEAutoSwitchCpp";
+    RegisterClassExW(&wc);
+
+    g_taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
+
+    int w = S(520), h = S(630);
+    RECT rc = { 0, 0, w, h };
+    AdjustWindowRectEx(&rc, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, FALSE, 0);
+    int ww = rc.right - rc.left, wh = rc.bottom - rc.top;
+
+    g_hWnd = CreateWindowExW(0, L"MCHOSEAutoSwitchCpp", L"MCHOSE 耳机自动切换",
+        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+        (GetSystemMetrics(SM_CXSCREEN) - ww) / 2, (GetSystemMetrics(SM_CYSCREEN) - wh) / 2,
+        ww, wh, NULL, NULL, hInst, NULL);
+    if (!g_hWnd) return 1;
+
+    g_curDefaultName = NameOf(AudioGetDefaultId());
+
+    // 引擎
+    InterlockedExchange(&g_online, ST_UNKNOWN);
+    InterlockedExchange(&g_pause, g_pref.Pause ? 1 : 0);
+    EngineStart();
+    Log(L"程序启动");
+
+    MSG msg;
+    while (GetMessageW(&msg, NULL, 0, 0))
+    {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    EngineStop();
+    DoTrayExit();
+    GdiplusShutdown(g_gdiToken);
+    CoUninitialize();
+    return 0;
+}

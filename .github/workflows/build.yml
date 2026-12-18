@@ -1,0 +1,84 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  csharp:
+    name: C# 版
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 编译
+        shell: pwsh
+        run: |
+          $csc = "$env:SystemRoot\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+          & $csc /nologo /target:winexe /platform:anycpu /optimize+ `
+            /win32icon:"CSharp\app.ico" /win32manifest:"CSharp\app.manifest" `
+            /out:"MCHOSE-AutoSwitch.exe" `
+            /r:System.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll `
+            "CSharp\Program.cs" "CSharp\ui.cs"
+          if ($LASTEXITCODE -ne 0) { throw "csc 编译失败" }
+          Get-Item MCHOSE-AutoSwitch.exe | Select-Object Name, Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MCHOSE-AutoSwitch-CSharp
+          path: MCHOSE-AutoSwitch.exe
+          if-no-files-found: error
+
+  cpp:
+    name: C++ 版
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 MinGW-w64
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: false
+          install: mingw-w64-x86_64-gcc
+
+      - name: 编译
+        shell: msys2 {0}
+        run: |
+          cd Cpp
+          windres res.rc -O coff -o res.o
+          g++ mchose.cpp res.o -o ../MCHOSE-AutoSwitch-Cpp.exe \
+            -std=c++17 -O2 -municode -mwindows -static -s \
+            -lgdiplus -lcomctl32 -lshell32 -lsetupapi -lhid -lole32 -loleaut32 -luuid \
+            -luser32 -lgdi32 -ladvapi32 -lwinmm -lpsapi
+          ls -lh ../MCHOSE-AutoSwitch-Cpp.exe
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MCHOSE-AutoSwitch-Cpp
+          path: MCHOSE-AutoSwitch-Cpp.exe
+          if-no-files-found: error
+
+  release:
+    name: 发布 Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [csharp, cpp]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: 附加两版 exe
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/MCHOSE-AutoSwitch.exe
+            dist/MCHOSE-AutoSwitch-Cpp.exe
+          generate_release_notes: true

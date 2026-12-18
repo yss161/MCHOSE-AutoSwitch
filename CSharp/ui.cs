@@ -407,9 +407,9 @@ namespace MchoseAutoSwitch
             B(_txtLog, 16, 472, 488, 142);
             Controls.Add(_txtLog);
 
-            _engine.OnLog += delegate (string m) { AppendLog(m); };
-            _engine.OnState += delegate { SafeUpdate(); };
-            _engine.OnSwitched += delegate (string n) { SafeUpdate(); };
+            _engine.OnLog += OnEngineLog;
+            _engine.OnState += OnEngineState;
+            _engine.OnSwitched += OnEngineSwitched;
 
             LoadEndpoints(false);
             UpdateLabels();
@@ -423,13 +423,39 @@ namespace MchoseAutoSwitch
             // 首次显示后强制整窗重绘一次，避免残留未绘制的像素（看起来像怪色块）
             Invalidate(true);
             Update();
+            // 控件真正显示后才能可靠滚动，这里再滚一次到底部
+            ScrollLogToEnd();
         }
 
         protected override void OnFormClosed(FormClosedEventArgs e)
         {
+            // 先退订，否则每次打开界面都会多挂一份事件
+            try
+            {
+                _engine.OnLog -= OnEngineLog;
+                _engine.OnState -= OnEngineState;
+                _engine.OnSwitched -= OnEngineSwitched;
+            }
+            catch { }
             base.OnFormClosed(e);
             // 关闭后把界面占的内存还回去，下次点托盘再重建
             Mem.Trim();
+        }
+
+        private void OnEngineLog(string m) { AppendLog(m); }
+        private void OnEngineState() { SafeUpdate(); }
+        private void OnEngineSwitched(string n) { SafeUpdate(); }
+
+        private void ScrollLogToEnd()
+        {
+            if (IsDisposed || _txtLog == null) return;
+            try
+            {
+                _txtLog.SelectionStart = _txtLog.TextLength;
+                _txtLog.SelectionLength = 0;
+                _txtLog.ScrollToCaret();
+            }
+            catch { }
         }
 
         protected override void OnPaintBackground(PaintEventArgs e)
@@ -444,7 +470,11 @@ namespace MchoseAutoSwitch
                 if (!File.Exists(Prefs.LogPath)) return;
                 string[] lines = File.ReadAllLines(Prefs.LogPath, System.Text.Encoding.UTF8);
                 int start = Math.Max(0, lines.Length - 40);
-                for (int i = start; i < lines.Length; i++) _txtLog.AppendText(lines[i] + Environment.NewLine);
+                System.Text.StringBuilder sb = new System.Text.StringBuilder();
+                for (int i = start; i < lines.Length; i++) sb.AppendLine(lines[i]);
+                // 一次性赋值，比逐行 AppendText 快，也不会让滚动条停在顶部
+                _txtLog.Text = sb.ToString();
+                ScrollLogToEnd();
             }
             catch { }
         }
@@ -455,7 +485,16 @@ namespace MchoseAutoSwitch
             try
             {
                 if (InvokeRequired) { BeginInvoke(new Action<string>(AppendLog), m); return; }
-                _txtLog.AppendText("[" + DateTime.Now.ToString("HH:mm:ss") + "] " + m + Environment.NewLine);
+                _txtLog.AppendText("[" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff") + "] " + m + Environment.NewLine);
+                // 开着界面时日志会一直涨，超过 400 行砍掉最前面的 200 行
+                string[] all = _txtLog.Lines;
+                if (all.Length > 400)
+                {
+                    System.Text.StringBuilder sb = new System.Text.StringBuilder();
+                    for (int i = 200; i < all.Length; i++) sb.AppendLine(all[i]);
+                    _txtLog.Text = sb.ToString();
+                }
+                ScrollLogToEnd();
             }
             catch { }
         }

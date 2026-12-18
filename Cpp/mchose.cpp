@@ -899,6 +899,17 @@ static void AppendLogLine(const std::wstring& line)
     SendMessageW(g_editLog, EM_SETSEL, (WPARAM)len, (LPARAM)len);
     std::wstring t = line + L"\r\n";
     SendMessageW(g_editLog, EM_REPLACESEL, FALSE, (LPARAM)t.c_str());
+    // 超过 400 行就砍掉最前面的 200 行，避免常驻运行时日志框无限增长
+    int lines = (int)SendMessageW(g_editLog, EM_GETLINECOUNT, 0, 0);
+    if (lines > 400)
+    {
+        int cut = (int)SendMessageW(g_editLog, EM_LINEINDEX, 200, 0);
+        if (cut > 0)
+        {
+            SendMessageW(g_editLog, EM_SETSEL, 0, (LPARAM)cut);
+            SendMessageW(g_editLog, EM_REPLACESEL, FALSE, (LPARAM)L"");
+        }
+    }
     SendMessageW(g_editLog, EM_SCROLLCARET, 0, 0);
     SendMessageW(g_editLog, EM_SETREADONLY, TRUE, 0);
 }
@@ -924,9 +935,17 @@ static void LoadRecentLog()
     if (wlen <= 0) return;
     std::wstring w(wlen, 0);
     MultiByteToWideChar(CP_UTF8, 0, buf.data(), (int)got, &w[0], wlen);
+    // 从文件中部截取时第一行可能是半行，丢掉
+    if (size > 4096)
+    {
+        size_t p = w.find(L'\n');
+        if (p != std::wstring::npos) w = w.substr(p + 1);
+    }
     SetWindowTextW(g_editLog, w.c_str());
+    // 滚到最后一行（否则打开时停在最早的一行）
     int len = GetWindowTextLengthW(g_editLog);
     SendMessageW(g_editLog, EM_SETSEL, (WPARAM)len, (LPARAM)len);
+    SendMessageW(g_editLog, EM_SCROLLCARET, 0, 0);
 }
 
 static void LayoutControls(HWND hwnd)

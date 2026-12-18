@@ -790,6 +790,57 @@ static void DrawRoundRect(Graphics& g, RECT r, int radius, COLORREF fill, COLORR
     g.DrawPath(&pen, &path);
 }
 
+static bool g_uiAutoStart = false, g_uiPause = false;
+static void DrawTextGdi(HDC dc, HFONT f, COLORREF c, RECT r, const std::wstring& s, UINT flags);
+
+static void DrawCheckOwner(const DRAWITEMSTRUCT* di, bool checked, const wchar_t* text)
+{
+    HDC dc = di->hDC;
+    RECT rc = di->rcItem;
+    HBRUSH bg = CreateSolidBrush(C_CARD);
+    FillRect(dc, &rc, bg);
+    DeleteObject(bg);
+
+    int box = S(16);
+    int by = rc.top + ((rc.bottom - rc.top) - box) / 2;
+    int bx = rc.left + S(1);
+    {
+        Graphics g(dc);
+        g.SetSmoothingMode(SmoothingModeAntiAlias);
+        GraphicsPath p;
+        float d = (float)S(8);
+        RectF rf((REAL)bx, (REAL)by, (REAL)(box - 1), (REAL)(box - 1));
+        if (d > rf.Width) d = rf.Width;
+        if (d > rf.Height) d = rf.Height;
+        p.AddArc(rf.X, rf.Y, d, d, 180, 90);
+        p.AddArc(rf.X + rf.Width - d, rf.Y, d, d, 270, 90);
+        p.AddArc(rf.X + rf.Width - d, rf.Y + rf.Height - d, d, d, 0, 90);
+        p.AddArc(rf.X, rf.Y + rf.Height - d, d, d, 90, 90);
+        p.CloseFigure();
+
+        if (checked)
+        {
+            SolidBrush fill(Color(255, GetRValue(C_PRIMARY), GetGValue(C_PRIMARY), GetBValue(C_PRIMARY)));
+            g.FillPath(&fill, &p);
+            Pen tick(Color(255, 255, 255, 255), (REAL)S(2));
+            tick.SetLineCap(LineCapRound, LineCapRound, DashCapFlat);
+            g.DrawLine(&tick, (REAL)(bx + S(4)), (REAL)(by + S(8)), (REAL)(bx + S(7)), (REAL)(by + S(11)));
+            g.DrawLine(&tick, (REAL)(bx + S(7)), (REAL)(by + S(11)), (REAL)(bx + S(12)), (REAL)(by + S(5)));
+        }
+        else
+        {
+            SolidBrush fill(Color(255, 255, 255, 255));
+            g.FillPath(&fill, &p);
+            Pen edge(Color(255, 0xB9, 0xC0, 0xC8), (REAL)S(1));
+            g.DrawPath(&edge, &p);
+        }
+    }
+
+    RECT tr = rc;
+    tr.left = bx + box + S(7);
+    DrawTextGdi(dc, g_fBody, C_TEXT_MAIN, tr, text, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+}
+
 static void DrawTextGdi(HDC dc, HFONT f, COLORREF c, RECT r, const std::wstring& s, UINT flags)
 {
     HFONT old = (HFONT)SelectObject(dc, f);
@@ -1109,7 +1160,7 @@ static void SaveSettingsFromUI(HWND hwnd)
     g_pref.PollMs = pm;
     SetWindowTextW(g_editPoll, Fmt(L"%d", pm).c_str());
 
-    g_pref.Pause = (SendMessageW(g_chkPause, BM_GETCHECK, 0, 0) == BST_CHECKED);
+    g_pref.Pause = g_uiPause;
     InterlockedExchange(&g_pause, g_pref.Pause ? 1 : 0);
 
     PrefsSave();
@@ -1155,9 +1206,9 @@ static void CreateChildControls(HWND hwnd)
         0, 0, 100, 100, hwnd, (HMENU)2002, g_hInst, NULL);
 
     g_chkAutoStart = CreateWindowExW(0, L"BUTTON", L"开机自动启动（登录后在托盘静默运行）",
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX, 0, 0, 100, 22, hwnd, (HMENU)2003, g_hInst, NULL);
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, 0, 0, 100, 22, hwnd, (HMENU)2003, g_hInst, NULL);
     g_chkPause = CreateWindowExW(0, L"BUTTON", L"暂停监控",
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX, 0, 0, 100, 22, hwnd, (HMENU)2004, g_hInst, NULL);
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, 0, 0, 100, 22, hwnd, (HMENU)2004, g_hInst, NULL);
 
     g_editPoll = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"100",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER | ES_CENTER, 0, 0, 60, 26, hwnd, (HMENU)2005, g_hInst, NULL);
@@ -1198,8 +1249,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         BuildFonts();
         CreateChildControls(hwnd);
 
-        SendMessageW(g_chkAutoStart, BM_SETCHECK, GetAutoStart() ? BST_CHECKED : BST_UNCHECKED, 0);
-        SendMessageW(g_chkPause, BM_SETCHECK, g_pref.Pause ? BST_CHECKED : BST_UNCHECKED, 0);
+        g_uiAutoStart = GetAutoStart();
+        g_uiPause = g_pref.Pause;
         SetWindowTextW(g_editPoll, Fmt(L"%d", g_pref.PollMs).c_str());
 
         LayoutControls(hwnd);
@@ -1209,6 +1260,14 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         TrayAdd(hwnd);
         TrayUpdateTip();
         return 0;
+    }
+
+    case WM_DRAWITEM:
+    {
+        const DRAWITEMSTRUCT* di = (const DRAWITEMSTRUCT*)lp;
+        if (di && di->CtlID == 2003) DrawCheckOwner(di, g_uiAutoStart, L"开机自动启动（登录后在托盘静默运行）");
+        else if (di && di->CtlID == 2004) DrawCheckOwner(di, g_uiPause, L"暂停监控");
+        return TRUE;
     }
 
     case WM_PAINT:
@@ -1327,7 +1386,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             g_pref.Pause = !g_pref.Pause;
             InterlockedExchange(&g_pause, g_pref.Pause ? 1 : 0);
             PrefsSave();
-            SendMessageW(g_chkPause, BM_SETCHECK, g_pref.Pause ? BST_CHECKED : BST_UNCHECKED, 0);
+            g_uiPause = g_pref.Pause;
+            InvalidateRect(g_chkPause, NULL, TRUE);
             Log(Fmt(L"暂停监控 = %s", g_pref.Pause ? L"是" : L"否"));
             TrayUpdateTip();
             InvalidateRect(hwnd, NULL, FALSE);
@@ -1337,7 +1397,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         {
             bool target = !GetAutoStart();
             SetAutoStart(target);
-            SendMessageW(g_chkAutoStart, BM_SETCHECK, target ? BST_CHECKED : BST_UNCHECKED, 0);
+            g_uiAutoStart = target;
+            InvalidateRect(g_chkAutoStart, NULL, TRUE);
             Log(Fmt(L"开机自启 = %s", target ? L"开" : L"关"));
             return 0;
         }
@@ -1349,18 +1410,22 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         }
         if (id == 2003 && code == BN_CLICKED)
         {
-            bool on = (SendMessageW(g_chkAutoStart, BM_GETCHECK, 0, 0) == BST_CHECKED);
+            bool on = !g_uiAutoStart;
+            g_uiAutoStart = on;
             SetAutoStart(on);
             Log(Fmt(L"开机自启 = %s", on ? L"开" : L"关"));
+            InvalidateRect(g_chkAutoStart, NULL, TRUE);
         }
         else if (id == 2004 && code == BN_CLICKED)
         {
-            bool on = (SendMessageW(g_chkPause, BM_GETCHECK, 0, 0) == BST_CHECKED);
+            bool on = !g_uiPause;
+            g_uiPause = on;
             g_pref.Pause = on;
             InterlockedExchange(&g_pause, on ? 1 : 0);
             PrefsSave();
             Log(Fmt(L"暂停监控 = %s", on ? L"是" : L"否"));
             TrayUpdateTip();
+            InvalidateRect(g_chkPause, NULL, TRUE);
             InvalidateRect(hwnd, NULL, FALSE);
         }
         return 0;

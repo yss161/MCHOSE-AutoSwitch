@@ -223,6 +223,7 @@ MCHOSE-AutoSwitch-Cpp.exe --selftest
 
 ## 更新记录
 
+- **v1.0.12** — 修 C# 版托盘图标在 150% DPI（24px 小图标）下显示成彩色噪点/花屏的问题：原因是 `Graphics.DrawIcon` 渲染 32bpp 多尺寸 `app.ico` 时异常，改为直接 P/Invoke `DrawIconEx` 画到 `Graphics.GetHdc()` 得到的 HDC（与 C++ 版一致），耳机图标和状态圆点恢复正常。
 - **v1.0.11** — 两版一起：① **代码签名**：自签证书（根证书 `docs/codesign-root.cer`，发布者 `CN=yss161`），CI 自动给两个 exe 签名，本机信任根证书后属性页显示发布者 yss161；② **托盘状态小圆点**：托盘图标右下角按状态画绿/红/橙/灰圆点，一眼看出耳机在线/断开/暂停/检测中；③ **日志自动轮转**：两版都改为超过 512 KB 自动转存 `app.log.1`（C# 原本已有，C++ 版补齐）；④ **托盘「检查更新」**：调用 GitHub Releases API 比对版本，有新版弹窗询问是否打开发布页（C# 用 HttpWebRequest，C++ 用 WinHTTP，新增 `-lwinhttp` 链接项）；⑤ **界面显示「监控目标」**：状态卡片右上角实时显示当前正在监控的耳机端点名称；⑥ **跨显示器 DPI 适配**：主窗口拖到不同缩放比例显示器时（处理 `WM_DPICHANGED`）按新 DPI 重排控件和字体，不再发虚或错位。
 - **v1.0.10** — 两版「检测间隔」输入框都换掉老式的 EDIT + 上下小箭头（`NumericUpDown` / `msctls_updown32`），改成自绘数值步进器（C# `Stepper` / C++ `MCHOSEStepper`）：圆角胶囊 + 左右 −/+ 按钮（悬停浅底、按下加深，到上下限时变灰）、居中数值、聚焦时青色描边；支持点击、按住连发（420 ms 后每 45 ms 一步）、滚轮、键盘 ↑↓/PgUp/PgDn/Home/End，也可直接敲数字后回车（Esc 取消、退格删除）。步进器本身是一个自绘控件（约 0.1 MB 临时位图，仅重绘自身），常驻内存基本不变。
 - **v1.0.9** — C# 版下拉列表也换成自绘弹窗（`SmoothDropPopup`）：和 C++ 版一样像素级滚动 + 缓出动画、圆角高亮、可拖的细胶囊滚动条、键盘 ↑↓/PgUp/PgDn/Home/End/Enter/Esc；用 `NativeWindow` 子类化拦掉 ComboBox 的点击/按键/滚轮（选中仍走 `SelectedIndex`，选项数据照常用 `Items`）。弹窗只在展开时存在、关闭即 Dispose，常驻内存 0 增加。顺带修：C# 版「再次启动 exe 唤出主界面」的轮询 Timer 之前是局部变量，Release 下可能被 GC 回收导致唤不出窗口，改成字段持有；唤出失败不再被静默吞掉，会写进日志。

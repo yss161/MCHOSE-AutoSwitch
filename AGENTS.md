@@ -236,6 +236,7 @@ CI 两个 job 在编译后各有一个「代码签名」步骤：读 secrets `SI
 14. **托盘状态圆点是程序动态画的**：C# `TrayApp.ApplyTrayIcon(state)` / C++ `MakeTrayIcon(state)` 在 `app.ico` 上叠加白环+彩色圆点（绿在线 #10986A / 红断开 #E0533C / 橙暂停 #D99A2B / 灰检测中 #8A94A6），旧 HICON 每次更新后要 `DestroyIcon`/Dispose，否则泄漏。`Bitmap.GetHicon()` / GDI+ `Bitmap::GetHICON` 在当前 Windows 上实测保留 32bpp alpha。
 15. **跨屏 DPI 变化要自己重排**：两版都处理 `WM_DPICHANGED`（0x02E0）。C# 用 `B()` 存进 `Tag` 的逻辑坐标递归重设 bounds 并更新 `Dpi.Scale`；C++ 更新 `g_dpi/g_scale`、`BuildFonts()`、给子控件重发 `WM_SETFONT` 再 `LayoutControls()`。新增控件时两种布局逻辑都要同步，否则换屏后会错位。
 16. **日志轮转上限 512 KB**：C# `Prefs.Log` / C++ `Log()` 都检查大小，超限把 `app.log` 挪成 `app.log.1` 后重开。改日志逻辑别把这一步删掉，否则后台程序日志会无限增长。
+17. **别用 WinForms `Graphics.DrawIcon` / `Icon.ToBitmap()` 画带状态圆点的托盘图标**：在 150% DPI（24px 图标）下，把 32bpp 多尺寸 `app.ico` 画进 `Format32bppArgb` 位图会得到彩色噪点花屏（`GdipCreateBitmapFromHICON` 相关路径的坑）。正确做法是 `g.GetHdc()` → P/Invoke `DrawIconEx(hdc, 0, 0, icon.Handle, w, h, 0, IntPtr.Zero, DI_NORMAL)` → `g.ReleaseHdc(hdc)`，C++ 版本来就是 `DrawIconEx(Graphics::GetHDC())` 所以不受影响；两版状态圆点几何和配色保持一致。
 
 ---
 

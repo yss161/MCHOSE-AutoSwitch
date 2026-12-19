@@ -15,7 +15,7 @@ namespace MchoseAutoSwitch
     // ========================= 版本信息 =========================
     internal static class AppInfo
     {
-        public const string Version = "v1.0.11";
+        public const string Version = "v1.0.12";
         public const string ReleaseUrl = "https://github.com/yss161/MCHOSE-AutoSwitch/releases/latest";
         public const string LatestApi = "https://api.github.com/repos/yss161/MCHOSE-AutoSwitch/releases/latest";
 
@@ -794,6 +794,9 @@ namespace MchoseAutoSwitch
         [DllImport("user32.dll")]
         private static extern bool DestroyIcon(IntPtr hIcon);
 
+        [DllImport("user32.dll")]
+        private static extern bool DrawIconEx(IntPtr hdc, int xLeft, int yTop, IntPtr hIcon, int cxWidth, int cyWidth, int istepIfAniCur, IntPtr hbrFlickerFreeDraw, int diFlags);
+
         public TrayApp()
         {
             _engine = new Engine();
@@ -920,8 +923,14 @@ namespace MchoseAutoSwitch
                     {
                         g.Clear(Color.Transparent);
                         g.SmoothingMode = SmoothingMode.AntiAlias;
-                        g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-                        g.DrawIcon(_baseIcon, new Rectangle(0, 0, w, h));
+                        // 不要用 g.DrawIcon：WinForms 的 Graphics.DrawIcon 在 150% DPI（24px 图标）下会把
+                        // 32bpp 多尺寸 ICO 渲染成花屏噪点。直接调 Win32 DrawIconEx 画到 HDC 才正常。
+                        if (_baseIcon != null)
+                        {
+                            IntPtr hdc = g.GetHdc();
+                            try { DrawIconEx(hdc, 0, 0, _baseIcon.Handle, w, h, 0, IntPtr.Zero, 0x0003); }
+                            finally { g.ReleaseHdc(hdc); }
+                        }
                         Color c;
                         if (state == 0) c = Color.FromArgb(0x10, 0x98, 0x6A);
                         else if (state == 1) c = Color.FromArgb(0xE0, 0x53, 0x3C);

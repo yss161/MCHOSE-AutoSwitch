@@ -31,8 +31,8 @@ Cpp/mchose.cpp           单文件 C++ 版，功能与 C# 版等价（约 1600 �
 Cpp/res.rc               图标资源
 Cpp/build.bat            MinGW 编译脚本
 
-.github/workflows/build.yml   双 job 云编译 + 打 tag 自动发 Release
-docs/                    界面截图、Logo
+.github/workflows/build.yml   双 job 云编译 + 打 tag 自动发 Release + 可选代码签名
+docs/                    界面截图、Logo、自签根证书 codesign-root.cer
 ```
 
 两版**功能等价**，选一版改就行。选哪版见 README 的「两个版本的区别」。
@@ -191,14 +191,18 @@ PauseMonitor=0
 windres res.rc -O coff -o res.o
 g++ mchose.cpp res.o -o MCHOSE-AutoSwitch-Cpp.exe -std=c++17 -O2 -municode -mwindows -static -s ^
   -lgdiplus -lcomctl32 -lshell32 -lsetupapi -lhid -lole32 -loleaut32 -luuid ^
-  -luser32 -lgdi32 -ladvapi32 -lwinmm -lpsapi
+  -luser32 -lgdi32 -ladvapi32 -lwinmm -lpsapi -lwinhttp
 ```
 
-`-municode` 必需（入口是 `wWinMain`），`-static` 保证不依赖 libgcc/libstdc++ DLL。
+`-municode` 必需（入口是 `wWinMain`），`-static` 保证不依赖 libgcc/libstdc++ DLL，`-lwinhttp` 是「检查更新」用的 WinHTTP。
 
 ### 没有编译器怎么办
 
 推 GitHub，`.github/workflows/build.yml` 已配好双 job（`windows-latest` 自带 csc；`msys2/setup-msys2` 装 MINGW64）。打 `v*` tag 会自动发 Release。
+
+### 代码签名
+
+CI 两个 job 在编译后各有一个「代码签名」步骤：读 secrets `SIGN_PFX_BASE64` / `SIGN_PFX_PASSWORD`，解码 `.pfx`，用 Windows Kits 自带的 `signtool.exe`（SHA-256 + DigiCert/Sectigo 时间戳）签名。secrets 没配时该步骤自动跳过。当前证书是自签的（发布者 `CN=yss161`），根证书见 `docs/codesign-root.cer`，本机导入「受信任的根证书颁发机构」后 `Get-AuthenticodeSignature` 显示 Valid。
 
 ---
 
@@ -229,6 +233,9 @@ g++ mchose.cpp res.o -o MCHOSE-AutoSwitch-Cpp.exe -std=c++17 -O2 -municode -mwin
 11. **C++ 自绘主窗口必须带 `WS_CLIPCHILDREN`**：主窗口是整窗内存位图 BitBlt，不带这个风格会盖掉 ComboBox / CheckBox / Edit 等子控件再让它们自己重画，鼠标悬停触发重绘时文字就会闪。悬停、按下这类局部变化只 `InvalidateRect` 对应按钮的矩形，别整窗 Invalidate。
 12. **探针「报错」要和「超时」分开处理**：超时（耳机关机、接收器还在）才能 `sleepMs = 0` 立即复查；写/读直接失败（接收器被拔）必须关掉通道走 Open 失败分支的 500ms 退避，否则会忙等刷屏心跳日志（12ms 内能刷 9 条）。
 13. **两版的下拉列表都是自绘弹窗，不是系统下拉**：C++ 版用 `SetWindowSubclass` + `MCHOSEDropdown` 弹窗（`g_dd` 状态），C# 版用 `NativeWindow` 子类化（`ComboHook`）+ `SmoothDropPopup` 弹窗（`MainForm._drop`）。像素级滚动 + 缓动，弹窗只在展开期间存在、关闭即销毁/Dispose。选项数据照常用 ComboBox 的 Items / `CB_ADDSTRING` 等消息，选中仍是 `SelectedIndex` / `CB_SETCURSEL`；别在外面再调用原生下拉，弹窗与状态会不同步。
+14. **托盘状态圆点是程序动态画的**：C# `TrayApp.ApplyTrayIcon(state)` / C++ `MakeTrayIcon(state)` 在 `app.ico` 上叠加白环+彩色圆点（绿在线 #10986A / 红断开 #E0533C / 橙暂停 #D99A2B / 灰检测中 #8A94A6），旧 HICON 每次更新后要 `DestroyIcon`/Dispose，否则泄漏。`Bitmap.GetHicon()` / GDI+ `Bitmap::GetHICON` 在当前 Windows 上实测保留 32bpp alpha。
+15. **跨屏 DPI 变化要自己重排**：两版都处理 `WM_DPICHANGED`（0x02E0）。C# 用 `B()` 存进 `Tag` 的逻辑坐标递归重设 bounds 并更新 `Dpi.Scale`；C++ 更新 `g_dpi/g_scale`、`BuildFonts()`、给子控件重发 `WM_SETFONT` 再 `LayoutControls()`。新增控件时两种布局逻辑都要同步，否则换屏后会错位。
+16. **日志轮转上限 512 KB**：C# `Prefs.Log` / C++ `Log()` 都检查大小，超限把 `app.log` 挪成 `app.log.1` 后重开。改日志逻辑别把这一步删掉，否则后台程序日志会无限增长。
 
 ---
 

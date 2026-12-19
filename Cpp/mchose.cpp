@@ -502,7 +502,8 @@ struct Probe
     // 一次重叠 IO，收发共用同一个事件。
     // 之前每次 Ask 里建了两次 CreateEventW 但只关掉后一个（memset(ov) 把前一个句柄冲掉了），
     // 每 100ms 泄漏一个事件句柄，长时间运行能涨到几千个。
-    bool Io(bool isWrite, BYTE* buf, int timeoutMs, DWORD* done)
+    // 返回 1 完成 / 0 超时（已取消） / -1 设备错误（接收器可能被拔出）
+    int Io(bool isWrite, BYTE* buf, int timeoutMs, DWORD* done)
     {
         OVERLAPPED ov;
         memset(&ov, 0, sizeof(ov));
@@ -511,36 +512,39 @@ struct Probe
         BOOL r = isWrite ? WriteFile(h, buf, 64, NULL, &ov) : ReadFile(h, buf, 64, NULL, &ov);
         if (!r)
         {
-            if (GetLastError() != ERROR_IO_PENDING) return false;
+            if (GetLastError() != ERROR_IO_PENDING) return -1;
             if (WaitForSingleObject(ev, timeoutMs) != WAIT_OBJECT_0)
             {
                 CancelIo(h);
                 // 等取消真正完成再返回，否则栈上的 OVERLAPPED 还可能被内核写
                 DWORD dummy = 0;
                 GetOverlappedResult(h, &ov, &dummy, TRUE);
-                return false;
+                return 0;
             }
         }
-        return GetOverlappedResult(h, &ov, done, FALSE) != FALSE;
+        if (!GetOverlappedResult(h, &ov, done, FALSE)) return -1;
+        return 1;
     }
 
-    // 返回 true 表示有应答
-    bool Ask(int timeoutMs)
+    // 返回 1 有应答 / 0 超时或无应答 / -1 通道出错
+    int Ask(int timeoutMs)
     {
-        if (h == INVALID_HANDLE_VALUE || !ev) return false;
+        if (h == INVALID_HANDLE_VALUE || !ev) return -1;
 
         BYTE out[64];
         memset(out, 0, sizeof(out));
         memcpy(out, PROBE_CMD, 4);
 
         DWORD wrote = 0;
-        if (!Io(true, out, 120, &wrote)) return false;
+        int w = Io(true, out, 120, &wrote);
+        if (w <= 0) return w;
 
         BYTE in[64];
         memset(in, 0, sizeof(in));
         DWORD got = 0;
-        if (!Io(false, in, timeoutMs, &got)) return false;
-        return got >= 2 && in[0] == 0x55 && in[1] == 0x11;
+        int r = Io(false, in, timeoutMs, &got);
+        if (r <= 0) return r;
+        return (got >= 2 && in[0] == 0x55 && in[1] == 0x11) ? 1 : 0;
     }
 };
 
@@ -679,7 +683,16 @@ static DWORD WINAPI EngineProc(LPVOID)
         LONG online = InterlockedCompareExchange(&g_online, 0, 0);
         bool wasOnline = (online == ST_ONLINE);
         int readTo = (fail > 0) ? 100 : 50;
-        bool answered = probe.Ask(readTo);
+        int ar = probe.Ask(readTo);
+        bool answered = (ar == 1);
+        if (ar < 0)
+        {
+            // 写/读直接报错（不是超时）：多半是接收器被拔掉了。
+            // 关掉探针通道，下一轮走 Open 失败分支（那里有 500ms 退避），否则会变成忙等刷屏心跳。
+            probe.Close();
+            LogAndNotify(L"探针通道异常，将尝试重开");
+            Sleep(200);   // 防止「打开成功但立刻报错」时高速循环刷日志
+        }
 
         if (answered) { ok++; fail = 0; }
         else { fail++; ok = 0; }
@@ -1398,13 +1411,18 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     {
         POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
         int hit = HitButton(pt);
-        bool changed = false;
+        // 只重画悬停状态变化的那个按钮本身。之前是整窗 InvalidateRect，
+        // 主窗口没有 WS_CLIPCHILDREN，整窗重绘的 BitBlt 会盖掉子控件（下拉框/复选框/日志框），
+        // 子控件再自己重画一遍，鼠标划过按钮时那些文字就会闪。
         for (int i = 0; i < g_btnCount; i++)
         {
             bool hv = (i == hit);
-            if (g_btns[i].hover != hv) { g_btns[i].hover = hv; changed = true; }
+            if (g_btns[i].hover != hv)
+            {
+                g_btns[i].hover = hv;
+                InvalidateRect(hwnd, &g_btns[i].rc, FALSE);
+            }
         }
-        if (changed) InvalidateRect(hwnd, NULL, FALSE);
         // 手型光标
         TRACKMOUSEEVENT tme;
         tme.cbSize = sizeof(tme);
@@ -1416,10 +1434,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
     case WM_MOUSELEAVE:
     {
-        bool changed = false;
         for (int i = 0; i < g_btnCount; i++)
-            if (g_btns[i].hover) { g_btns[i].hover = false; changed = true; }
-        if (changed) InvalidateRect(hwnd, NULL, FALSE);
+            if (g_btns[i].hover) { g_btns[i].hover = false; InvalidateRect(hwnd, &g_btns[i].rc, FALSE); }
         return 0;
     }
 
@@ -1437,7 +1453,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     {
         POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
         int hit = HitButton(pt);
-        if (hit >= 0) { g_btns[hit].down = true; InvalidateRect(hwnd, NULL, FALSE); SetCapture(hwnd); }
+        if (hit >= 0) { g_btns[hit].down = true; InvalidateRect(hwnd, &g_btns[hit].rc, FALSE); SetCapture(hwnd); }
         return 0;
     }
 
@@ -1446,7 +1462,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
         int hit = HitButton(pt);
         for (int i = 0; i < g_btnCount; i++)
-            if (g_btns[i].down) { g_btns[i].down = false; InvalidateRect(hwnd, NULL, FALSE); }
+            if (g_btns[i].down) { g_btns[i].down = false; InvalidateRect(hwnd, &g_btns[i].rc, FALSE); }
         if (GetCapture() == hwnd) ReleaseCapture();
         if (hit >= 0) DoButton(hit, hwnd);
         return 0;
@@ -1554,9 +1570,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             static int tick = 0;
             if (++tick % 4 == 0)
             {
-                g_curDefaultName = NameOf(AudioGetDefaultId());
+                std::wstring cur = NameOf(AudioGetDefaultId());
+                bool changed = (cur != g_curDefaultName);
+                g_curDefaultName = cur;
                 TrayUpdateTip();
-                InvalidateRect(hwnd, NULL, FALSE);
+                if (changed) InvalidateRect(hwnd, NULL, FALSE);   // 没变就别整窗重画
             }
         }
         if (wp == 2)
@@ -1695,7 +1713,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int)
     int ww = rc.right - rc.left, wh = rc.bottom - rc.top;
 
     g_hWnd = CreateWindowExW(0, L"MCHOSEAutoSwitchCpp", L"MCHOSE 耳机自动切换",
-        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN,
         (GetSystemMetrics(SM_CXSCREEN) - ww) / 2, (GetSystemMetrics(SM_CYSCREEN) - wh) / 2,
         ww, wh, NULL, NULL, hInst, NULL);
     if (!g_hWnd) return 1;

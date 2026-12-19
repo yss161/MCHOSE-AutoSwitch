@@ -226,6 +226,8 @@ g++ mchose.cpp res.o -o MCHOSE-AutoSwitch-Cpp.exe -std=c++17 -O2 -municode -mwin
 8. **`CreateMutexW` 不写 last error**：新建成功时 `GetLastError()` 保留之前的值，判断「是否已存在」前必须先 `SetLastError(0)`。
 9. **ApplyOffline 的策略是「只抢耳机」**：切换前会检查当前默认设备确实是耳机端点，是的话才切。不要改成无条件切换，否则会抢走用户手动选的设备。
 10. **`EventWaitHandle` / `SynchronizationContext` 唤出窗体不可靠**：单实例第二进程唤醒已有实例的做法，最后用的是「UI 线程 500ms 轮询 `show.request` 文件」，这是唯一稳定跑通的方案。
+11. **C++ 自绘主窗口必须带 `WS_CLIPCHILDREN`**：主窗口是整窗内存位图 BitBlt，不带这个风格会盖掉 ComboBox / CheckBox / Edit 等子控件再让它们自己重画，鼠标悬停触发重绘时文字就会闪。悬停、按下这类局部变化只 `InvalidateRect` 对应按钮的矩形，别整窗 Invalidate。
+12. **探针「报错」要和「超时」分开处理**：超时（耳机关机、接收器还在）才能 `sleepMs = 0` 立即复查；写/读直接失败（接收器被拔）必须关掉通道走 Open 失败分支的 500ms 退避，否则会忙等刷屏心跳日志（12ms 内能刷 9 条）。
 
 ---
 

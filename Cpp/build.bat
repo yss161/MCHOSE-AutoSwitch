@@ -15,7 +15,7 @@ echo [2/2] 编译链接...
 g++ mchose.cpp res.o -o ..\MCHOSE-AutoSwitch-Cpp.exe ^
   -std=c++17 -O2 -municode -mwindows -static -s ^
   -lgdiplus -lcomctl32 -lshell32 -lsetupapi -lhid -lole32 -loleaut32 -luuid ^
-  -luser32 -lgdi32 -ladvapi32 -lwinmm -lpsapi
+  -luser32 -lgdi32 -ladvapi32 -lwinmm -lpsapi -lwinhttp
 if errorlevel 1 goto fail
 
 del /q res.o 2>nul

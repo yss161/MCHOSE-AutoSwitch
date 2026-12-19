@@ -28,6 +28,26 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "csc 编译失败" }
           Get-Item MCHOSE-AutoSwitch.exe | Select-Object Name, Length
 
+      - name: 代码签名
+        shell: pwsh
+        env:
+          SIGN_PFX_BASE64: ${{ secrets.SIGN_PFX_BASE64 }}
+          SIGN_PFX_PASSWORD: ${{ secrets.SIGN_PFX_PASSWORD }}
+        run: |
+          $pfx = Join-Path $env:RUNNER_TEMP 'codesign.pfx'
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:SIGN_PFX_BASE64))
+          $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Filter signtool.exe -Recurse -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match '\\x64\\' } | Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $signtool) { throw '未找到 signtool.exe' }
+          $done = $false
+          foreach ($ts in @('http://timestamp.digicert.com', 'http://timestamp.sectigo.com')) {
+            & $signtool.FullName sign /fd SHA256 /td SHA256 /tr $ts /f $pfx /p $env:SIGN_PFX_PASSWORD /d "MCHOSE AutoSwitch" "MCHOSE-AutoSwitch.exe"
+            if ($LASTEXITCODE -eq 0) { $done = $true; break }
+          }
+          Remove-Item $pfx -Force -ErrorAction SilentlyContinue
+          if (-not $done) { throw '签名失败' }
+          Get-AuthenticodeSignature "MCHOSE-AutoSwitch.exe" | Format-List Status, StatusMessage, @{n='Signer';e={$_.SignerCertificate.Subject}}
+
       - uses: actions/upload-artifact@v4
         with:
           name: MCHOSE-AutoSwitch-CSharp
@@ -55,8 +75,28 @@ jobs:
           g++ mchose.cpp res.o -o ../MCHOSE-AutoSwitch-Cpp.exe \
             -std=c++17 -O2 -municode -mwindows -static -s \
             -lgdiplus -lcomctl32 -lshell32 -lsetupapi -lhid -lole32 -loleaut32 -luuid \
-            -luser32 -lgdi32 -ladvapi32 -lwinmm -lpsapi
+            -luser32 -lgdi32 -ladvapi32 -lwinmm -lpsapi -lwinhttp
           ls -lh ../MCHOSE-AutoSwitch-Cpp.exe
+
+      - name: 代码签名
+        shell: pwsh
+        env:
+          SIGN_PFX_BASE64: ${{ secrets.SIGN_PFX_BASE64 }}
+          SIGN_PFX_PASSWORD: ${{ secrets.SIGN_PFX_PASSWORD }}
+        run: |
+          $pfx = Join-Path $env:RUNNER_TEMP 'codesign.pfx'
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:SIGN_PFX_BASE64))
+          $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Filter signtool.exe -Recurse -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match '\\x64\\' } | Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $signtool) { throw '未找到 signtool.exe' }
+          $done = $false
+          foreach ($ts in @('http://timestamp.digicert.com', 'http://timestamp.sectigo.com')) {
+            & $signtool.FullName sign /fd SHA256 /td SHA256 /tr $ts /f $pfx /p $env:SIGN_PFX_PASSWORD /d "MCHOSE AutoSwitch" "MCHOSE-AutoSwitch-Cpp.exe"
+            if ($LASTEXITCODE -eq 0) { $done = $true; break }
+          }
+          Remove-Item $pfx -Force -ErrorAction SilentlyContinue
+          if (-not $done) { throw '签名失败' }
+          Get-AuthenticodeSignature "MCHOSE-AutoSwitch-Cpp.exe" | Format-List Status, StatusMessage, @{n='Signer';e={$_.SignerCertificate.Subject}}
 
       - uses: actions/upload-artifact@v4
         with:

@@ -1032,6 +1032,7 @@ namespace MchoseAutoSwitch
         private Label _lblHeadset;
         private Label _lblCurrent;
         private Label _lblMonitor;
+        private Label _lblTarget;
         private ComboBox _cmbOffline;
         private ComboBox _cmbOnline;
         private CheckBox _chkAutoStart;
@@ -1052,6 +1053,7 @@ namespace MchoseAutoSwitch
 
         private static void B(Control c, int x, int y, int w, int h)
         {
+            c.Tag = new int[] { x, y, w, h };   // 记录逻辑坐标，跨显示器 DPI 变化时按新比例重排
             c.SetBounds(Dpi.S(x), Dpi.S(y), Dpi.S(w), Dpi.S(h));
         }
 
@@ -1099,8 +1101,18 @@ namespace MchoseAutoSwitch
             Controls.Add(card);
 
             Label capStatus = Caption("运行状态");
-            B(capStatus, 18, 12, 200, 16);
+            B(capStatus, 18, 12, 170, 16);
             card.Controls.Add(capStatus);
+
+            _lblTarget = new Label();
+            _lblTarget.Font = F(8.5f);
+            _lblTarget.ForeColor = TextMuted;
+            _lblTarget.BackColor = Color.Transparent;
+            _lblTarget.TextAlign = ContentAlignment.MiddleRight;
+            _lblTarget.AutoEllipsis = true;
+            _lblTarget.Text = "监控目标：…";
+            B(_lblTarget, 196, 12, 274, 16);
+            card.Controls.Add(_lblTarget);
 
             _lblHeadset = new Label();
             _lblHeadset.Font = F(13.5f, FontStyle.Bold);
@@ -1373,6 +1385,26 @@ namespace MchoseAutoSwitch
 
         protected override void WndProc(ref Message m)
         {
+            // 跨显示器 DPI 变化：重算缩放比例、重排所有控件，并跟到新显示器的推荐位置
+            if (m.Msg == 0x02E0)
+            {
+                int nd = (int)((long)m.WParam >> 16);
+                if (nd > 0)
+                {
+                    CloseDrop();
+                    Dpi.Scale = nd / 96f;
+                    if (Dpi.Scale < 1f) Dpi.Scale = 1f;
+                    ApplyDpiLayout();
+                    try
+                    {
+                        RECT rc = (RECT)Marshal.PtrToStructure(m.LParam, typeof(RECT));
+                        Location = new Point(rc.Left, rc.Top);
+                    }
+                    catch { }
+                }
+                m.Result = IntPtr.Zero;
+                return;
+            }
             // 焦点万一不在 ComboBox 上（滚轮消息跟着焦点走），这里兜底转发给下拉弹窗
             if (m.Msg == 0x020A && _drop != null)
             {
@@ -1490,6 +1522,41 @@ namespace MchoseAutoSwitch
             _lblCurrent.Text = "当前默认播放：" + Audio.NameOf(Audio.GetDefaultId());
             _lblMonitor.Text = Prefs.PauseMonitor ? "监控：已暂停"
                 : ("监控：运行中 · 每 " + Prefs.PollMs + " ms 检测一次");
+            _lblTarget.Text = "监控目标：" + TargetText();
+        }
+
+        // 监控目标：手动指定的重连端点优先，否则显示自动识别到的 MCHOSE 耳机端点
+        private static string TargetText()
+        {
+            if (!string.IsNullOrEmpty(Prefs.OnlineId))
+            {
+                string n = Audio.NameOf(Prefs.OnlineId);
+                if (n != "(无)" && !string.IsNullOrEmpty(n)) return n;
+            }
+            string h = Audio.FindHeadsetId();
+            if (!string.IsNullOrEmpty(h)) return Audio.NameOf(h);
+            return "自动识别（未找到耳机端点）";
+        }
+
+        // ---------- 跨显示器 DPI 变化 ----------
+        [StructLayout(LayoutKind.Sequential)]
+        private struct RECT { public int Left, Top, Right, Bottom; }
+
+        private void ApplyDpiLayout()
+        {
+            ApplyDpiTo(this);
+            ClientSize = new Size(Dpi.S(520), Dpi.S(630));
+            Invalidate(true);
+        }
+
+        private static void ApplyDpiTo(Control parent)
+        {
+            foreach (Control c in parent.Controls)
+            {
+                int[] r = c.Tag as int[];
+                if (r != null && r.Length == 4) c.SetBounds(Dpi.S(r[0]), Dpi.S(r[1]), Dpi.S(r[2]), Dpi.S(r[3]));
+                if (c.Controls.Count > 0) ApplyDpiTo(c);
+            }
         }
 
         private void LoadEndpoints(bool notify)

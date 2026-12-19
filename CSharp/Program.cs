@@ -1,7 +1,9 @@
 using System;
 using System.Collections.Generic;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.IO;
+using System.Net;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -10,6 +12,43 @@ using Microsoft.Win32;
 
 namespace MchoseAutoSwitch
 {
+    // ========================= 版本信息 =========================
+    internal static class AppInfo
+    {
+        public const string Version = "v1.0.11";
+        public const string ReleaseUrl = "https://github.com/yss161/MCHOSE-AutoSwitch/releases/latest";
+        public const string LatestApi = "https://api.github.com/repos/yss161/MCHOSE-AutoSwitch/releases/latest";
+
+        // a 是否比 b 新（只比较数字段，忽略前缀 v）
+        public static bool IsNewer(string a, string b)
+        {
+            int[] ia = ParseVer(a), ib = ParseVer(b);
+            for (int i = 0; i < 3; i++)
+            {
+                if (ia[i] != ib[i]) return ia[i] > ib[i];
+            }
+            return false;
+        }
+
+        private static int[] ParseVer(string s)
+        {
+            int[] v = new int[3];
+            if (s == null) return v;
+            int idx = 0;
+            for (int i = 0; i < s.Length && idx < 3; )
+            {
+                if (s[i] >= '0' && s[i] <= '9')
+                {
+                    int n = 0;
+                    while (i < s.Length && s[i] >= '0' && s[i] <= '9') { n = n * 10 + (s[i] - '0'); i++; }
+                    v[idx++] = n;
+                }
+                else i++;
+            }
+            return v;
+        }
+    }
+
     // ========================= 配置与日志 =========================
     internal static class Prefs
     {
@@ -747,6 +786,13 @@ namespace MchoseAutoSwitch
         private System.Windows.Forms.Timer _showTimer;   // 必须用字段持有，局部变量在 Release 下可能被 GC 掉导致轮询停止
         private readonly ToolStripMenuItem _miPause;
         private readonly ToolStripMenuItem _miAutoStart;
+        private Icon _baseIcon;
+        private Icon _curIcon;
+        private IntPtr _curIconHandle = IntPtr.Zero;
+        private int _iconState = -1;
+
+        [DllImport("user32.dll")]
+        private static extern bool DestroyIcon(IntPtr hIcon);
 
         public TrayApp()
         {
@@ -784,22 +830,33 @@ namespace MchoseAutoSwitch
             menu.Items.Add(_miAutoStart);
 
             menu.Items.Add(new ToolStripSeparator());
+            ToolStripMenuItem miUpdate = new ToolStripMenuItem("检查更新");
+            miUpdate.Click += delegate { CheckUpdate(); };
+            menu.Items.Add(miUpdate);
+
+            menu.Items.Add(new ToolStripSeparator());
             ToolStripMenuItem miExit = new ToolStripMenuItem("退出");
             miExit.Click += delegate
             {
                 Prefs.Log("用户退出程序");
                 _engine.Stop();
                 _ni.Visible = false;
+                try
+                {
+                    _ni.Icon = null;
+                    if (_curIcon != null) { _curIcon.Dispose(); _curIcon = null; }
+                    if (_curIconHandle != IntPtr.Zero) { DestroyIcon(_curIconHandle); _curIconHandle = IntPtr.Zero; }
+                }
+                catch { }
                 ExitThread();
             };
             menu.Items.Add(miExit);
 
-            Icon ico = null;
-            try { ico = new Icon(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "app.ico"), SystemInformation.SmallIconSize); }
-            catch { ico = SystemIcons.Application; }
+            try { _baseIcon = new Icon(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "app.ico"), SystemInformation.SmallIconSize); }
+            catch { _baseIcon = SystemIcons.Application; }
 
             _ni = new NotifyIcon();
-            _ni.Icon = ico;
+            _ni.Icon = _baseIcon;
             _ni.Text = "MCHOSE 耳机自动切换";
             _ni.Visible = true;
             _ni.ContextMenuStrip = menu;
@@ -838,12 +895,145 @@ namespace MchoseAutoSwitch
         private void UpdateTip()
         {
             string s;
-            if (Prefs.PauseMonitor) s = "MCHOSE 自动切换 · 已暂停";
-            else if (_engine.Online == true) s = "MCHOSE 耳机：已连接";
-            else if (_engine.Online == false) s = "MCHOSE 耳机：已断开";
-            else s = "MCHOSE 耳机：检测中";
+            int state;
+            if (Prefs.PauseMonitor) { s = "MCHOSE 自动切换 · 已暂停"; state = 2; }
+            else if (_engine.Online == true) { s = "MCHOSE 耳机：已连接"; state = 0; }
+            else if (_engine.Online == false) { s = "MCHOSE 耳机：已断开"; state = 1; }
+            else { s = "MCHOSE 耳机：检测中"; state = 3; }
             if (s.Length > 60) s = s.Substring(0, 60);
             try { _ni.Text = s; } catch { }
+            ApplyTrayIcon(state);
+        }
+
+        // 托盘图标右下角加状态小圆点：绿=在线 / 红=断开 / 橙=暂停 / 灰=检测中
+        private void ApplyTrayIcon(int state)
+        {
+            if (state == _iconState) return;
+            _iconState = state;
+            try
+            {
+                Size sz = SystemInformation.SmallIconSize;
+                int w = sz.Width, h = sz.Height;
+                using (Bitmap bmp = new Bitmap(w, h, System.Drawing.Imaging.PixelFormat.Format32bppArgb))
+                {
+                    using (Graphics g = Graphics.FromImage(bmp))
+                    {
+                        g.Clear(Color.Transparent);
+                        g.SmoothingMode = SmoothingMode.AntiAlias;
+                        g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                        g.DrawIcon(_baseIcon, new Rectangle(0, 0, w, h));
+                        Color c;
+                        if (state == 0) c = Color.FromArgb(0x10, 0x98, 0x6A);
+                        else if (state == 1) c = Color.FromArgb(0xE0, 0x53, 0x3C);
+                        else if (state == 2) c = Color.FromArgb(0xD9, 0x9A, 0x2B);
+                        else c = Color.FromArgb(0x8A, 0x94, 0xA6);
+                        float bs = Math.Min(w, h);
+                        float cx = w - bs * 0.24f;
+                        float cy = h - bs * 0.24f;
+                        float rDot = bs * 0.21f;
+                        float rRing = bs * 0.30f;
+                        using (SolidBrush ring = new SolidBrush(Color.White)) g.FillEllipse(ring, cx - rRing, cy - rRing, rRing * 2, rRing * 2);
+                        using (SolidBrush dot = new SolidBrush(c)) g.FillEllipse(dot, cx - rDot, cy - rDot, rDot * 2, rDot * 2);
+                    }
+                    IntPtr hIcon = bmp.GetHicon();
+                    Icon newIcon = Icon.FromHandle(hIcon);
+                    Icon oldIcon = _curIcon;
+                    IntPtr oldHandle = _curIconHandle;
+                    _curIcon = newIcon;
+                    _curIconHandle = hIcon;
+                    _ni.Icon = newIcon;
+                    try
+                    {
+                        if (oldIcon != null && oldHandle != IntPtr.Zero)
+                        {
+                            oldIcon.Dispose();
+                            DestroyIcon(oldHandle);
+                        }
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+        }
+
+        // 手动检查更新（托盘菜单）
+        private void CheckUpdate()
+        {
+            Prefs.Log("检查更新");
+            Thread t = new Thread(delegate()
+            {
+                string tag = null;
+                string err = null;
+                try
+                {
+                    try { ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072; } catch { }
+                    HttpWebRequest req = (HttpWebRequest)WebRequest.Create(AppInfo.LatestApi);
+                    req.UserAgent = "MCHOSE-AutoSwitch/" + AppInfo.Version;
+                    req.Accept = "application/vnd.github+json";
+                    req.Timeout = 8000;
+                    req.ReadWriteTimeout = 8000;
+                    using (WebResponse resp = req.GetResponse())
+                    using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                    {
+                        string json = sr.ReadToEnd();
+                        string marker = "\"tag_name\"";
+                        int p = json.IndexOf(marker);
+                        if (p >= 0)
+                        {
+                            int c = json.IndexOf(':', p + marker.Length);
+                            if (c >= 0)
+                            {
+                                int q1 = json.IndexOf('"', c + 1);
+                                if (q1 >= 0)
+                                {
+                                    int q2 = json.IndexOf('"', q1 + 1);
+                                    if (q2 > q1) tag = json.Substring(q1 + 1, q2 - q1 - 1);
+                                }
+                            }
+                        }
+                    }
+                    if (string.IsNullOrEmpty(tag)) err = "返回内容无法解析";
+                }
+                catch (Exception ex) { err = ex.Message; }
+
+                Action show = delegate { ShowUpdateResult(tag, err); };
+                try
+                {
+                    if (_ni.ContextMenuStrip != null && _ni.ContextMenuStrip.InvokeRequired)
+                        _ni.ContextMenuStrip.BeginInvoke(show);
+                    else show();
+                }
+                catch { }
+            });
+            t.IsBackground = true;
+            t.Start();
+        }
+
+        private void ShowUpdateResult(string tag, string err)
+        {
+            if (err != null || string.IsNullOrEmpty(tag))
+            {
+                Prefs.Log("检查更新失败: " + err);
+                MessageBox.Show("检查更新失败：" + (err == null ? "未知错误" : err) + "\n请检查网络后重试。",
+                    "检查更新", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            Prefs.Log("最新版本 = " + tag);
+            if (AppInfo.IsNewer(tag, AppInfo.Version))
+            {
+                DialogResult r = MessageBox.Show(
+                    "发现新版本 " + tag + "（当前 " + AppInfo.Version + "）。\n\n是否打开下载页面？",
+                    "检查更新", MessageBoxButtons.YesNo, MessageBoxIcon.Information);
+                if (r == DialogResult.Yes)
+                {
+                    try { System.Diagnostics.Process.Start(AppInfo.ReleaseUrl); } catch { }
+                }
+            }
+            else
+            {
+                MessageBox.Show("当前已是最新版本（" + AppInfo.Version + "）。", "检查更新",
+                    MessageBoxButtons.OK, MessageBoxIcon.Information);
+            }
         }
 
         private void ShowForm()

@@ -17,6 +17,7 @@
 #include <gdiplus.h>
 #include <objbase.h>
 #include <mmsystem.h>
+#include <winhttp.h>
 #include <stdlib.h>
 #include <cwctype>
 #include <cmath>
@@ -48,6 +49,9 @@ static const COLORREF C_BTN_BORDER = RGB(0xDC, 0xE3, 0xEC);
 static const COLORREF C_BTN_HOVER = RGB(0xF4, 0xF8, 0xFC);
 static const COLORREF C_BTN_DOWN = RGB(0xE9, 0xF0, 0xF6);
 static const COLORREF C_BTN_TEXT = RGB(0x33, 0x40, 0x4F);
+
+static const wchar_t* APP_VERSION = L"v1.0.11";
+static const wchar_t* RELEASE_URL = L"https://github.com/yss161/MCHOSE-AutoSwitch/releases/latest";
 
 // ---------------- 全局 ----------------
 static HINSTANCE g_hInst = NULL;
@@ -204,7 +208,18 @@ static void Log(const std::wstring& msg)
     std::wstring line = Fmt(L"[%04d-%02d-%02d %02d:%02d:%02d.%03d] ",
         st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds) + msg + L"\r\n";
     EnterCriticalSection(&g_logLock);
-    AppendUtf8(g_pref.LogPath, line);
+    // 日志超过 512 KB 就轮转成 app.log.1（只留一份旧的），防止常驻运行日志无限膨胀
+    {
+        WIN32_FILE_ATTRIBUTE_DATA fad;
+        if (GetFileAttributesExW(g_pref.LogPath.c_str(), GetFileExInfoStandard, &fad) &&
+            fad.nFileSizeHigh == 0 && fad.nFileSizeLow > 512 * 1024)
+        {
+            std::wstring old = g_pref.LogPath + L".1";
+            DeleteFileW(old.c_str());
+            MoveFileExW(g_pref.LogPath.c_str(), old.c_str(), MOVEFILE_REPLACE_EXISTING);
+        }
+        AppendUtf8(g_pref.LogPath, line);
+    }
     LeaveCriticalSection(&g_logLock);
 
     // 同步一行到界面日志框（WM_APP+2 由 UI 线程处理）
@@ -587,6 +602,7 @@ static void SetRunningMark(const wchar_t* who)
 #define WM_APP_STATE   (WM_APP + 1)
 #define WM_APP_LOG     (WM_APP + 2)
 #define WM_APP_SWITCH  (WM_APP + 3)
+#define WM_APP_UPDATE  (WM_APP + 4)
 
 static void LogAndNotify(const std::wstring& msg)
 {
@@ -783,6 +799,7 @@ static int g_btnCount = 0;
 
 static std::vector<Endpoint> g_eps;
 static std::wstring g_curDefaultName;
+static std::wstring g_targetText = L"…";
 
 static HFONT MakeFont(int pt10, bool bold, const wchar_t* face)
 {
@@ -1414,8 +1431,32 @@ static void RefreshEndpointList(HWND hwnd, bool keepSel)
     InvalidateRect(hwnd, NULL, FALSE);
 }
 
+// 监控目标：手动指定的重连端点优先，否则显示自动识别到的 MCHOSE 耳机端点
+static std::wstring ComputeTargetText()
+{
+    if (!g_pref.OnlineId.empty())
+    {
+        std::wstring n = NameOf(g_pref.OnlineId);
+        if (!n.empty() && n != L"(无)") return n;
+    }
+    std::wstring h = FindHeadsetId();
+    if (!h.empty()) return NameOf(h);
+    return L"自动识别（未找到耳机端点）";
+}
+
+static void RefreshTargetText()
+{
+    std::wstring t = ComputeTargetText();
+    if (t != g_targetText)
+    {
+        g_targetText = t;
+        if (g_hWnd) InvalidateRect(g_hWnd, NULL, FALSE);
+    }
+}
+
 static void UpdateLabels(HWND hwnd)
 {
+    RefreshTargetText();
     InvalidateRect(hwnd, NULL, FALSE);
 }
 
@@ -1921,6 +1962,11 @@ static void PaintWindow(HWND hwnd, HDC hdcTarget)
     r.left = S(34); r.top = S(28); r.right = S(480); r.bottom = S(44);
     DrawTextGdi(mem, g_fCaption, C_TEXT_MUTED, r, L"运行状态", DT_LEFT | DT_SINGLELINE | DT_VCENTER);
 
+    // 状态卡片右上角显示监控目标（确认没选错/自动识别到了哪个耳机端点）
+    r.left = S(196); r.top = S(28); r.right = S(486); r.bottom = S(44);
+    DrawTextGdi(mem, g_fSmall, C_TEXT_MUTED, r, L"监控目标：" + g_targetText,
+        DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+
     LONG st = InterlockedCompareExchange(&g_online, 0, 0);
     std::wstring statusText;
     COLORREF statusColor;
@@ -2004,6 +2050,38 @@ static void PaintWindow(HWND hwnd, HDC hdcTarget)
 #define WM_TRAYICON (WM_APP + 10)
 static NOTIFYICONDATAW g_nid;
 static UINT g_taskbarCreated = 0;
+static HICON g_trayIcon = NULL;
+static int g_trayDotState = -1;
+
+// 托盘图标右下角加状态小圆点：绿=在线 / 红=断开 / 橙=暂停 / 灰=检测中
+static HICON MakeTrayIcon(int state)
+{
+    int sz = GetSystemMetrics(SM_CXSMICON);
+    if (sz < 16) sz = 16;
+    HICON out = NULL;
+    Bitmap bmp(sz, sz, PixelFormat32bppARGB);
+    {
+        Graphics g(&bmp);
+        g.Clear(Color(0, 0, 0, 0));
+        g.SetSmoothingMode(SmoothingModeAntiAlias);
+        HDC dc = g.GetHDC();
+        DrawIconEx(dc, 0, 0, g_icon, sz, sz, 0, NULL, DI_NORMAL);
+        g.ReleaseHDC(dc);
+        COLORREF c = RGB(0x8A, 0x94, 0xA6);
+        if (state == 0) c = RGB(0x10, 0x98, 0x6A);
+        else if (state == 1) c = RGB(0xE0, 0x53, 0x3C);
+        else if (state == 2) c = RGB(0xD9, 0x9A, 0x2B);
+        REAL bs = (REAL)sz;
+        REAL cx = bs - bs * 0.24f, cy = bs - bs * 0.24f;
+        REAL rDot = bs * 0.21f, rRing = bs * 0.30f;
+        SolidBrush ring(Color(255, 255, 255, 255));
+        g.FillEllipse(&ring, cx - rRing, cy - rRing, rRing * 2, rRing * 2);
+        SolidBrush dot(Color(255, GetRValue(c), GetGValue(c), GetBValue(c)));
+        g.FillEllipse(&dot, cx - rDot, cy - rDot, rDot * 2, rDot * 2);
+    }
+    bmp.GetHICON(&out);
+    return out;
+}
 
 static void TrayAdd(HWND hwnd)
 {
@@ -2013,7 +2091,7 @@ static void TrayAdd(HWND hwnd)
     g_nid.uID = 1;
     g_nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     g_nid.uCallbackMessage = WM_TRAYICON;
-    g_nid.hIcon = g_icon;
+    g_nid.hIcon = g_trayIcon ? g_trayIcon : g_icon;
     wcscpy(g_nid.szTip, L"MCHOSE 耳机自动切换");
     Shell_NotifyIconW(NIM_ADD, &g_nid);
 }
@@ -2022,14 +2100,150 @@ static void TrayUpdateTip()
 {
     LONG st = InterlockedCompareExchange(&g_online, 0, 0);
     std::wstring s;
-    if (g_pause) s = L"MCHOSE 自动切换 · 已暂停";
-    else if (st == ST_ONLINE) s = L"MCHOSE 耳机：已连接";
-    else if (st == ST_OFFLINE) s = L"MCHOSE 耳机：已断开";
-    else s = L"MCHOSE 耳机：检测中";
+    int state = 3;
+    if (g_pause) { s = L"MCHOSE 自动切换 · 已暂停"; state = 2; }
+    else if (st == ST_ONLINE) { s = L"MCHOSE 耳机：已连接"; state = 0; }
+    else if (st == ST_OFFLINE) { s = L"MCHOSE 耳机：已断开"; state = 1; }
+    else { s = L"MCHOSE 耳机：检测中"; state = 3; }
     wcsncpy(g_nid.szTip, s.c_str(), 127);
     g_nid.szTip[127] = 0;
     g_nid.uFlags = NIF_TIP;
+    if (state != g_trayDotState && g_icon)
+    {
+        HICON ni = MakeTrayIcon(state);
+        if (ni)
+        {
+            HICON old = g_trayIcon;
+            g_trayIcon = ni;
+            g_nid.hIcon = ni;
+            g_nid.uFlags |= NIF_ICON;
+            if (old) DestroyIcon(old);
+            g_trayDotState = state;
+        }
+    }
     Shell_NotifyIconW(NIM_MODIFY, &g_nid);
+}
+
+// ---------------- 检查更新（GitHub Release） ----------------
+struct UpdateResult
+{
+    int kind;              // 0 已是最新 / 1 有新版 / 2 失败
+    std::wstring tag;
+    std::wstring err;
+};
+
+static void ParseVer(const std::wstring& s, int v[3])
+{
+    v[0] = v[1] = v[2] = 0;
+    int idx = 0;
+    for (size_t i = 0; i < s.size() && idx < 3; )
+    {
+        if (s[i] >= L'0' && s[i] <= L'9')
+        {
+            int n = 0;
+            while (i < s.size() && s[i] >= L'0' && s[i] <= L'9') { n = n * 10 + (int)(s[i] - L'0'); i++; }
+            v[idx++] = n;
+        }
+        else i++;
+    }
+}
+
+static bool IsNewerVersion(const std::wstring& remote, const std::wstring& cur)
+{
+    int r[3], c[3];
+    ParseVer(remote, r);
+    ParseVer(cur, c);
+    for (int i = 0; i < 3; i++)
+        if (r[i] != c[i]) return r[i] > c[i];
+    return false;
+}
+
+static DWORD WINAPI UpdateCheckThread(LPVOID)
+{
+    std::wstring tag, err;
+    std::wstring ua = std::wstring(L"MCHOSE-AutoSwitch/") + APP_VERSION;
+    HINTERNET hs = WinHttpOpen(ua.c_str(), WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!hs) err = Fmt(L"WinHttpOpen 失败 (%lu)", GetLastError());
+    else
+    {
+        WinHttpSetTimeouts(hs, 5000, 5000, 5000, 8000);
+        HINTERNET hc = WinHttpConnect(hs, L"api.github.com", INTERNET_DEFAULT_HTTPS_PORT, 0);
+        if (!hc) err = Fmt(L"连接失败 (%lu)", GetLastError());
+        else
+        {
+            HINTERNET hr = WinHttpOpenRequest(hc, L"GET", L"/repos/yss161/MCHOSE-AutoSwitch/releases/latest",
+                NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+            if (!hr) err = Fmt(L"创建请求失败 (%lu)", GetLastError());
+            else
+            {
+                const wchar_t* hdr = L"Accept: application/vnd.github+json\r\nUser-Agent: MCHOSE-AutoSwitch\r\n";
+                BOOL ok = WinHttpSendRequest(hr, hdr, -1L, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) && WinHttpReceiveResponse(hr, NULL);
+                if (!ok) err = Fmt(L"网络请求失败 (%lu)", GetLastError());
+                else
+                {
+                    DWORD status = 0, sl = sizeof(status);
+                    WinHttpQueryHeaders(hr, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                        WINHTTP_HEADER_NAME_BY_INDEX, &status, &sl, WINHTTP_NO_HEADER_INDEX);
+                    if (status != 200) err = Fmt(L"GitHub 返回 HTTP %lu", status);
+                    else
+                    {
+                        std::string body;
+                        for (;;)
+                        {
+                            DWORD avail = 0;
+                            if (!WinHttpQueryDataAvailable(hr, &avail) || avail == 0) break;
+                            std::string chunk(avail, 0);
+                            DWORD got = 0;
+                            if (!WinHttpReadData(hr, &chunk[0], avail, &got) || got == 0) break;
+                            body.append(chunk.data(), got);
+                            if (body.size() > 200000) break;
+                        }
+                        size_t p = body.find("\"tag_name\"");
+                        if (p != std::string::npos)
+                        {
+                            size_t c = body.find(':', p + 10);
+                            if (c != std::string::npos)
+                            {
+                                size_t q1 = body.find('"', c + 1);
+                                if (q1 != std::string::npos)
+                                {
+                                    size_t q2 = body.find('"', q1 + 1);
+                                    if (q2 != std::string::npos)
+                                    {
+                                        std::string tg = body.substr(q1 + 1, q2 - q1 - 1);
+                                        int wlen = MultiByteToWideChar(CP_UTF8, 0, tg.data(), (int)tg.size(), NULL, 0);
+                                        if (wlen > 0)
+                                        {
+                                            tag.resize((size_t)wlen);
+                                            MultiByteToWideChar(CP_UTF8, 0, tg.data(), (int)tg.size(), &tag[0], wlen);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if (tag.empty()) err = L"返回内容无法解析";
+                    }
+                }
+                WinHttpCloseHandle(hr);
+            }
+            WinHttpCloseHandle(hc);
+        }
+        WinHttpCloseHandle(hs);
+    }
+
+    UpdateResult* res = new UpdateResult();
+    if (!err.empty()) { res->kind = 2; res->err = err; }
+    else
+    {
+        res->tag = tag;
+        res->kind = IsNewerVersion(tag, APP_VERSION) ? 1 : 0;
+    }
+    if (g_hWnd)
+    {
+        if (!PostMessageW(g_hWnd, WM_APP_UPDATE, 0, (LPARAM)res)) delete res;
+    }
+    else delete res;
+    return 0;
 }
 
 static void TrayBalloon(const std::wstring& title, const std::wstring& text)
@@ -2064,6 +2278,8 @@ static void ShowTrayMenu(HWND hwnd)
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
     AppendMenuW(m, MF_STRING | (g_pause ? MF_CHECKED : 0), 1002, L"暂停监控");
     AppendMenuW(m, MF_STRING | (GetAutoStart() ? MF_CHECKED : 0), 1003, L"开机自动启动");
+    AppendMenuW(m, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(m, MF_STRING, 1005, L"检查更新");
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
     AppendMenuW(m, MF_STRING, 1004, L"退出");
 
@@ -2125,7 +2341,7 @@ static void DoButton(int idx, HWND hwnd)
     {
         ShellExecuteW(hwnd, L"open", g_pref.Dir.c_str(), NULL, NULL, SW_SHOWNORMAL);
     }
-    else if (id == BTN_REFRESH) RefreshEndpointList(hwnd, true);
+    else if (id == BTN_REFRESH) { RefreshEndpointList(hwnd, true); UpdateLabels(hwnd); }
 }
 
 static void CreateChildControls(HWND hwnd)
@@ -2183,6 +2399,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
         LayoutControls(hwnd);
         RefreshEndpointList(hwnd, false);
+        UpdateLabels(hwnd);
         LoadRecentLog();
         SetTimer(hwnd, 1, 500, NULL);
         SetTimer(hwnd, 2, 3000, NULL);   // 每 3 秒探一次另一个版本是否也在跑
@@ -2340,6 +2557,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             DestroyWindow(hwnd);
             return 0;
         }
+        if (id == 1005)
+        {
+            Log(L"检查更新");
+            HANDLE th = CreateThread(NULL, 0, UpdateCheckThread, NULL, 0, NULL);
+            if (th) CloseHandle(th);
+            return 0;
+        }
         if (id == 2003 && code == BN_CLICKED)
         {
             bool on = !g_uiAutoStart;
@@ -2370,8 +2594,40 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     }
 
+    case WM_APP_UPDATE:
+    {
+        UpdateResult* res = (UpdateResult*)lp;
+        if (res)
+        {
+            if (res->kind == 2)
+            {
+                Log(L"检查更新失败: " + res->err);
+                std::wstring m = L"检查更新失败：" + res->err + L"\n请检查网络后重试。";
+                MessageBoxW(hwnd, m.c_str(), L"检查更新", MB_OK | MB_ICONWARNING);
+            }
+            else
+            {
+                Log(L"最新版本 = " + res->tag);
+                if (res->kind == 1)
+                {
+                    std::wstring m = L"发现新版本 " + res->tag + L"（当前 " + APP_VERSION + L"）。\n\n是否打开下载页面？";
+                    if (MessageBoxW(hwnd, m.c_str(), L"检查更新", MB_YESNO | MB_ICONINFORMATION) == IDYES)
+                        ShellExecuteW(hwnd, L"open", RELEASE_URL, NULL, NULL, SW_SHOWNORMAL);
+                }
+                else
+                {
+                    std::wstring m = std::wstring(L"当前已是最新版本（") + APP_VERSION + L"）。";
+                    MessageBoxW(hwnd, m.c_str(), L"检查更新", MB_OK | MB_ICONINFORMATION);
+                }
+            }
+            delete res;
+        }
+        return 0;
+    }
+
     case WM_APP_STATE:
         TrayUpdateTip();
+        RefreshTargetText();
         InvalidateRect(hwnd, NULL, FALSE);
         return 0;
 
@@ -2411,6 +2667,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 std::wstring cur = NameOf(AudioGetDefaultId());
                 bool changed = (cur != g_curDefaultName);
                 g_curDefaultName = cur;
+                RefreshTargetText();
                 TrayUpdateTip();
                 if (changed) InvalidateRect(hwnd, NULL, FALSE);   // 没变就别整窗重画
             }
@@ -2432,6 +2689,29 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (g_dd.hwnd) { DD_OnWheel(GET_WHEEL_DELTA_WPARAM(wp)); return 0; }
         break;
 
+    case WM_DPICHANGED:
+    {
+        // 跨显示器 DPI 变化：重算缩放、重建字体、重排控件，并跟随系统推荐的新位置
+        int nd = HIWORD(wp);
+        if (nd > 0) g_dpi = nd;
+        g_scale = g_dpi / 96.0f;
+        if (g_scale < 1.0f) g_scale = 1.0f;
+        if (g_dd.hwnd) DD_Close();
+        BuildFonts();
+        SendMessageW(g_cmbOffline, WM_SETFONT, (WPARAM)g_fBody, TRUE);
+        SendMessageW(g_cmbOnline, WM_SETFONT, (WPARAM)g_fBody, TRUE);
+        SendMessageW(g_chkAutoStart, WM_SETFONT, (WPARAM)g_fBody, TRUE);
+        SendMessageW(g_chkPause, WM_SETFONT, (WPARAM)g_fBody, TRUE);
+        SendMessageW(g_editLog, WM_SETFONT, (WPARAM)g_fMono, TRUE);
+        LayoutControls(hwnd);
+        RECT* pr = (RECT*)lp;
+        if (pr) SetWindowPos(hwnd, NULL, pr->left, pr->top, pr->right - pr->left, pr->bottom - pr->top,
+            SWP_NOZORDER | SWP_NOACTIVATE);
+        InvalidateRect(hwnd, NULL, TRUE);
+        if (g_stepPoll) InvalidateRect(g_stepPoll, NULL, TRUE);
+        return 0;
+    }
+
     case WM_ACTIVATE:
         if (LOWORD(wp) == WA_INACTIVE && g_dd.hwnd) DD_Close();
         break;
@@ -2447,6 +2727,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
     case WM_DESTROY:
         if (g_dd.hwnd) DD_Close();
+        if (g_trayIcon) { DestroyIcon(g_trayIcon); g_trayIcon = NULL; }
         KillTimer(hwnd, 1);
         Shell_NotifyIconW(NIM_DELETE, &g_nid);
         PostQuitMessage(0);

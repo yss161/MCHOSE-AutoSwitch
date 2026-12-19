@@ -15,7 +15,7 @@ namespace MchoseAutoSwitch
     // ========================= 版本信息 =========================
     internal static class AppInfo
     {
-        public const string Version = "v1.0.12";
+        public const string Version = "v1.0.13";
         public const string ReleaseUrl = "https://github.com/yss161/MCHOSE-AutoSwitch/releases/latest";
         public const string LatestApi = "https://api.github.com/repos/yss161/MCHOSE-AutoSwitch/releases/latest";
 

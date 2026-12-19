@@ -237,6 +237,7 @@ CI 两个 job 在编译后各有一个「代码签名」步骤：读 secrets `SI
 15. **跨屏 DPI 变化要自己重排**：两版都处理 `WM_DPICHANGED`（0x02E0）。C# 用 `B()` 存进 `Tag` 的逻辑坐标递归重设 bounds 并更新 `Dpi.Scale`；C++ 更新 `g_dpi/g_scale`、`BuildFonts()`、给子控件重发 `WM_SETFONT` 再 `LayoutControls()`。新增控件时两种布局逻辑都要同步，否则换屏后会错位。
 16. **日志轮转上限 512 KB**：C# `Prefs.Log` / C++ `Log()` 都检查大小，超限把 `app.log` 挪成 `app.log.1` 后重开。改日志逻辑别把这一步删掉，否则后台程序日志会无限增长。
 17. **别用 WinForms `Graphics.DrawIcon` / `Icon.ToBitmap()` 画带状态圆点的托盘图标**：在 150% DPI（24px 图标）下，把 32bpp 多尺寸 `app.ico` 画进 `Format32bppArgb` 位图会得到彩色噪点花屏（`GdipCreateBitmapFromHICON` 相关路径的坑）。正确做法是 `g.GetHdc()` → P/Invoke `DrawIconEx(hdc, 0, 0, icon.Handle, w, h, 0, IntPtr.Zero, DI_NORMAL)` → `g.ReleaseHdc(hdc)`，C++ 版本来就是 `DrawIconEx(Graphics::GetHDC())` 所以不受影响；两版状态圆点几何和配色保持一致。
+18. **C# 自绘下拉弹窗的鼠标捕获不能用 WinForms 默认的鼠标抬起处理**：`SmoothDropPopup` 在 `OnShown` 里 `Capture = true` 后，WinForms `Control.WmMouseUp` 会在松开左键时自动 `Capture = false`，触发 `WM_CAPTURECHANGED(lParam=0)` 被弹窗误判成「捕获被抢走」→ 刚拉开就 `CloseDrop()`（现象：点下拉框闪一下又关闭）。修法是 `SmoothDropPopup.WndProc` 自己拦截 `WM_LBUTTONUP (0x0202)`，从 `lParam` 解出坐标调 `HandleMouseUp(x, y)` 做选项选中/拖拽结束，**不要调用 base.WndProc**，这样捕获会保持到弹窗关闭或点到外面。C++ 的 `MCHOSEDropdown` 是原生 `SetCapture` 自己处理抬起，不存在此问题。
 
 ---
 

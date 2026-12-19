@@ -557,6 +557,7 @@ namespace MchoseAutoSwitch
     // 只在展开期间存在（关闭即 Dispose），常驻资源占用为 0。
     internal class SmoothDropPopup : Form
     {
+        private const int WM_LBUTTONUP = 0x0202;
         private const int WM_MOUSEWHEEL = 0x020A;
         private const int WM_CAPTURECHANGED = 0x0215;
 
@@ -666,6 +667,14 @@ namespace MchoseAutoSwitch
             if (m.Msg == WM_MOUSEWHEEL)
             {
                 WheelDelta((short)((long)m.WParam >> 16));
+                return;
+            }
+            if (m.Msg == WM_LBUTTONUP)
+            {
+                // 自己处理鼠标抬起。不能交给 WinForms 的 WmMouseUp：它在抬起后会自动
+                // Capture = false，触发 WM_CAPTURECHANGED(lParam=0)，弹窗会刚拉开就关掉。
+                int lp = (int)(long)m.LParam;
+                HandleMouseUp((short)(lp & 0xFFFF), (short)((lp >> 16) & 0xFFFF));
                 return;
             }
             if (m.Msg == WM_CAPTURECHANGED)
@@ -888,14 +897,13 @@ namespace MchoseAutoSwitch
             }
         }
 
-        protected override void OnMouseUp(MouseEventArgs e)
+        private void HandleMouseUp(int x, int y)
         {
-            base.OnMouseUp(e);
             int mode = _downMode;
             _downMode = 0;
             if (mode == 1)
             {
-                int idx = ItemAt(e.X, e.Y);
+                int idx = ItemAt(x, y);
                 if (idx >= 0) Pick(idx);
             }
             else if (mode == 2)

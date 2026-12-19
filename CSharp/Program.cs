@@ -744,6 +744,7 @@ namespace MchoseAutoSwitch
         private readonly NotifyIcon _ni;
         private readonly Engine _engine;
         private MainForm _form;
+        private System.Windows.Forms.Timer _showTimer;   // 必须用字段持有，局部变量在 Release 下可能被 GC 掉导致轮询停止
         private readonly ToolStripMenuItem _miPause;
         private readonly ToolStripMenuItem _miAutoStart;
 
@@ -887,6 +888,7 @@ namespace MchoseAutoSwitch
             string flag = Path.Combine(Prefs.Dir, "show.request");
             try { if (File.Exists(flag)) File.Delete(flag); } catch { }
             System.Windows.Forms.Timer tm = new System.Windows.Forms.Timer();
+            _showTimer = tm;
             tm.Interval = 500;
             tm.Tick += delegate
             {
@@ -898,7 +900,7 @@ namespace MchoseAutoSwitch
                         ShowForm();
                     }
                 }
-                catch { }
+                catch (Exception ex) { try { Prefs.Log("打开主界面失败: " + ex); } catch { } }
             };
             tm.Start();
         }

@@ -198,6 +198,474 @@ namespace MchoseAutoSwitch
         }
     }
 
+    // ========================= 自绘下拉列表（丝滑滚动） =========================
+    // 原生 ComboBox 的下拉是系统 ListBox：滚一格跳一行，没有过渡。
+    // 这里拦掉系统下拉，换成这个无边框弹窗：像素级滚动 + 缓出动画。
+    // 只在展开期间存在（关闭即 Dispose），常驻资源占用为 0。
+    internal class SmoothDropPopup : Form
+    {
+        private const int WM_MOUSEWHEEL = 0x020A;
+        private const int WM_CAPTURECHANGED = 0x0215;
+
+        private readonly ComboBox _combo;
+        private readonly string[] _items;
+        private readonly int _count;
+        private readonly int _itemH, _padTop, _padBottom, _sbW;
+        private readonly Font _itemFont;
+        private int _sel;
+        private double _scroll, _target;
+        private bool _animating;
+        private System.Windows.Forms.Timer _timer;
+        private int _downMode;   // 0 无 / 1 按在列表项上 / 2 拖滑块
+        private int _dragOffset;
+        private bool _closing;
+
+        public Action ClosedCallback;
+        public ComboBox Combo { get { return _combo; } }
+
+        public SmoothDropPopup(ComboBox combo, string[] items, int sel)
+        {
+            _combo = combo;
+            _items = items;
+            _count = items.Length;
+            _sel = (sel >= 0 && sel < _count) ? sel : 0;
+
+            _itemH = Dpi.S(30);
+            _padTop = Dpi.S(4);
+            _padBottom = Dpi.S(4);
+            _sbW = Dpi.S(16);
+            _itemFont = FontCache.Get("Microsoft YaHei UI", 9f, FontStyle.Regular);
+
+            FormBorderStyle = FormBorderStyle.None;
+            ShowInTaskbar = false;
+            StartPosition = FormStartPosition.Manual;
+            AutoScaleMode = AutoScaleMode.None;
+            BackColor = Color.White;
+            Font = _itemFont;
+            Text = "";
+            DoubleBuffered = true;
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint
+                | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+
+            Rectangle cr = combo.RectangleToScreen(combo.ClientRectangle);
+            int w = cr.Width;
+            int rows = _count < 10 ? _count : 10;
+            int h = _padTop + _padBottom + rows * _itemH;
+
+            // 下方放不下就往上翻，别超出屏幕工作区
+            Rectangle wa = Screen.FromPoint(new Point(cr.Left, cr.Bottom)).WorkingArea;
+            int x = cr.Left, y = cr.Bottom;
+            if (y + h > wa.Bottom)
+            {
+                if (cr.Top - h >= wa.Top) y = cr.Top - h;
+                else y = wa.Bottom - h;
+            }
+            if (x + w > wa.Right) x = wa.Right - w;
+            if (x < wa.Left) x = wa.Left;
+            Bounds = new Rectangle(x, y, w, h);
+
+            // 圆角外形
+            using (GraphicsPath p = CardPanel.RoundRect(new Rectangle(0, 0, w, h), Dpi.S(8)))
+                Region = new Region(p);
+
+            // 初始位置：让当前选中项大致居中
+            int viewH = h - _padTop - _padBottom;
+            int maxScroll = _count * _itemH - viewH;
+            if (maxScroll < 0) maxScroll = 0;
+            double init = _sel * (double)_itemH - (viewH - _itemH) / 2.0;
+            if (init < 0) init = 0;
+            if (init > maxScroll) init = maxScroll;
+            _scroll = _target = init;
+
+            _timer = new System.Windows.Forms.Timer();
+            _timer.Interval = 15;
+            _timer.Tick += delegate { OnAnimTick(); };
+        }
+
+        protected override bool ShowWithoutActivation { get { return true; } }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                CreateParams cp = base.CreateParams;
+                cp.ClassStyle |= 0x20000;   // CS_DROPSHADOW，加一点投影
+                return cp;
+            }
+        }
+
+        protected override void OnShown(EventArgs e)
+        {
+            base.OnShown(e);
+            Capture = true;   // 用鼠标捕获代替焦点：主窗口保持激活，滚轮消息发给 ComboBox 转发到这边
+            Invalidate();
+        }
+
+        protected override void OnFormClosed(FormClosedEventArgs e)
+        {
+            if (_timer != null) { _timer.Stop(); _timer.Dispose(); _timer = null; }
+            base.OnFormClosed(e);
+            if (ClosedCallback != null) ClosedCallback();
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == WM_MOUSEWHEEL)
+            {
+                WheelDelta((short)((long)m.WParam >> 16));
+                return;
+            }
+            if (m.Msg == WM_CAPTURECHANGED)
+            {
+                base.WndProc(ref m);
+                if (!_closing && (IntPtr)m.LParam != Handle) CloseDrop();
+                return;
+            }
+            base.WndProc(ref m);
+        }
+
+        // ---------- 滚动状态 ----------
+        private int MaxScroll()
+        {
+            int viewH = ClientSize.Height - _padTop - _padBottom;
+            int m = _count * _itemH - viewH;
+            return m > 0 ? m : 0;
+        }
+
+        private void StopAnim()
+        {
+            _animating = false;
+            if (_timer != null) _timer.Stop();
+        }
+
+        private void SetTarget(double t)
+        {
+            int mx = MaxScroll();
+            if (t < 0) t = 0;
+            if (t > mx) t = mx;
+            _target = t;
+            if (_scroll == t) { StopAnim(); return; }
+            if (!_animating)
+            {
+                _animating = true;
+                if (_timer != null) _timer.Start();
+            }
+        }
+
+        public void WheelDelta(int delta)
+        {
+            // 滚轮每格（120）= 3 行；触控板/高精度滚轮的小增量按比例走
+            double px = -(double)delta / 120.0 * _itemH * 3.0;
+            SetTarget(_target + px);
+        }
+
+        private void OnAnimTick()
+        {
+            double diff = _target - _scroll;
+            if (diff > -0.35 && diff < 0.35)
+            {
+                _scroll = _target;
+                StopAnim();
+            }
+            else
+            {
+                _scroll += diff * 0.30;   // 缓出：越接近目标越慢
+            }
+            Invalidate();
+        }
+
+        private void EnsureVisible(int idx)
+        {
+            double viewH = ClientSize.Height - _padTop - _padBottom;
+            double top = idx * (double)_itemH;
+            double bot = top + _itemH;
+            if (top < _target) SetTarget(top);
+            else if (bot > _target + viewH) SetTarget(bot - viewH);
+        }
+
+        private int ItemAt(int x, int y)
+        {
+            int w = ClientSize.Width, h = ClientSize.Height;
+            int listTop = _padTop, listBot = h - _padBottom;
+            if (y < listTop || y >= listBot) return -1;
+            if (x < 0 || x >= w - _sbW) return -1;
+            int idx = (int)Math.Floor((_scroll + (y - listTop)) / (double)_itemH);
+            if (idx < 0 || idx >= _count) return -1;
+            return idx;
+        }
+
+        private void ThumbMetrics(out Rectangle thumb, out int trackTop, out int trackH)
+        {
+            int w = ClientSize.Width, h = ClientSize.Height;
+            int listTop = _padTop, listBot = h - _padBottom;
+            int viewH = listBot - listTop;
+            int contentH = _count * _itemH;
+            trackTop = listTop + Dpi.S(4);
+            trackH = (listBot - Dpi.S(4)) - trackTop;
+            thumb = Rectangle.Empty;
+            if (contentH <= viewH || trackH <= 0) return;
+            int th = (int)((long)trackH * viewH / contentH);
+            if (th < Dpi.S(26)) th = Dpi.S(26);
+            if (th > trackH) th = trackH;
+            int maxScroll = contentH - viewH;
+            int ty = trackTop + (int)((double)(trackH - th) * (_scroll / maxScroll) + 0.5);
+            int sbX = w - Dpi.S(10);
+            thumb = new Rectangle(sbX, ty, Dpi.S(5), th);
+        }
+
+        // ---------- 绘制 ----------
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            int w = ClientSize.Width, h = ClientSize.Height;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+
+            // 白色圆角底板 + 细边框
+            using (GraphicsPath p = CardPanel.RoundRect(new Rectangle(0, 0, w - 1, h - 1), Dpi.S(8)))
+            {
+                using (SolidBrush b = new SolidBrush(Color.White)) g.FillPath(b, p);
+                using (Pen pen = new Pen(Color.FromArgb(0xCE, 0xD7, 0xE1))) g.DrawPath(pen, p);
+            }
+
+            int listTop = _padTop, listBot = h - _padBottom;
+            int listH = listBot - listTop;
+            int contentH = _count * _itemH;
+            int maxScroll = contentH - listH;
+            if (maxScroll < 0) maxScroll = 0;
+
+            // 列表区域裁剪：滚到一半的行只露出视口内的部分
+            Region oldClip = g.Clip;
+            g.SetClip(new Rectangle(0, listTop, w, listH), CombineMode.Intersect);
+            for (int i = 0; i < _count; i++)
+            {
+                int y = listTop + (int)Math.Floor(i * (double)_itemH - _scroll + 0.5);
+                if (y >= listBot) break;
+                if (y + _itemH <= listTop) continue;
+                if (i == _sel)
+                {
+                    Rectangle ir = new Rectangle(Dpi.S(5), y, w - _sbW - Dpi.S(5), _itemH);
+                    using (GraphicsPath hp = CardPanel.RoundRect(ir, Dpi.S(6)))
+                    using (SolidBrush b = new SolidBrush(Color.FromArgb(0x2E, 0x94, 0x8C)))
+                        g.FillPath(b, hp);
+                }
+                Color tc = (i == _sel) ? Color.White : Color.FromArgb(0x1F, 0x27, 0x33);
+                Rectangle tr = new Rectangle(Dpi.S(14), y, w - _sbW - Dpi.S(20), _itemH);
+                TextRenderer.DrawText(g, _items[i], _itemFont, tr, tc,
+                    TextFormatFlags.Left | TextFormatFlags.SingleLine | TextFormatFlags.VerticalCenter
+                    | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+            }
+            g.Clip = oldClip;
+
+            // 滚动条（细胶囊，可拖）
+            if (maxScroll > 0)
+            {
+                Rectangle thumb; int tt, thh;
+                ThumbMetrics(out thumb, out tt, out thh);
+                if (thumb.Height > 0)
+                {
+                    Color sc = (_downMode == 2) ? Color.FromArgb(0x8F, 0x9D, 0xAD)
+                                                : Color.FromArgb(0xC5, 0xCE, 0xD9);
+                    using (GraphicsPath sp = CardPanel.RoundRect(thumb, Dpi.S(2)))
+                    using (SolidBrush b = new SolidBrush(sc)) g.FillPath(b, sp);
+                }
+            }
+        }
+
+        // ---------- 鼠标 ----------
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            if (_downMode == 2)
+            {
+                Rectangle thumb; int tt, thh;
+                ThumbMetrics(out thumb, out tt, out thh);
+                int mx = MaxScroll();
+                int span = thh - thumb.Height;
+                if (mx > 0 && span > 0)
+                {
+                    double frac = (double)(e.Y - _dragOffset - tt) / (double)span;
+                    if (frac < 0) frac = 0;
+                    if (frac > 1) frac = 1;
+                    _scroll = _target = frac * mx;
+                    StopAnim();
+                    Invalidate();
+                }
+                return;
+            }
+            int idx = ItemAt(e.X, e.Y);
+            if (idx >= 0 && idx != _sel)
+            {
+                _sel = idx;
+                Invalidate();
+            }
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            if (e.Button != MouseButtons.Left) return;
+            if (e.X < 0 || e.Y < 0 || e.X >= ClientSize.Width || e.Y >= ClientSize.Height)
+            {
+                CloseDrop();   // 点在下拉框外面（捕获状态下也会送到这里）
+                return;
+            }
+            Rectangle thumb; int tt, thh;
+            ThumbMetrics(out thumb, out tt, out thh);
+            if (thumb.Height > 0 && e.X >= ClientSize.Width - _sbW)
+            {
+                if (e.Y >= thumb.Top && e.Y < thumb.Bottom)
+                {
+                    _downMode = 2;
+                    _dragOffset = e.Y - thumb.Top;
+                    Invalidate();
+                    return;
+                }
+                // 点轨道：向上/下翻一屏（带动画）
+                int dir = (e.Y < thumb.Top) ? -1 : 1;
+                int viewH = ClientSize.Height - _padTop - _padBottom;
+                SetTarget(_target + dir * viewH * 0.9);
+                return;
+            }
+            int idx = ItemAt(e.X, e.Y);
+            if (idx >= 0)
+            {
+                _downMode = 1;
+                _sel = idx;
+                Invalidate();
+            }
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            base.OnMouseUp(e);
+            int mode = _downMode;
+            _downMode = 0;
+            if (mode == 1)
+            {
+                int idx = ItemAt(e.X, e.Y);
+                if (idx >= 0) Pick(idx);
+            }
+            else if (mode == 2)
+            {
+                Invalidate();
+            }
+        }
+
+        // ---------- 键盘 ----------
+        // 返回 true 表示已处理，调用方不再把按键传给 ComboBox
+        public bool Key(int vk)
+        {
+            int viewRows = (ClientSize.Height - _padTop - _padBottom) / _itemH;
+            if (viewRows < 1) viewRows = 1;
+            switch (vk)
+            {
+                case 0x26:   // VK_UP
+                    if (_sel > 0) _sel--;
+                    EnsureVisible(_sel); Invalidate(); return true;
+                case 0x28:   // VK_DOWN
+                    if (_sel < _count - 1) _sel++;
+                    EnsureVisible(_sel); Invalidate(); return true;
+                case 0x21:   // VK_PRIOR
+                    _sel -= viewRows; if (_sel < 0) _sel = 0;
+                    EnsureVisible(_sel); Invalidate(); return true;
+                case 0x22:   // VK_NEXT
+                    _sel += viewRows; if (_sel > _count - 1) _sel = _count - 1;
+                    EnsureVisible(_sel); Invalidate(); return true;
+                case 0x24:   // VK_HOME
+                    _sel = 0; EnsureVisible(0); Invalidate(); return true;
+                case 0x23:   // VK_END
+                    _sel = _count - 1; EnsureVisible(_sel); Invalidate(); return true;
+                case 0x0D:   // VK_RETURN
+                    Pick(_sel); return true;
+                case 0x1B:   // VK_ESCAPE
+                    CloseDrop(); return true;
+                case 0x09:   // VK_TAB：收起，让系统移动焦点
+                    CloseDrop(); return false;
+                default:
+                    return false;
+            }
+        }
+
+        public void Pick(int idx)
+        {
+            ComboBox combo = _combo;
+            int n = _count;
+            int pick = idx;
+            CloseDrop();
+            if (combo != null && pick >= 0 && pick < n) combo.SelectedIndex = pick;
+        }
+
+        public void CloseDrop()
+        {
+            if (_closing || IsDisposed) return;
+            _closing = true;
+            try
+            {
+                StopAnim();
+                if (_timer != null) { _timer.Dispose(); _timer = null; }
+                if (Capture) Capture = false;
+                Close();
+            }
+            catch { }
+        }
+    }
+
+    // 拦掉 ComboBox 的点击/按键/滚轮，转给自绘下拉弹窗
+    internal class ComboHook : NativeWindow
+    {
+        private readonly MainForm _owner;
+        private readonly ComboBox _combo;
+
+        public ComboHook(MainForm owner, ComboBox combo)
+        {
+            _owner = owner;
+            _combo = combo;
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            SmoothDropPopup dd = _owner.Drop;
+            bool mine = dd != null && dd.Combo == _combo;
+
+            switch (m.Msg)
+            {
+                case 0x0201:   // WM_LBUTTONDOWN
+                    _combo.Focus();
+                    _owner.OpenDropFor(_combo);
+                    return;
+                case 0x0202:   // WM_LBUTTONUP
+                case 0x0203:   // WM_LBUTTONDBLCLK
+                    return;
+                case 0x0102:   // WM_CHAR
+                    if ((int)m.WParam == ' ') { _owner.OpenDropFor(_combo); return; }
+                    break;
+                case 0x0104:   // WM_SYSKEYDOWN
+                    if ((int)m.WParam == 0x28) { _owner.OpenDropFor(_combo); return; }
+                    break;
+                case 0x0100:   // WM_KEYDOWN
+                    {
+                        int vk = (int)m.WParam;
+                        if (mine)
+                        {
+                            if (dd.Key(vk)) return;
+                            break;
+                        }
+                        if (vk == 0x28) { _owner.OpenDropFor(_combo); return; }                       // VK_DOWN
+                        if (vk == 0x73 && (Control.ModifierKeys & Keys.Alt) == 0)                    // VK_F4（不带 Alt）
+                        { _owner.OpenDropFor(_combo); return; }
+                        break;
+                    }
+                case 0x020A:   // WM_MOUSEWHEEL
+                    if (mine) { dd.WheelDelta((short)((long)m.WParam >> 16)); return; }
+                    break;
+                case 0x0008:   // WM_KILLFOCUS
+                    if (mine) _owner.CloseDrop();
+                    break;
+            }
+            base.WndProc(ref m);
+        }
+    }
+
     // ========================= 主界面 =========================
     internal class MainForm : Form
     {
@@ -222,6 +690,8 @@ namespace MchoseAutoSwitch
         private Label _lblConflictBody;
         private System.Windows.Forms.Timer _guardTimer;
         private PillButton _btnSave, _btnTest, _btnRefresh, _btnLogDir;
+        private SmoothDropPopup _drop;
+        private ComboHook _hookOffline, _hookOnline;
 
         // 字体只建一次并复用：每开一次界面 new 十几个 Font 会不断累积 GDI 句柄
         private static Font F(float size) { return FontCache.Get("Microsoft YaHei UI", size, FontStyle.Regular); }
@@ -325,6 +795,12 @@ namespace MchoseAutoSwitch
             _cmbOnline.FlatStyle = FlatStyle.System;
             B(_cmbOnline, 18, 114, 452, 26);
             card2.Controls.Add(_cmbOnline);
+
+            // 下拉列表换成自绘弹窗（原生下拉滚轮是一格一行硬跳，不丝滑）
+            _hookOffline = new ComboHook(this, _cmbOffline);
+            _hookOffline.AssignHandle(_cmbOffline.Handle);
+            _hookOnline = new ComboHook(this, _cmbOnline);
+            _hookOnline.AssignHandle(_cmbOnline.Handle);
 
             Label hint = Body("只在当前默认播放确实是耳机时才会自动切换，\r\n你手动选的其它设备不会被抢。", 8.5f, TextMuted);
             B(hint, 18, 144, 340, 32);
@@ -487,6 +963,7 @@ namespace MchoseAutoSwitch
             // 先退订，否则每次打开界面都会多挂一份事件
             try
             {
+                CloseDrop();
                 if (_guardTimer != null) { _guardTimer.Stop(); _guardTimer.Dispose(); _guardTimer = null; }
                 _engine.OnLog -= OnEngineLog;
                 _engine.OnState -= OnEngineState;
@@ -496,6 +973,61 @@ namespace MchoseAutoSwitch
             base.OnFormClosed(e);
             // 关闭后把界面占的内存还回去，下次点托盘再重建
             Mem.Trim();
+        }
+
+        // ---------- 自绘下拉弹窗 ----------
+        internal SmoothDropPopup Drop { get { return _drop; } }
+
+        internal void OpenDropFor(ComboBox combo)
+        {
+            if (_drop != null)
+            {
+                ComboBox old = _drop.Combo;
+                CloseDrop();
+                if (old == combo) return;   // 再点一次同一个 = 收起
+            }
+            int n = combo.Items.Count;
+            if (n <= 0) return;
+            string[] items = new string[n];
+            for (int i = 0; i < n; i++)
+            {
+                Endpoint ep = combo.Items[i] as Endpoint;
+                object o = combo.Items[i];
+                items[i] = (ep != null) ? ep.Name : (o == null ? "" : o.ToString());
+            }
+            SmoothDropPopup popup = new SmoothDropPopup(combo, items, combo.SelectedIndex);
+            popup.ClosedCallback = delegate { OnDropClosed(popup); };
+            _drop = popup;
+            popup.Show(this);
+        }
+
+        internal void CloseDrop()
+        {
+            SmoothDropPopup d = _drop;
+            _drop = null;
+            if (d != null) d.CloseDrop();
+        }
+
+        private void OnDropClosed(SmoothDropPopup d)
+        {
+            if (_drop == d) _drop = null;
+        }
+
+        protected override void OnDeactivate(EventArgs e)
+        {
+            CloseDrop();
+            base.OnDeactivate(e);
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            // 焦点万一不在 ComboBox 上（滚轮消息跟着焦点走），这里兜底转发给下拉弹窗
+            if (m.Msg == 0x020A && _drop != null)
+            {
+                _drop.WheelDelta((short)((long)m.WParam >> 16));
+                return;
+            }
+            base.WndProc(ref m);
         }
 
         private void UpdateConflict()
@@ -610,6 +1142,7 @@ namespace MchoseAutoSwitch
 
         private void LoadEndpoints(bool notify)
         {
+            CloseDrop();
             List<Endpoint> list = Audio.ListRender();
 
             string keepOff = Prefs.OfflineId;

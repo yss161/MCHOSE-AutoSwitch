@@ -198,6 +198,359 @@ namespace MchoseAutoSwitch
         }
     }
 
+    // ========================= 数值步进器（现代风格） =========================
+    // 替代原生 NumericUpDown：老式凹陷输入框 + 上下小箭头太古老。
+    // 圆角胶囊 + 左右 −/+ 按钮（悬停/按下反馈）+ 居中数值，聚焦时青色描边；
+    // 支持点击、按住连发、滚轮、↑↓/PgUp/PgDn/Home/End，也可直接输入数字后回车。
+    internal class Stepper : Control
+    {
+        private int _min = 60, _max = 3000, _step = 20, _value = 100;
+        private int _hover, _down;       // 0 无 / 1 减 / 2 加
+        private string _buf;             // 正在键入的数字串（null = 未在键入）
+        private bool _caretOn;
+        private System.Windows.Forms.Timer _repeat, _blink;
+        private int _repeatCount;
+
+        public event EventHandler ValueChanged;
+
+        public Stepper()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint
+                | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw
+                | ControlStyles.Selectable, true);
+            TabStop = true;
+            BackColor = Color.White;   // 卡片底色，圆角外侧清底用
+            Font = FontCache.Get("Microsoft YaHei UI", 9f, FontStyle.Regular);
+        }
+
+        public int Minimum { get { return _min; } set { _min = value; SetValue(_value); } }
+        public int Maximum { get { return _max; } set { _max = value; SetValue(_value); } }
+        public int Step { get { return _step; } set { if (value > 0) _step = value; } }
+
+        public int Value
+        {
+            get { return _value; }
+            set { SetValue(value); }
+        }
+
+        private int BtnW { get { return Dpi.S(24); } }
+
+        private int Clamp(int v)
+        {
+            if (v < _min) v = _min;
+            if (v > _max) v = _max;
+            return v;
+        }
+
+        private void SetValue(int v)
+        {
+            v = Clamp(v);
+            bool changed = v != _value;
+            _value = v;
+            Invalidate();
+            if (changed && ValueChanged != null) ValueChanged(this, EventArgs.Empty);
+        }
+
+        private void Add(int delta)
+        {
+            if (_buf != null) CommitEditBuf();
+            SetValue(_value + delta);
+        }
+
+        public void CommitEdit() { CommitEditBuf(); }
+
+        private void CommitEditBuf()
+        {
+            if (_buf == null) return;
+            string s = _buf;
+            _buf = null;
+            StopBlink();
+            int v;
+            if (int.TryParse(s, out v)) SetValue(v);
+            else Invalidate();
+        }
+
+        private int Hit(Point p)
+        {
+            if (p.Y < 0 || p.Y >= Height) return 0;
+            if (p.X >= 0 && p.X < BtnW) return 1;
+            if (p.X >= Width - BtnW && p.X < Width) return 2;
+            return 0;
+        }
+
+        // ---------- 鼠标 ----------
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            if (_down == 0)
+            {
+                int h = Hit(e.Location);
+                if (h != _hover) { _hover = h; Invalidate(); }
+            }
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            base.OnMouseLeave(e);
+            if (_down == 0 && _hover != 0) { _hover = 0; Invalidate(); }
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            if (e.Button != MouseButtons.Left) return;
+            Focus();
+            int h = Hit(e.Location);
+            if (h == 0) return;
+            CommitEditBuf();
+            if (h == 1 && _value <= _min) return;
+            if (h == 2 && _value >= _max) return;
+            _down = h;
+            _hover = h;
+            Add(h == 1 ? -_step : _step);
+            StartRepeat();
+            Capture = true;
+            Invalidate();
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            base.OnMouseUp(e);
+            if (e.Button != MouseButtons.Left) return;
+            if (_down != 0)
+            {
+                StopRepeat();
+                _down = 0;
+                _hover = Hit(e.Location);
+                Capture = false;
+                Invalidate();
+            }
+        }
+
+        protected override void OnMouseCaptureChanged(EventArgs e)
+        {
+            base.OnMouseCaptureChanged(e);
+            if (!Capture && _down != 0)
+            {
+                StopRepeat();
+                _down = 0;
+                Invalidate();
+            }
+        }
+
+        protected override void OnMouseWheel(MouseEventArgs e)
+        {
+            base.OnMouseWheel(e);
+            Add(e.Delta > 0 ? _step : -_step);
+        }
+
+        private void StartRepeat()
+        {
+            if (_repeat == null)
+            {
+                _repeat = new System.Windows.Forms.Timer();
+                _repeat.Tick += delegate { OnRepeatTick(); };
+            }
+            _repeatCount = 0;
+            _repeat.Interval = 420;
+            _repeat.Start();
+        }
+
+        private void OnRepeatTick()
+        {
+            if (_down == 0) { StopRepeat(); return; }
+            _repeatCount++;
+            if (_repeatCount == 1) _repeat.Interval = 45;
+            Add(_down == 1 ? -_step : _step);
+        }
+
+        private void StopRepeat()
+        {
+            if (_repeat != null) _repeat.Stop();
+        }
+
+        // ---------- 键盘 ----------
+        protected override bool IsInputKey(Keys keyData)
+        {
+            Keys k = keyData & Keys.KeyCode;
+            if (k == Keys.Up || k == Keys.Down || k == Keys.Left || k == Keys.Right
+                || k == Keys.PageUp || k == Keys.PageDown || k == Keys.Home || k == Keys.End)
+                return true;
+            return base.IsInputKey(keyData);
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            base.OnKeyDown(e);
+            switch (e.KeyCode)
+            {
+                case Keys.Up:
+                    Add(_step); e.Handled = true; break;
+                case Keys.Down:
+                    Add(-_step); e.Handled = true; break;
+                case Keys.PageUp:
+                    Add(_step * 10); e.Handled = true; break;
+                case Keys.PageDown:
+                    Add(-_step * 10); e.Handled = true; break;
+                case Keys.Home:
+                    CommitEditBuf(); SetValue(_min); e.Handled = true; break;
+                case Keys.End:
+                    CommitEditBuf(); SetValue(_max); e.Handled = true; break;
+                case Keys.Enter:
+                    CommitEditBuf(); e.Handled = true; e.SuppressKeyPress = true; break;
+                case Keys.Escape:
+                    if (_buf != null)
+                    {
+                        _buf = null; StopBlink(); Invalidate();
+                        e.Handled = true; e.SuppressKeyPress = true;
+                    }
+                    break;
+                case Keys.Back:
+                    if (_buf != null)
+                    {
+                        if (_buf.Length > 0) _buf = _buf.Substring(0, _buf.Length - 1);
+                        ResetBlink(); Invalidate();
+                        e.Handled = true; e.SuppressKeyPress = true;
+                    }
+                    break;
+            }
+        }
+
+        protected override void OnKeyPress(KeyPressEventArgs e)
+        {
+            base.OnKeyPress(e);
+            if (e.KeyChar >= '0' && e.KeyChar <= '9')
+            {
+                if (_buf == null) _buf = "";
+                if (_buf.Length < 4) _buf += e.KeyChar;
+                ResetBlink();
+                Invalidate();
+                e.Handled = true;
+            }
+        }
+
+        protected override void OnGotFocus(EventArgs e)
+        {
+            base.OnGotFocus(e);
+            Invalidate();
+        }
+
+        protected override void OnLostFocus(EventArgs e)
+        {
+            base.OnLostFocus(e);
+            CommitEditBuf();
+            StopRepeat();
+            _down = 0;
+            _hover = 0;
+            Invalidate();
+        }
+
+        private void ResetBlink()
+        {
+            _caretOn = true;
+            if (_blink == null)
+            {
+                _blink = new System.Windows.Forms.Timer();
+                _blink.Interval = 530;
+                _blink.Tick += delegate { _caretOn = !_caretOn; Invalidate(); };
+            }
+            _blink.Stop();
+            _blink.Start();
+        }
+
+        private void StopBlink()
+        {
+            _caretOn = false;
+            if (_blink != null) _blink.Stop();
+        }
+
+        protected override void OnHandleDestroyed(EventArgs e)
+        {
+            StopRepeat();
+            StopBlink();
+            if (_repeat != null) { _repeat.Dispose(); _repeat = null; }
+            if (_blink != null) { _blink.Dispose(); _blink = null; }
+            base.OnHandleDestroyed(e);
+        }
+
+        // ---------- 绘制 ----------
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.Clear(BackColor);
+
+            int bw = BtnW;
+            float gs = Dpi.Scale;
+            Rectangle r = new Rectangle(0, 0, Width - 1, Height - 1);
+            using (GraphicsPath p = CardPanel.RoundRect(r, Dpi.S(8)))
+            {
+                using (SolidBrush b = new SolidBrush(Color.White)) g.FillPath(b, p);
+
+                // 左右按钮的悬停/按下底色（裁剪在圆角内）
+                bool minusHi = _down == 1 || (_down == 0 && _hover == 1);
+                bool plusHi = _down == 2 || (_down == 0 && _hover == 2);
+                if (minusHi || plusHi)
+                {
+                    GraphicsState st = g.Save();
+                    g.SetClip(p, CombineMode.Replace);
+                    if (minusHi)
+                    {
+                        Color c = (_down == 1) ? Color.FromArgb(0xD9, 0xE7, 0xEA) : Color.FromArgb(0xEC, 0xF3, 0xF6);
+                        using (SolidBrush b = new SolidBrush(c)) g.FillRectangle(b, 0, 0, bw, Height);
+                    }
+                    if (plusHi)
+                    {
+                        Color c = (_down == 2) ? Color.FromArgb(0xD9, 0xE7, 0xEA) : Color.FromArgb(0xEC, 0xF3, 0xF6);
+                        using (SolidBrush b = new SolidBrush(c)) g.FillRectangle(b, Width - bw, 0, bw, Height);
+                    }
+                    g.Restore(st);
+                }
+
+                Color border = Focused ? Color.FromArgb(0x2E, 0x94, 0x8C) : Color.FromArgb(0xDC, 0xE3, 0xEC);
+                using (Pen pen = new Pen(border, Focused ? 1.4f * gs : 1f)) g.DrawPath(pen, p);
+            }
+
+            float cx1 = bw / 2f, cx2 = Width - bw / 2f, cy = Height / 2f;
+            float half = Dpi.S(4);
+
+            bool atMin = (_buf == null && _value <= _min);
+            bool atMax = (_buf == null && _value >= _max);
+            Color cm = (_down == 1) ? Color.FromArgb(0x20, 0x6E, 0x69)
+                     : (_hover == 1 && !atMin) ? Color.FromArgb(0x2E, 0x94, 0x8C)
+                     : (atMin ? Color.FromArgb(0xB4, 0xBE, 0xCC) : Color.FromArgb(0x46, 0x53, 0x63));
+            Color cp = (_down == 2) ? Color.FromArgb(0x20, 0x6E, 0x69)
+                     : (_hover == 2 && !atMax) ? Color.FromArgb(0x2E, 0x94, 0x8C)
+                     : (atMax ? Color.FromArgb(0xB4, 0xBE, 0xCC) : Color.FromArgb(0x46, 0x53, 0x63));
+
+            using (Pen pen = new Pen(cm, 1.6f * gs))
+            {
+                pen.StartCap = LineCap.Round; pen.EndCap = LineCap.Round;
+                g.DrawLine(pen, cx1 - half, cy, cx1 + half, cy);
+            }
+            using (Pen pen = new Pen(cp, 1.6f * gs))
+            {
+                pen.StartCap = LineCap.Round; pen.EndCap = LineCap.Round;
+                g.DrawLine(pen, cx2 - half, cy, cx2 + half, cy);
+                g.DrawLine(pen, cx2, cy - half, cx2, cy + half);
+            }
+
+            string s = (_buf != null) ? _buf : _value.ToString();
+            Rectangle tr = new Rectangle(bw, 0, Width - bw * 2, Height);
+            TextRenderer.DrawText(g, s, Font, tr, Color.FromArgb(0x1F, 0x27, 0x33),
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+
+            if (_buf != null && Focused && _caretOn)
+            {
+                int tw = TextRenderer.MeasureText(g, s, Font).Width;
+                int cx = Width / 2 + tw / 2 + Dpi.S(2);
+                int ch = Dpi.S(14);
+                using (Pen pen = new Pen(Color.FromArgb(0x2E, 0x94, 0x8C), Math.Max(1f, 1.2f * gs)))
+                    g.DrawLine(pen, cx, Height / 2f - ch / 2f, cx, Height / 2f + ch / 2f);
+            }
+        }
+    }
+
     // ========================= 自绘下拉列表（丝滑滚动） =========================
     // 原生 ComboBox 的下拉是系统 ListBox：滚一格跳一行，没有过渡。
     // 这里拦掉系统下拉，换成这个无边框弹窗：像素级滚动 + 缓出动画。
@@ -683,7 +1036,7 @@ namespace MchoseAutoSwitch
         private ComboBox _cmbOnline;
         private CheckBox _chkAutoStart;
         private CheckBox _chkPause;
-        private NumericUpDown _numPoll;
+        private Stepper _numPoll;
         private TextBox _txtLog;
         private CardPanel _cardConflict;
         private Label _lblConflictTitle;
@@ -855,17 +1208,16 @@ namespace MchoseAutoSwitch
             B(l3, 160, 66, 60, 18);
             card3.Controls.Add(l3);
 
-            _numPoll = new NumericUpDown();
-            _numPoll.Font = F(9f);
+            _numPoll = new Stepper();
             _numPoll.Minimum = 60;
             _numPoll.Maximum = 3000;
-            _numPoll.Increment = 20;
+            _numPoll.Step = 20;
             _numPoll.Value = Math.Max(60, Math.Min(3000, Prefs.PollMs));
-            B(_numPoll, 220, 62, 78, 26);
+            B(_numPoll, 220, 62, 96, 26);
             card3.Controls.Add(_numPoll);
 
             Label l4 = Body("毫秒", 9f, TextMuted);
-            B(l4, 304, 66, 40, 18);
+            B(l4, 322, 66, 40, 18);
             card3.Controls.Add(l4);
 
             // ---------- 按钮 ----------
@@ -1216,7 +1568,8 @@ namespace MchoseAutoSwitch
             Prefs.OfflineId = off.Id;
             Prefs.OfflineName = off.Name;
             Prefs.OnlineId = (on == null) ? "" : on.Id;
-            Prefs.PollMs = (int)_numPoll.Value;
+            _numPoll.CommitEdit();
+            Prefs.PollMs = _numPoll.Value;
             Prefs.PauseMonitor = _chkPause.Checked;
             Prefs.Save();
 

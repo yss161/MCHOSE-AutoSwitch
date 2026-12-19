@@ -762,7 +762,7 @@ static HFONT g_fBtnPrimary = NULL;// 9.5pt bold
 
 static HWND g_cmbOffline = NULL, g_cmbOnline = NULL;
 static HWND g_chkAutoStart = NULL, g_chkPause = NULL;
-static HWND g_editPoll = NULL, g_updownPoll = NULL;
+static HWND g_stepPoll = NULL;
 static HWND g_editLog = NULL;
 static HICON g_icon = NULL;
 
@@ -1477,6 +1477,366 @@ static void LoadRecentLog()
     SendMessageW(g_editLog, EM_SCROLLCARET, 0, 0);
 }
 
+// ---------------- 自绘数值步进器（替代老式 EDIT + UpDown） ----------------
+// 原生 EDIT + msctls_updown32 是老式凹陷输入框 + 上下小箭头。
+// 这里换成圆角胶囊：左右 −/+ 按钮（悬停/按下反馈）+ 居中数值，
+// 聚焦时青色描边；支持点击、按住连发、滚轮、↑↓/PgUp/PgDn/Home/End，也可直接输入数字后回车。
+static const wchar_t* STEP_CLASS = L"MCHOSEStepper";
+struct StepperState
+{
+    int value;
+    int minV, maxV, step;
+    int hover;      // 0 无 / 1 减 / 2 加
+    int down;       // 0 无 / 1 减 / 2 加
+    bool focused;
+    bool editing;
+    std::wstring buf;
+    bool caretOn;
+    int repeatCount;
+};
+static StepperState g_step = { 100, 60, 3000, 20, 0, 0, false, false, L"", false, 0 };
+
+static int Step_BtnW() { return S(24); }
+
+static int Step_Hit(HWND hwnd, int x, int y)
+{
+    RECT rc; GetClientRect(hwnd, &rc);
+    if (y < 0 || y >= rc.bottom) return 0;
+    int bw = Step_BtnW();
+    if (x >= 0 && x < bw) return 1;
+    if (x >= rc.right - bw && x < rc.right) return 2;
+    return 0;
+}
+
+static void Step_SetValue(HWND hwnd, int v)
+{
+    if (v < g_step.minV) v = g_step.minV;
+    if (v > g_step.maxV) v = g_step.maxV;
+    if (v != g_step.value)
+    {
+        g_step.value = v;
+        InvalidateRect(hwnd, NULL, FALSE);
+    }
+}
+
+static void Step_Commit(HWND hwnd)
+{
+    if (!g_step.editing) return;
+    g_step.editing = false;
+    KillTimer(hwnd, 2);
+    g_step.caretOn = false;
+    bool hasDigit = false;
+    for (size_t i = 0; i < g_step.buf.size(); i++)
+        if (g_step.buf[i] >= L'0' && g_step.buf[i] <= L'9') { hasDigit = true; break; }
+    int v = _wtoi(g_step.buf.c_str());
+    g_step.buf.clear();
+    if (hasDigit) Step_SetValue(hwnd, v);
+    else InvalidateRect(hwnd, NULL, FALSE);
+}
+
+static void Step_Cancel(HWND hwnd)
+{
+    if (!g_step.editing) return;
+    g_step.editing = false;
+    g_step.buf.clear();
+    g_step.caretOn = false;
+    KillTimer(hwnd, 2);
+    InvalidateRect(hwnd, NULL, FALSE);
+}
+
+static void Step_Add(HWND hwnd, int delta)
+{
+    Step_Commit(hwnd);
+    Step_SetValue(hwnd, g_step.value + delta);
+}
+
+static void Step_RestartCaret(HWND hwnd)
+{
+    g_step.caretOn = true;
+    KillTimer(hwnd, 2);
+    SetTimer(hwnd, 2, 530, NULL);
+    InvalidateRect(hwnd, NULL, FALSE);
+}
+
+static void Step_Paint(HWND hwnd, HDC target)
+{
+    RECT rc; GetClientRect(hwnd, &rc);
+    int w = rc.right, h = rc.bottom;
+    if (w <= 0 || h <= 0) return;
+
+    HDC mem = CreateCompatibleDC(target);
+    HBITMAP bmp = CreateCompatibleBitmap(target, w, h);
+    HBITMAP oldBmp = (HBITMAP)SelectObject(mem, bmp);
+
+    HBRUSH bg = CreateSolidBrush(C_CARD);
+    FillRect(mem, &rc, bg);
+    DeleteObject(bg);
+
+    int bw = Step_BtnW();
+    {
+        Graphics g(mem);
+        g.SetSmoothingMode(SmoothingModeAntiAlias);
+
+        GraphicsPath path;
+        float d = (float)(S(8) * 2);
+        RectF rf(0, 0, (REAL)(w - 1), (REAL)(h - 1));
+        if (d > rf.Width) d = rf.Width;
+        if (d > rf.Height) d = rf.Height;
+        path.AddArc(rf.X, rf.Y, d, d, 180, 90);
+        path.AddArc(rf.X + rf.Width - d, rf.Y, d, d, 270, 90);
+        path.AddArc(rf.X + rf.Width - d, rf.Y + rf.Height - d, d, d, 0, 90);
+        path.AddArc(rf.X, rf.Y + rf.Height - d, d, d, 90, 90);
+        path.CloseFigure();
+
+        SolidBrush fill(Color(255, 255, 255, 255));
+        g.FillPath(&fill, &path);
+
+        // 左右按钮的悬停/按下底色（裁剪在圆角内）
+        bool minusHi = (g_step.down == 1) || (g_step.down == 0 && g_step.hover == 1);
+        bool plusHi = (g_step.down == 2) || (g_step.down == 0 && g_step.hover == 2);
+        if (minusHi || plusHi)
+        {
+            Region oldRgn;
+            g.GetClip(&oldRgn);
+            g.SetClip(&path, CombineModeReplace);
+            if (minusHi)
+            {
+                COLORREF c = (g_step.down == 1) ? RGB(0xD9, 0xE7, 0xEA) : RGB(0xEC, 0xF3, 0xF6);
+                SolidBrush b(Color(255, GetRValue(c), GetGValue(c), GetBValue(c)));
+                g.FillRectangle(&b, 0, 0, bw, h);
+            }
+            if (plusHi)
+            {
+                COLORREF c = (g_step.down == 2) ? RGB(0xD9, 0xE7, 0xEA) : RGB(0xEC, 0xF3, 0xF6);
+                SolidBrush b(Color(255, GetRValue(c), GetGValue(c), GetBValue(c)));
+                g.FillRectangle(&b, w - bw, 0, bw, h);
+            }
+            g.SetClip(&oldRgn);
+        }
+
+        COLORREF bc = g_step.focused ? C_PRIMARY : C_BTN_BORDER;
+        REAL pw = g_step.focused ? (REAL)(1.4f * g_scale) : 1.0f;
+        Pen border(Color(255, GetRValue(bc), GetGValue(bc), GetBValue(bc)), pw);
+        g.DrawPath(&border, &path);
+
+        float gs = g_scale;
+        float half = (float)S(4);
+        float cy = h / 2.0f;
+        float cx1 = bw / 2.0f;
+        float cx2 = w - bw / 2.0f;
+        bool atMin = (!g_step.editing && g_step.value <= g_step.minV);
+        bool atMax = (!g_step.editing && g_step.value >= g_step.maxV);
+        COLORREF cm = (g_step.down == 1) ? C_PRIMARY_DOWN
+                     : (g_step.hover == 1 && !atMin) ? C_PRIMARY
+                     : (atMin ? RGB(0xB4, 0xBE, 0xCC) : RGB(0x46, 0x53, 0x63));
+        COLORREF cp = (g_step.down == 2) ? C_PRIMARY_DOWN
+                     : (g_step.hover == 2 && !atMax) ? C_PRIMARY
+                     : (atMax ? RGB(0xB4, 0xBE, 0xCC) : RGB(0x46, 0x53, 0x63));
+        {
+            Pen p(Color(255, GetRValue(cm), GetGValue(cm), GetBValue(cm)), 1.6f * gs);
+            p.SetLineCap(LineCapRound, LineCapRound, DashCapFlat);
+            g.DrawLine(&p, cx1 - half, cy, cx1 + half, cy);
+        }
+        {
+            Pen p(Color(255, GetRValue(cp), GetGValue(cp), GetBValue(cp)), 1.6f * gs);
+            p.SetLineCap(LineCapRound, LineCapRound, DashCapFlat);
+            g.DrawLine(&p, cx2 - half, cy, cx2 + half, cy);
+            g.DrawLine(&p, cx2, cy - half, cx2, cy + half);
+        }
+    }
+
+    std::wstring s = g_step.editing ? g_step.buf : Fmt(L"%d", g_step.value);
+    RECT tr = { bw, 0, w - bw, h };
+    DrawTextGdi(mem, g_fBody, C_TEXT_MAIN, tr, s, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+
+    if (g_step.editing && g_step.focused && g_step.caretOn)
+    {
+        SIZE sz = { 0, 0 };
+        HFONT oldf = (HFONT)SelectObject(mem, g_fBody);
+        GetTextExtentPoint32W(mem, s.c_str(), (int)s.size(), &sz);
+        SelectObject(mem, oldf);
+        int cx = w / 2 + sz.cx / 2 + S(2);
+        int ch = S(14);
+        HPEN pk = CreatePen(PS_SOLID, 1, C_PRIMARY);
+        HPEN oldp = (HPEN)SelectObject(mem, pk);
+        MoveToEx(mem, cx, h / 2 - ch / 2, NULL);
+        LineTo(mem, cx, h / 2 + ch / 2);
+        SelectObject(mem, oldp);
+        DeleteObject(pk);
+    }
+
+    BitBlt(target, 0, 0, w, h, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, oldBmp);
+    DeleteObject(bmp);
+    DeleteDC(mem);
+}
+
+static LRESULT CALLBACK StepProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    switch (msg)
+    {
+    case WM_PAINT:
+    {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(hwnd, &ps);
+        Step_Paint(hwnd, dc);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    case WM_ERASEBKGND:
+        return 1;
+
+    case WM_GETDLGCODE:
+        return DLGC_WANTARROWS | DLGC_WANTCHARS;
+
+    case WM_SETFOCUS:
+        g_step.focused = true;
+        InvalidateRect(hwnd, NULL, FALSE);
+        return 0;
+
+    case WM_KILLFOCUS:
+        Step_Commit(hwnd);
+        g_step.focused = false;
+        g_step.down = 0;
+        g_step.hover = 0;
+        KillTimer(hwnd, 1);
+        InvalidateRect(hwnd, NULL, TRUE);
+        return 0;
+
+    case WM_MOUSEMOVE:
+    case WM_MOUSELEAVE:
+    {
+        if (msg == WM_MOUSELEAVE)
+        {
+            if (g_step.down == 0 && g_step.hover != 0)
+            {
+                g_step.hover = 0;
+                InvalidateRect(hwnd, NULL, FALSE);
+            }
+            return 0;
+        }
+        int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
+        int hv = (g_step.down != 0) ? g_step.hover : Step_Hit(hwnd, x, y);
+        if (hv != g_step.hover)
+        {
+            g_step.hover = hv;
+            InvalidateRect(hwnd, NULL, FALSE);
+        }
+        TRACKMOUSEEVENT tme;
+        tme.cbSize = sizeof(tme);
+        tme.dwFlags = TME_LEAVE;
+        tme.hwndTrack = hwnd;
+        TrackMouseEvent(&tme);
+        return 0;
+    }
+
+    case WM_LBUTTONDOWN:
+    {
+        SetFocus(hwnd);
+        int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
+        Step_Commit(hwnd);
+        int hit = Step_Hit(hwnd, x, y);
+        if (hit == 0) return 0;
+        if (hit == 1 && g_step.value <= g_step.minV) return 0;
+        if (hit == 2 && g_step.value >= g_step.maxV) return 0;
+        g_step.down = hit;
+        g_step.hover = hit;
+        Step_Add(hwnd, hit == 1 ? -g_step.step : g_step.step);
+        g_step.repeatCount = 0;
+        SetTimer(hwnd, 1, 420, NULL);
+        SetCapture(hwnd);
+        InvalidateRect(hwnd, NULL, FALSE);
+        return 0;
+    }
+
+    case WM_LBUTTONUP:
+    {
+        if (g_step.down != 0)
+        {
+            KillTimer(hwnd, 1);
+            g_step.down = 0;
+            g_step.hover = Step_Hit(hwnd, GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
+            if (GetCapture() == hwnd) ReleaseCapture();
+            InvalidateRect(hwnd, NULL, FALSE);
+        }
+        return 0;
+    }
+
+    case WM_CAPTURECHANGED:
+        if ((HWND)lp != hwnd && g_step.down != 0)
+        {
+            KillTimer(hwnd, 1);
+            g_step.down = 0;
+            InvalidateRect(hwnd, NULL, FALSE);
+        }
+        return 0;
+
+    case WM_TIMER:
+        if (wp == 1)
+        {
+            if (g_step.down == 0) { KillTimer(hwnd, 1); return 0; }
+            g_step.repeatCount++;
+            if (g_step.repeatCount == 1) SetTimer(hwnd, 1, 45, NULL);
+            Step_Add(hwnd, g_step.down == 1 ? -g_step.step : g_step.step);
+        }
+        else if (wp == 2)
+        {
+            if (g_step.editing && g_step.focused)
+            {
+                g_step.caretOn = !g_step.caretOn;
+                InvalidateRect(hwnd, NULL, FALSE);
+            }
+            else KillTimer(hwnd, 2);
+        }
+        return 0;
+
+    case WM_KEYDOWN:
+        switch (wp)
+        {
+        case VK_UP:    Step_Add(hwnd, g_step.step); return 0;
+        case VK_DOWN:  Step_Add(hwnd, -g_step.step); return 0;
+        case VK_PRIOR: Step_Add(hwnd, g_step.step * 10); return 0;
+        case VK_NEXT:  Step_Add(hwnd, -g_step.step * 10); return 0;
+        case VK_HOME:  Step_Commit(hwnd); Step_SetValue(hwnd, g_step.minV); return 0;
+        case VK_END:   Step_Commit(hwnd); Step_SetValue(hwnd, g_step.maxV); return 0;
+        case VK_RETURN: Step_Commit(hwnd); return 0;
+        case VK_ESCAPE: Step_Cancel(hwnd); return 0;
+        case VK_BACK:
+            if (g_step.editing)
+            {
+                if (!g_step.buf.empty()) g_step.buf.erase(g_step.buf.size() - 1);
+                Step_RestartCaret(hwnd);
+            }
+            return 0;
+        }
+        break;
+
+    case WM_CHAR:
+    {
+        wchar_t ch = (wchar_t)wp;
+        if (ch >= L'0' && ch <= L'9')
+        {
+            if (!g_step.editing)
+            {
+                g_step.editing = true;
+                g_step.buf.clear();
+            }
+            if (g_step.buf.size() < 4) g_step.buf.push_back(ch);
+            Step_RestartCaret(hwnd);
+            return 0;
+        }
+        if (ch < 32) return 0;
+        break;
+    }
+
+    case WM_DESTROY:
+        KillTimer(hwnd, 1);
+        KillTimer(hwnd, 2);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
 static void LayoutControls(HWND hwnd)
 {
     (void)hwnd;
@@ -1490,8 +1850,7 @@ static void LayoutControls(HWND hwnd)
 
     MoveWindow(g_chkAutoStart, S(34), S(348), S(340), S(24), TRUE);
     MoveWindow(g_chkPause, S(34), S(374), S(116), S(24), TRUE);
-    MoveWindow(g_editPoll, S(224), S(373), S(54), S(25), TRUE);
-    MoveWindow(g_updownPoll, S(278), S(373), S(18), S(25), TRUE);
+    MoveWindow(g_stepPoll, S(220), S(372), S(96), S(26), TRUE);
     MoveWindow(g_editLog, S(16), S(472), S(488), S(142), TRUE);
 
     g_btnCount = 0;
@@ -1602,7 +1961,7 @@ static void PaintWindow(HWND hwnd, HDC hdcTarget)
     r.left = S(160); r.top = S(66 + 310); r.right = S(220); r.bottom = S(84 + 310);
     DrawTextGdi(mem, g_fBody, C_TEXT_SUB, r, L"检测间隔", DT_LEFT | DT_SINGLELINE | DT_VCENTER);
 
-    r.left = S(304); r.top = S(66 + 310); r.right = S(344); r.bottom = S(84 + 310);
+    r.left = S(322); r.top = S(66 + 310); r.right = S(362); r.bottom = S(84 + 310);
     DrawTextGdi(mem, g_fSmall, C_TEXT_MUTED, r, L"毫秒", DT_LEFT | DT_SINGLELINE | DT_VCENTER);
 
     // 按钮文字
@@ -1728,13 +2087,8 @@ static void SaveSettingsFromUI(HWND hwnd)
     if (selOn <= 0) g_pref.OnlineId = L"";
     else if (selOn - 1 < (int)g_eps.size()) g_pref.OnlineId = g_eps[selOn - 1].Id;
 
-    wchar_t buf[32];
-    GetWindowTextW(g_editPoll, buf, 31);
-    int pm = _wtoi(buf);
-    if (pm < 60) pm = 60;
-    if (pm > 3000) pm = 3000;
-    g_pref.PollMs = pm;
-    SetWindowTextW(g_editPoll, Fmt(L"%d", pm).c_str());
+    Step_Commit(g_stepPoll);
+    g_pref.PollMs = g_step.value;
 
     g_pref.Pause = g_uiPause;
     InterlockedExchange(&g_pause, g_pref.Pause ? 1 : 0);
@@ -1790,13 +2144,8 @@ static void CreateChildControls(HWND hwnd)
     g_chkPause = CreateWindowExW(0, L"BUTTON", L"暂停监控",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, 0, 0, 100, 22, hwnd, (HMENU)2004, g_hInst, NULL);
 
-    g_editPoll = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"100",
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER | ES_CENTER, 0, 0, 60, 26, hwnd, (HMENU)2005, g_hInst, NULL);
-    g_updownPoll = CreateWindowExW(0, UPDOWN_CLASSW, L"",
-        WS_CHILD | WS_VISIBLE | UDS_ALIGNRIGHT | UDS_ARROWKEYS | UDS_SETBUDDYINT | UDS_NOTHOUSANDS,
-        0, 0, 18, 26, hwnd, (HMENU)2006, g_hInst, NULL);
-    SendMessageW(g_updownPoll, UDM_SETBUDDY, (WPARAM)g_editPoll, 0);
-    SendMessageW(g_updownPoll, UDM_SETRANGE32, 60, 3000);
+    g_stepPoll = CreateWindowExW(0, STEP_CLASS, L"",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP, 0, 0, 96, 26, hwnd, (HMENU)2005, g_hInst, NULL);
 
     g_editLog = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
         WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL,
@@ -1807,7 +2156,6 @@ static void CreateChildControls(HWND hwnd)
     SendMessageW(g_cmbOnline, WM_SETFONT, (WPARAM)g_fBody, TRUE);
     SendMessageW(g_chkAutoStart, WM_SETFONT, (WPARAM)g_fBody, TRUE);
     SendMessageW(g_chkPause, WM_SETFONT, (WPARAM)g_fBody, TRUE);
-    SendMessageW(g_editPoll, WM_SETFONT, (WPARAM)g_fBody, TRUE);
     SendMessageW(g_editLog, WM_SETFONT, (WPARAM)g_fMono, TRUE);
 }
 
@@ -1831,7 +2179,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
         g_uiAutoStart = GetAutoStart();
         g_uiPause = g_pref.Pause;
-        SetWindowTextW(g_editPoll, Fmt(L"%d", g_pref.PollMs).c_str());
+        Step_SetValue(g_stepPoll, g_pref.PollMs);
 
         LayoutControls(hwnd);
         RefreshEndpointList(hwnd, false);
@@ -2216,6 +2564,17 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int)
     ddc.hCursor = LoadCursorW(NULL, IDC_ARROW);
     ddc.lpszClassName = DD_CLASS;
     RegisterClassExW(&ddc);
+
+    // 自绘数值步进器（替代老式 EDIT + UpDown）
+    WNDCLASSEXW stc;
+    memset(&stc, 0, sizeof(stc));
+    stc.cbSize = sizeof(stc);
+    stc.style = CS_HREDRAW | CS_VREDRAW;
+    stc.lpfnWndProc = StepProc;
+    stc.hInstance = hInst;
+    stc.hCursor = LoadCursorW(NULL, IDC_ARROW);
+    stc.lpszClassName = STEP_CLASS;
+    RegisterClassExW(&stc);
 
     g_taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
 

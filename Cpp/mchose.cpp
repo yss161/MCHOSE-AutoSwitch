@@ -469,8 +469,9 @@ static bool HidIsProbeChannel(HANDLE h)
 struct Probe
 {
     HANDLE h;
+    HANDLE ev;   // 收发共用的重叠 IO 事件，整个 Probe 生命周期只建一个
 
-    Probe() : h(INVALID_HANDLE_VALUE) {}
+    Probe() : h(INVALID_HANDLE_VALUE), ev(NULL) {}
 
     bool Open()
     {
@@ -480,7 +481,13 @@ struct Probe
             HANDLE hh = CreateFileW(paths[i].c_str(), GENERIC_READ | GENERIC_WRITE,
                 FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
             if (hh == INVALID_HANDLE_VALUE) continue;
-            if (HidIsProbeChannel(hh)) { h = hh; return true; }
+            if (HidIsProbeChannel(hh))
+            {
+                h = hh;
+                if (!ev) ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+                if (!ev) { CloseHandle(h); h = INVALID_HANDLE_VALUE; return false; }
+                return true;
+            }
             CloseHandle(hh);
         }
         return false;
@@ -489,50 +496,51 @@ struct Probe
     void Close()
     {
         if (h != INVALID_HANDLE_VALUE) { CloseHandle(h); h = INVALID_HANDLE_VALUE; }
+        if (ev) { CloseHandle(ev); ev = NULL; }
+    }
+
+    // 一次重叠 IO，收发共用同一个事件。
+    // 之前每次 Ask 里建了两次 CreateEventW 但只关掉后一个（memset(ov) 把前一个句柄冲掉了），
+    // 每 100ms 泄漏一个事件句柄，长时间运行能涨到几千个。
+    bool Io(bool isWrite, BYTE* buf, int timeoutMs, DWORD* done)
+    {
+        OVERLAPPED ov;
+        memset(&ov, 0, sizeof(ov));
+        ov.hEvent = ev;
+        ResetEvent(ev);
+        BOOL r = isWrite ? WriteFile(h, buf, 64, NULL, &ov) : ReadFile(h, buf, 64, NULL, &ov);
+        if (!r)
+        {
+            if (GetLastError() != ERROR_IO_PENDING) return false;
+            if (WaitForSingleObject(ev, timeoutMs) != WAIT_OBJECT_0)
+            {
+                CancelIo(h);
+                // 等取消真正完成再返回，否则栈上的 OVERLAPPED 还可能被内核写
+                DWORD dummy = 0;
+                GetOverlappedResult(h, &ov, &dummy, TRUE);
+                return false;
+            }
+        }
+        return GetOverlappedResult(h, &ov, done, FALSE) != FALSE;
     }
 
     // 返回 true 表示有应答
     bool Ask(int timeoutMs)
     {
-        if (h == INVALID_HANDLE_VALUE) return false;
+        if (h == INVALID_HANDLE_VALUE || !ev) return false;
 
         BYTE out[64];
         memset(out, 0, sizeof(out));
         memcpy(out, PROBE_CMD, 4);
 
-        OVERLAPPED ov;
-        memset(&ov, 0, sizeof(ov));
-        ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
         DWORD wrote = 0;
-        bool ok = false;
-        if (WriteFile(h, out, 64, NULL, &ov))
-            ok = true;
-        else if (GetLastError() == ERROR_IO_PENDING)
-        {
-            if (WaitForSingleObject(ov.hEvent, 120) == WAIT_OBJECT_0) { GetOverlappedResult(h, &ov, &wrote, FALSE); ok = true; }
-            else CancelIo(h);
-        }
-        ResetEvent(ov.hEvent);
+        if (!Io(true, out, 120, &wrote)) return false;
 
-        bool answered = false;
-        if (ok)
-        {
-            BYTE in[64];
-            memset(in, 0, sizeof(in));
-            DWORD got = 0;
-            memset(&ov, 0, sizeof(ov));
-            ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
-            if (ReadFile(h, in, 64, NULL, &ov))
-                got = 64;
-            else if (GetLastError() == ERROR_IO_PENDING)
-            {
-                if (WaitForSingleObject(ov.hEvent, timeoutMs) == WAIT_OBJECT_0) GetOverlappedResult(h, &ov, &got, FALSE);
-                else CancelIo(h);
-            }
-            if (got >= 2 && in[0] == 0x55 && in[1] == 0x11) answered = true;
-        }
-        if (ov.hEvent) CloseHandle(ov.hEvent);
-        return answered;
+        BYTE in[64];
+        memset(in, 0, sizeof(in));
+        DWORD got = 0;
+        if (!Io(false, in, timeoutMs, &got)) return false;
+        return got >= 2 && in[0] == 0x55 && in[1] == 0x11;
     }
 };
 

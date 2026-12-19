@@ -19,6 +19,7 @@
 #include <mmsystem.h>
 #include <stdlib.h>
 #include <cwctype>
+#include <cmath>
 
 #include <string>
 #include <vector>
@@ -893,8 +894,493 @@ static void DrawTextGdi(HDC dc, HFONT f, COLORREF c, RECT r, const std::wstring&
     SelectObject(dc, old);
 }
 
+// ---------------- 自绘下拉列表（丝滑滚动） ----------------
+// 原生 ComboBox 的下拉列表是系统 ListBox：滚一格跳一行，没有过渡。
+// 这里把下拉列表换成自绘弹窗：像素级滚动 + 缓动动画。
+// 弹窗只在展开期间存在（关闭即 DestroyWindow），不展开时资源占用为 0。
+static const wchar_t* DD_CLASS = L"MCHOSEDropdown";
+
+struct DropdownState
+{
+    HWND hwnd;
+    HWND combo;
+    std::vector<std::wstring> items;
+    int count;
+    int sel;          // 当前高亮项
+    int itemH;
+    int padTop, padBottom, sbW;
+    double scroll;    // 当前滚动偏移（像素，可为小数，所以能平滑过渡）
+    double target;    // 目标偏移
+    bool animating;
+    int downMode;     // 0 无 / 1 按在列表项上 / 2 拖滑块
+    int dragOffset;
+};
+static DropdownState g_dd = {};
+
+static void DD_Close();
+static LRESULT CALLBACK DDProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
+
+static int DD_MaxScroll()
+{
+    RECT rc; GetClientRect(g_dd.hwnd, &rc);
+    int viewH = (rc.bottom - rc.top) - g_dd.padTop - g_dd.padBottom;
+    int m = g_dd.count * g_dd.itemH - viewH;
+    return m > 0 ? m : 0;
+}
+
+static void DD_ThumbMetrics(RECT* thumb, int* trackTop, int* trackH)
+{
+    RECT rc; GetClientRect(g_dd.hwnd, &rc);
+    int listTop = g_dd.padTop, listBot = rc.bottom - g_dd.padBottom;
+    int viewH = listBot - listTop;
+    int contentH = g_dd.count * g_dd.itemH;
+    *trackTop = listTop + S(4);
+    *trackH = (listBot - S(4)) - *trackTop;
+    thumb->left = thumb->right = thumb->top = thumb->bottom = 0;
+    if (contentH <= viewH || *trackH <= 0) return;
+    int th = (int)((LONGLONG)*trackH * viewH / contentH);
+    if (th < S(26)) th = S(26);
+    if (th > *trackH) th = *trackH;
+    int maxScroll = contentH - viewH;
+    int ty = *trackTop + (int)((double)(*trackH - th) * (g_dd.scroll / maxScroll) + 0.5);
+    int sbX = rc.right - S(10);
+    thumb->left = sbX; thumb->right = sbX + S(5);
+    thumb->top = ty; thumb->bottom = ty + th;
+}
+
+static int DD_ItemAt(int x, int y)
+{
+    if (!g_dd.hwnd) return -1;
+    RECT rc; GetClientRect(g_dd.hwnd, &rc);
+    int listTop = g_dd.padTop, listBot = rc.bottom - g_dd.padBottom;
+    if (y < listTop || y >= listBot) return -1;
+    if (x < 0 || x >= rc.right - g_dd.sbW) return -1;
+    int idx = (int)floor((g_dd.scroll + (double)(y - listTop)) / (double)g_dd.itemH);
+    if (idx < 0 || idx >= g_dd.count) return -1;
+    return idx;
+}
+
+static void DD_SetTarget(double t)
+{
+    if (!g_dd.hwnd) return;
+    int mx = DD_MaxScroll();
+    if (t < 0) t = 0;
+    if (t > mx) t = mx;
+    g_dd.target = t;
+    if (g_dd.scroll == t)
+    {
+        if (g_dd.animating) { g_dd.animating = false; KillTimer(g_dd.hwnd, 1); }
+        return;
+    }
+    if (!g_dd.animating)
+    {
+        g_dd.animating = true;
+        SetTimer(g_dd.hwnd, 1, 15, NULL);
+    }
+}
+
+static void DD_OnWheel(int delta)
+{
+    if (!g_dd.hwnd) return;
+    // 滚轮每格（120）= 3 行；触控板/高精度滚轮的小增量按比例走
+    double px = -(double)delta / 120.0 * g_dd.itemH * 3.0;
+    DD_SetTarget(g_dd.target + px);
+}
+
+static void DD_EnsureVisible(int idx)
+{
+    if (!g_dd.hwnd) return;
+    RECT rc; GetClientRect(g_dd.hwnd, &rc);
+    double viewH = (double)((rc.bottom - rc.top) - g_dd.padTop - g_dd.padBottom);
+    double top = idx * (double)g_dd.itemH;
+    double bot = top + g_dd.itemH;
+    if (top < g_dd.target) DD_SetTarget(top);
+    else if (bot > g_dd.target + viewH) DD_SetTarget(bot - viewH);
+}
+
+static void DD_Pick(int idx)
+{
+    HWND combo = g_dd.combo;
+    int n = g_dd.count;
+    if (idx >= 0 && idx < n && combo) SendMessageW(combo, CB_SETCURSEL, (WPARAM)idx, 0);
+    DD_Close();
+}
+
+static void DD_Close()
+{
+    HWND hwnd = g_dd.hwnd;
+    if (!hwnd) return;
+    g_dd.hwnd = NULL;
+    g_dd.combo = NULL;
+    g_dd.animating = false;
+    g_dd.downMode = 0;
+    if (GetCapture() == hwnd) ReleaseCapture();
+    DestroyWindow(hwnd);
+    g_dd.items.clear();
+}
+
+static void DD_Paint(HWND hwnd, HDC hdcTarget)
+{
+    RECT rc; GetClientRect(hwnd, &rc);
+    int w = rc.right, h = rc.bottom;
+    HDC mem = CreateCompatibleDC(hdcTarget);
+    HBITMAP bmp = CreateCompatibleBitmap(hdcTarget, w, h);
+    HBITMAP oldBmp = (HBITMAP)SelectObject(mem, bmp);
+
+    // 白色圆角底板 + 细边框
+    {
+        Graphics g(mem);
+        g.SetSmoothingMode(SmoothingModeAntiAlias);
+        DrawRoundRect(g, rc, S(8), C_CARD, RGB(0xCE, 0xD7, 0xE1));
+    }
+
+    int listTop = g_dd.padTop;
+    int listBot = h - g_dd.padBottom;
+    int listH = listBot - listTop;
+    int contentH = g_dd.count * g_dd.itemH;
+    int maxScroll = contentH - listH;
+    if (maxScroll < 0) maxScroll = 0;
+
+    // 高亮底色（GDI+ 圆角）
+    {
+        int saved = SaveDC(mem);
+        IntersectClipRect(mem, 0, listTop, w, listBot);
+        Graphics g(mem);
+        g.SetSmoothingMode(SmoothingModeAntiAlias);
+        for (int i = 0; i < g_dd.count; i++)
+        {
+            int y = listTop + (int)floor(i * (double)g_dd.itemH - g_dd.scroll + 0.5);
+            if (y >= listBot) break;
+            if (y + g_dd.itemH <= listTop) continue;
+            if (i == g_dd.sel)
+            {
+                RECT ir = { S(5), y, w - g_dd.sbW, y + g_dd.itemH };
+                DrawRoundRect(g, ir, S(6), C_PRIMARY, C_PRIMARY);
+            }
+        }
+        RestoreDC(mem, saved);
+    }
+
+    // 文字（GDI ClearType）
+    {
+        int saved = SaveDC(mem);
+        IntersectClipRect(mem, 0, listTop, w, listBot);
+        for (int i = 0; i < g_dd.count; i++)
+        {
+            int y = listTop + (int)floor(i * (double)g_dd.itemH - g_dd.scroll + 0.5);
+            if (y >= listBot) break;
+            if (y + g_dd.itemH <= listTop) continue;
+            COLORREF tc = (i == g_dd.sel) ? RGB(255, 255, 255) : C_TEXT_MAIN;
+            RECT tr = { S(14), y, w - g_dd.sbW - S(6), y + g_dd.itemH };
+            DrawTextGdi(mem, g_fBody, tc, tr, g_dd.items[i], DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+        }
+        RestoreDC(mem, saved);
+    }
+
+    // 滚动条（细胶囊，可拖）
+    if (maxScroll > 0)
+    {
+        RECT thumb; int tt, th;
+        DD_ThumbMetrics(&thumb, &tt, &th);
+        if (thumb.bottom > thumb.top)
+        {
+            Graphics g(mem);
+            g.SetSmoothingMode(SmoothingModeAntiAlias);
+            COLORREF sc = (g_dd.downMode == 2) ? RGB(0x8F, 0x9D, 0xAD) : RGB(0xC5, 0xCE, 0xD9);
+            DrawRoundRect(g, thumb, S(2), sc, sc);
+        }
+    }
+
+    BitBlt(hdcTarget, 0, 0, w, h, mem, 0, 0, SRCCOPY);
+
+    SelectObject(mem, oldBmp);
+    DeleteObject(bmp);
+    DeleteDC(mem);
+}
+
+static LRESULT CALLBACK DDProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    switch (msg)
+    {
+    case WM_ERASEBKGND:
+        return 1;
+
+    case WM_PAINT:
+    {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(hwnd, &ps);
+        DD_Paint(hwnd, dc);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+
+    case WM_TIMER:
+        if (wp == 1)
+        {
+            double diff = g_dd.target - g_dd.scroll;
+            if (diff > -0.35 && diff < 0.35)
+            {
+                g_dd.scroll = g_dd.target;
+                g_dd.animating = false;
+                KillTimer(hwnd, 1);
+            }
+            else
+            {
+                g_dd.scroll += diff * 0.30;   // 缓出：越接近目标越慢
+            }
+            InvalidateRect(hwnd, NULL, FALSE);
+        }
+        return 0;
+
+    case WM_MOUSEWHEEL:
+        DD_OnWheel(GET_WHEEL_DELTA_WPARAM(wp));
+        return 0;
+
+    case WM_MOUSEMOVE:
+    {
+        int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
+        if (g_dd.downMode == 2)
+        {
+            // 拖滑块
+            RECT thumb; int tt, th;
+            DD_ThumbMetrics(&thumb, &tt, &th);
+            int maxScroll = DD_MaxScroll();
+            int span = th - (thumb.bottom - thumb.top);
+            if (maxScroll > 0 && span > 0)
+            {
+                double frac = (double)(y - g_dd.dragOffset - tt) / (double)span;
+                if (frac < 0) frac = 0;
+                if (frac > 1) frac = 1;
+                g_dd.scroll = g_dd.target = frac * maxScroll;
+                if (g_dd.animating) { g_dd.animating = false; KillTimer(hwnd, 1); }
+                InvalidateRect(hwnd, NULL, FALSE);
+            }
+            return 0;
+        }
+        int idx = DD_ItemAt(x, y);
+        if (idx >= 0 && idx != g_dd.sel)
+        {
+            g_dd.sel = idx;
+            InvalidateRect(hwnd, NULL, FALSE);
+        }
+        return 0;
+    }
+
+    case WM_LBUTTONDOWN:
+    {
+        int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
+        RECT rc; GetClientRect(hwnd, &rc);
+        if (x < 0 || y < 0 || x >= rc.right || y >= rc.bottom)
+        {
+            DD_Close();   // 点在下拉框外面（捕获状态下也会送到这里）
+            return 0;
+        }
+        RECT thumb; int tt, th;
+        DD_ThumbMetrics(&thumb, &tt, &th);
+        if (thumb.bottom > thumb.top && x >= rc.right - g_dd.sbW)
+        {
+            if (y >= thumb.top && y < thumb.bottom)
+            {
+                g_dd.downMode = 2;
+                g_dd.dragOffset = y - thumb.top;
+                InvalidateRect(hwnd, NULL, FALSE);
+                return 0;
+            }
+            // 点轨道：向上/下翻一屏（带动画）
+            int dir = (y < thumb.top) ? -1 : 1;
+            int viewH = (rc.bottom - rc.top) - g_dd.padTop - g_dd.padBottom;
+            DD_SetTarget(g_dd.target + dir * viewH * 0.9);
+            return 0;
+        }
+        int idx = DD_ItemAt(x, y);
+        if (idx >= 0)
+        {
+            g_dd.downMode = 1;
+            g_dd.sel = idx;
+            InvalidateRect(hwnd, NULL, FALSE);
+        }
+        return 0;
+    }
+
+    case WM_LBUTTONUP:
+    {
+        int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
+        int mode = g_dd.downMode;
+        g_dd.downMode = 0;
+        if (mode == 1)
+        {
+            int idx = DD_ItemAt(x, y);
+            if (idx >= 0) DD_Pick(idx);
+        }
+        else if (mode == 2)
+        {
+            InvalidateRect(hwnd, NULL, FALSE);
+        }
+        return 0;
+    }
+
+    case WM_CAPTURECHANGED:
+        if (g_dd.hwnd == hwnd && (HWND)lp != hwnd) DD_Close();
+        return 0;
+
+    case WM_DESTROY:
+        KillTimer(hwnd, 1);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static void DD_Open(HWND combo)
+{
+    if (g_dd.hwnd)
+    {
+        HWND old = g_dd.combo;
+        DD_Close();
+        if (old == combo) return;   // 再点一次同一个 = 收起
+    }
+    int n = (int)SendMessageW(combo, CB_GETCOUNT, 0, 0);
+    if (n <= 0) return;
+
+    g_dd.items.clear();
+    g_dd.items.reserve(n);
+    for (int i = 0; i < n; i++)
+    {
+        int len = (int)SendMessageW(combo, CB_GETLBTEXTLEN, i, 0);
+        std::wstring s;
+        if (len > 0)
+        {
+            std::vector<wchar_t> buf((size_t)len + 1, 0);
+            SendMessageW(combo, CB_GETLBTEXT, i, (LPARAM)&buf[0]);
+            s = &buf[0];
+        }
+        g_dd.items.push_back(s);
+    }
+    g_dd.count = n;
+    g_dd.combo = combo;
+    int cur = (int)SendMessageW(combo, CB_GETCURSEL, 0, 0);
+    g_dd.sel = (cur >= 0 && cur < n) ? cur : 0;
+    g_dd.itemH = S(30);
+    g_dd.padTop = S(4);
+    g_dd.padBottom = S(4);
+    g_dd.sbW = S(16);
+    g_dd.downMode = 0;
+
+    RECT cr; GetWindowRect(combo, &cr);
+    int w = cr.right - cr.left;
+    int rows = n < 10 ? n : 10;
+    int h = g_dd.padTop + g_dd.padBottom + rows * g_dd.itemH;
+
+    // 下方放不下就往上翻，别超出屏幕工作区
+    POINT pt = { cr.left, cr.bottom };
+    HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi;
+    mi.cbSize = sizeof(mi);
+    int x = cr.left, y = cr.bottom;
+    if (GetMonitorInfoW(mon, &mi))
+    {
+        if (y + h > mi.rcWork.bottom)
+        {
+            if (cr.top - h >= mi.rcWork.top) y = cr.top - h;
+            else y = mi.rcWork.bottom - h;
+        }
+        if (x + w > mi.rcWork.right) x = mi.rcWork.right - w;
+        if (x < mi.rcWork.left) x = mi.rcWork.left;
+    }
+
+    g_dd.scroll = g_dd.target = 0;
+    g_dd.animating = false;
+
+    g_dd.hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, DD_CLASS, L"", WS_POPUP,
+        x, y, w, h, g_hWnd, NULL, g_hInst, NULL);
+    if (!g_dd.hwnd) { g_dd.combo = NULL; g_dd.items.clear(); return; }
+
+    HRGN rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, S(16), S(16));
+    if (rgn)
+    {
+        if (!SetWindowRgn(g_dd.hwnd, rgn, TRUE)) DeleteObject(rgn);
+    }
+
+    // 初始位置：让当前选中项大致居中
+    int viewH = h - g_dd.padTop - g_dd.padBottom;
+    int maxScroll = n * g_dd.itemH - viewH;
+    if (maxScroll < 0) maxScroll = 0;
+    double init = g_dd.sel * (double)g_dd.itemH - (viewH - g_dd.itemH) / 2.0;
+    if (init < 0) init = 0;
+    if (init > maxScroll) init = maxScroll;
+    g_dd.scroll = g_dd.target = init;
+
+    ShowWindow(g_dd.hwnd, SW_SHOWNOACTIVATE);
+    SetCapture(g_dd.hwnd);
+    InvalidateRect(g_dd.hwnd, NULL, FALSE);
+}
+
+// ComboBox 子类化：点击/按键不再弹系统下拉列表，换成自绘弹窗
+static LRESULT CALLBACK ComboSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR)
+{
+    bool mine = (g_dd.hwnd != NULL && g_dd.combo == hwnd);
+
+    switch (msg)
+    {
+    case WM_LBUTTONDOWN:
+        SetFocus(hwnd);
+        DD_Open(hwnd);
+        return 0;
+
+    case WM_LBUTTONUP:
+    case WM_LBUTTONDBLCLK:
+        return 0;
+
+    case WM_CHAR:
+        if (wp == L' ') { DD_Open(hwnd); return 0; }
+        break;
+
+    case WM_SYSKEYDOWN:
+        if (wp == VK_DOWN) { DD_Open(hwnd); return 0; }
+        break;
+
+    case WM_KEYDOWN:
+        if (mine)
+        {
+            RECT rc; GetClientRect(g_dd.hwnd, &rc);
+            int viewRows = (rc.bottom - rc.top - g_dd.padTop - g_dd.padBottom) / g_dd.itemH;
+            if (viewRows < 1) viewRows = 1;
+            switch (wp)
+            {
+            case VK_UP:    if (g_dd.sel > 0) g_dd.sel--; DD_EnsureVisible(g_dd.sel); InvalidateRect(g_dd.hwnd, NULL, FALSE); return 0;
+            case VK_DOWN:  if (g_dd.sel < g_dd.count - 1) g_dd.sel++; DD_EnsureVisible(g_dd.sel); InvalidateRect(g_dd.hwnd, NULL, FALSE); return 0;
+            case VK_PRIOR: g_dd.sel -= viewRows; if (g_dd.sel < 0) g_dd.sel = 0; DD_EnsureVisible(g_dd.sel); InvalidateRect(g_dd.hwnd, NULL, FALSE); return 0;
+            case VK_NEXT:  g_dd.sel += viewRows; if (g_dd.sel > g_dd.count - 1) g_dd.sel = g_dd.count - 1; DD_EnsureVisible(g_dd.sel); InvalidateRect(g_dd.hwnd, NULL, FALSE); return 0;
+            case VK_HOME:  g_dd.sel = 0; DD_EnsureVisible(0); InvalidateRect(g_dd.hwnd, NULL, FALSE); return 0;
+            case VK_END:   g_dd.sel = g_dd.count - 1; DD_EnsureVisible(g_dd.sel); InvalidateRect(g_dd.hwnd, NULL, FALSE); return 0;
+            case VK_RETURN: DD_Pick(g_dd.sel); return 0;
+            case VK_ESCAPE: DD_Close(); return 0;
+            case VK_TAB:   DD_Close(); break;   // Tab 交还给系统移动焦点
+            default: break;
+            }
+            break;
+        }
+        if (wp == VK_DOWN) { DD_Open(hwnd); return 0; }
+        if (wp == VK_F4 && !(GetKeyState(VK_MENU) & 0x8000)) { DD_Open(hwnd); return 0; }
+        break;
+
+    case WM_MOUSEWHEEL:
+        if (mine) { DD_OnWheel(GET_WHEEL_DELTA_WPARAM(wp)); return 0; }
+        break;
+
+    case WM_KILLFOCUS:
+        if (mine) DD_Close();
+        break;
+
+    case WM_NCDESTROY:
+        RemoveWindowSubclass(hwnd, ComboSubclassProc, id);
+        break;
+    }
+    return DefSubclassProc(hwnd, msg, wp, lp);
+}
+
 static void RefreshEndpointList(HWND hwnd, bool keepSel)
 {
+    if (g_dd.hwnd) DD_Close();
     std::wstring keep;
     if (keepSel)
     {
@@ -1295,6 +1781,10 @@ static void CreateChildControls(HWND hwnd)
     g_cmbOnline = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
         0, 0, 100, 100, hwnd, (HMENU)2002, g_hInst, NULL);
 
+    // 下拉列表换成自绘弹窗（原生下拉滚轮是一格一行硬跳，不丝滑）
+    SetWindowSubclass(g_cmbOffline, ComboSubclassProc, 1, 0);
+    SetWindowSubclass(g_cmbOnline, ComboSubclassProc, 1, 0);
+
     g_chkAutoStart = CreateWindowExW(0, L"BUTTON", L"开机自动启动（登录后在托盘静默运行）",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, 0, 0, 100, 22, hwnd, (HMENU)2003, g_hInst, NULL);
     g_chkPause = CreateWindowExW(0, L"BUTTON", L"暂停监控",
@@ -1589,7 +2079,17 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     }
 
+    case WM_MOUSEWHEEL:
+        // 焦点万一不在 ComboBox 上（滚轮消息跟着焦点走），这里兜底转发给下拉弹窗
+        if (g_dd.hwnd) { DD_OnWheel(GET_WHEEL_DELTA_WPARAM(wp)); return 0; }
+        break;
+
+    case WM_ACTIVATE:
+        if (LOWORD(wp) == WA_INACTIVE && g_dd.hwnd) DD_Close();
+        break;
+
     case WM_CLOSE:
+        if (g_dd.hwnd) DD_Close();
         ShowWindow(hwnd, SW_HIDE);
         return 0;
 
@@ -1598,6 +2098,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
 
     case WM_DESTROY:
+        if (g_dd.hwnd) DD_Close();
         KillTimer(hwnd, 1);
         Shell_NotifyIconW(NIM_DELETE, &g_nid);
         PostQuitMessage(0);
@@ -1704,6 +2205,17 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int)
     wc.hbrBackground = NULL;
     wc.lpszClassName = L"MCHOSEAutoSwitchCpp";
     RegisterClassExW(&wc);
+
+    // 自绘下拉列表弹窗（丝滑滚动）
+    WNDCLASSEXW ddc;
+    memset(&ddc, 0, sizeof(ddc));
+    ddc.cbSize = sizeof(ddc);
+    ddc.style = CS_DROPSHADOW;
+    ddc.lpfnWndProc = DDProc;
+    ddc.hInstance = hInst;
+    ddc.hCursor = LoadCursorW(NULL, IDC_ARROW);
+    ddc.lpszClassName = DD_CLASS;
+    RegisterClassExW(&ddc);
 
     g_taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
 

@@ -228,6 +228,7 @@ g++ mchose.cpp res.o -o MCHOSE-AutoSwitch-Cpp.exe -std=c++17 -O2 -municode -mwin
 10. **`EventWaitHandle` / `SynchronizationContext` 唤出窗体不可靠**：单实例第二进程唤醒已有实例的做法，最后用的是「UI 线程 500ms 轮询 `show.request` 文件」，这是唯一稳定跑通的方案。
 11. **C++ 自绘主窗口必须带 `WS_CLIPCHILDREN`**：主窗口是整窗内存位图 BitBlt，不带这个风格会盖掉 ComboBox / CheckBox / Edit 等子控件再让它们自己重画，鼠标悬停触发重绘时文字就会闪。悬停、按下这类局部变化只 `InvalidateRect` 对应按钮的矩形，别整窗 Invalidate。
 12. **探针「报错」要和「超时」分开处理**：超时（耳机关机、接收器还在）才能 `sleepMs = 0` 立即复查；写/读直接失败（接收器被拔）必须关掉通道走 Open 失败分支的 500ms 退避，否则会忙等刷屏心跳日志（12ms 内能刷 9 条）。
+13. **C++ 版的下拉列表是自绘弹窗，不是系统下拉**：两个 ComboBox 被 `SetWindowSubclass` 拦了点击/按键，展开的是 `MCHOSEDropdown` 弹窗（像素级滚动 + 缓动，取数据仍走 `CB_GETCOUNT / CB_GETLBTEXT / CB_GETCURSEL`，选中仍 `CB_SETCURSEL`）。改选项数据照常用 ComboBox 消息即可；别在外面再调用原生下拉，弹窗与 `g_dd` 状态会不同步。
 
 ---
 

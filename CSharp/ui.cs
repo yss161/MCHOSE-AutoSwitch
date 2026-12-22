@@ -1038,6 +1038,7 @@ namespace MchoseAutoSwitch
         private static readonly Color TextMuted = Color.FromArgb(0x8A, 0x94, 0xA6);
 
         private Label _lblHeadset;
+        private Label _lblReceiver;
         private Label _lblCurrent;
         private Label _lblMonitor;
         private Label _lblTarget;
@@ -1127,8 +1128,18 @@ namespace MchoseAutoSwitch
             _lblHeadset.ForeColor = TextMuted;
             _lblHeadset.BackColor = Color.Transparent;
             _lblHeadset.Text = "耳机：检测中…";
-            B(_lblHeadset, 18, 30, 450, 28);
+            B(_lblHeadset, 18, 30, 242, 28);
             card.Controls.Add(_lblHeadset);
+
+            _lblReceiver = new Label();
+            _lblReceiver.Font = F(10f, FontStyle.Bold);
+            _lblReceiver.ForeColor = TextMuted;
+            _lblReceiver.BackColor = Color.Transparent;
+            _lblReceiver.TextAlign = ContentAlignment.MiddleRight;
+            _lblReceiver.AutoEllipsis = true;
+            _lblReceiver.Text = "接收器：检测中…";
+            B(_lblReceiver, 260, 34, 208, 20);
+            card.Controls.Add(_lblReceiver);
 
             _lblCurrent = Body("当前默认播放：…", 9f, TextSub);
             B(_lblCurrent, 18, 60, 450, 18);
@@ -1526,6 +1537,21 @@ namespace MchoseAutoSwitch
             {
                 _lblHeadset.Text = "耳机：已断开";
                 _lblHeadset.ForeColor = Color.FromArgb(0xD6, 0x58, 0x58);
+            }
+            if (_engine.ReceiverOnline == true)
+            {
+                _lblReceiver.Text = "接收器：已连接";
+                _lblReceiver.ForeColor = Color.FromArgb(0x10, 0x98, 0x6A);
+            }
+            else if (_engine.ReceiverOnline == false)
+            {
+                _lblReceiver.Text = "接收器：未检测到";
+                _lblReceiver.ForeColor = Color.FromArgb(0xC9, 0x7A, 0x16);
+            }
+            else
+            {
+                _lblReceiver.Text = "接收器：检测中…";
+                _lblReceiver.ForeColor = TextMuted;
             }
             _lblCurrent.Text = "当前默认播放：" + Audio.NameOf(Audio.GetDefaultId());
             _lblMonitor.Text = Prefs.PauseMonitor ? "监控：已暂停"

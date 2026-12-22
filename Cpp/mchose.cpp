@@ -50,7 +50,7 @@ static const COLORREF C_BTN_HOVER = RGB(0xF4, 0xF8, 0xFC);
 static const COLORREF C_BTN_DOWN = RGB(0xE9, 0xF0, 0xF6);
 static const COLORREF C_BTN_TEXT = RGB(0x33, 0x40, 0x4F);
 
-static const wchar_t* APP_VERSION = L"v1.0.14";
+static const wchar_t* APP_VERSION = L"v1.0.15";
 static const wchar_t* RELEASE_URL = L"https://github.com/yss161/MCHOSE-AutoSwitch/releases/latest";
 
 // ---------------- 全局 ----------------
@@ -568,6 +568,7 @@ struct Probe
 enum OnlineState { ST_UNKNOWN = -1, ST_OFFLINE = 0, ST_ONLINE = 1 };
 
 static volatile LONG g_online = ST_UNKNOWN;
+static volatile LONG g_receiver = ST_UNKNOWN;
 static volatile LONG g_pause = 0;
 static volatile LONG g_stop = 0;
 // 另一个版本（C# 版）是否正在运行：1 = 在跑，本程序不会生效
@@ -738,8 +739,9 @@ static DWORD WINAPI EngineProc(LPVOID)
         {
             if (!probe.Open())
             {
-                if (++openFail >= 5 && InterlockedCompareExchange(&g_online, 0, 0) != ST_OFFLINE)
+                if (++openFail >= 5 && InterlockedCompareExchange(&g_receiver, 0, 0) != ST_OFFLINE)
                 {
+                    InterlockedExchange(&g_receiver, ST_OFFLINE);
                     InterlockedExchange(&g_online, ST_OFFLINE);
                     g_onlinePending = false;
                     LogAndNotify(L"接收器通道不可用（可能已拔出）");
@@ -750,7 +752,13 @@ static DWORD WINAPI EngineProc(LPVOID)
                 continue;
             }
             openFail = 0;
-            LogAndNotify(L"探针通道已打开");
+            LONG prevRecv = InterlockedExchange(&g_receiver, ST_ONLINE);
+            if (prevRecv != ST_ONLINE)
+            {
+                LogAndNotify(L"探针通道已打开（接收器已连接）");
+                NotifyState();
+            }
+            else LogAndNotify(L"探针通道已打开");
         }
 
         LONG online = InterlockedCompareExchange(&g_online, 0, 0);
@@ -843,6 +851,7 @@ static void EngineStop()
 static HFONT g_fBody = NULL;      // 9pt
 static HFONT g_fCaption = NULL;   // 8.5pt bold
 static HFONT g_fStatus = NULL;    // 13.5pt bold
+static HFONT g_fBadge = NULL;     // 10pt bold
 static HFONT g_fSmall = NULL;     // 8.5pt
 static HFONT g_fMono = NULL;      // Consolas 8.5pt
 static HFONT g_fBtn = NULL;       // 9pt
@@ -890,6 +899,7 @@ static void BuildFonts()
     if (g_fBody) DeleteObject(g_fBody);
     if (g_fCaption) DeleteObject(g_fCaption);
     if (g_fStatus) DeleteObject(g_fStatus);
+    if (g_fBadge) DeleteObject(g_fBadge);
     if (g_fSmall) DeleteObject(g_fSmall);
     if (g_fMono) DeleteObject(g_fMono);
     if (g_fBtn) DeleteObject(g_fBtn);
@@ -897,6 +907,7 @@ static void BuildFonts()
     g_fBody = MakeFont(90, false, L"Microsoft YaHei UI");
     g_fCaption = MakeFont(85, true, L"Microsoft YaHei UI");
     g_fStatus = MakeFont(135, true, L"Microsoft YaHei UI");
+    g_fBadge = MakeFont(100, true, L"Microsoft YaHei UI");
     g_fSmall = MakeFont(85, false, L"Microsoft YaHei UI");
     g_fMono = MakeFont(85, false, L"Consolas");
     g_fBtn = MakeFont(90, false, L"Microsoft YaHei UI");
@@ -2047,8 +2058,18 @@ static void PaintWindow(HWND hwnd, HDC hdcTarget)
     else if (st == ST_OFFLINE) { statusText = L"耳机：已断开"; statusColor = RGB(0xC0, 0x51, 0x2E); }
     else { statusText = L"耳机：检测中…"; statusColor = C_TEXT_MUTED; }
 
-    r.left = S(34); r.top = S(46); r.right = S(480); r.bottom = S(74);
-    DrawTextGdi(mem, g_fStatus, statusColor, r, statusText, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+    r.left = S(34); r.top = S(46); r.right = S(300); r.bottom = S(74);
+    DrawTextGdi(mem, g_fStatus, statusColor, r, statusText, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+
+    LONG rv = InterlockedCompareExchange(&g_receiver, 0, 0);
+    std::wstring recvText;
+    COLORREF recvColor;
+    if (rv == ST_ONLINE) { recvText = L"接收器：已连接"; recvColor = C_PRIMARY; }
+    else if (rv == ST_OFFLINE) { recvText = L"接收器：未检测到"; recvColor = RGB(0xC9, 0x7A, 0x16); }
+    else { recvText = L"接收器：检测中…"; recvColor = C_TEXT_MUTED; }
+
+    r.left = S(300); r.top = S(49); r.right = S(486); r.bottom = S(69);
+    DrawTextGdi(mem, g_fBadge, recvColor, r, recvText, DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
 
     r.left = S(34); r.top = S(76); r.right = S(490); r.bottom = S(94);
     DrawTextGdi(mem, g_fBody, C_TEXT_SUB, r, L"当前默认播放：" + (g_curDefaultName.empty() ? L"…" : g_curDefaultName),
@@ -2171,9 +2192,12 @@ static void TrayAdd(HWND hwnd)
 static void TrayUpdateTip()
 {
     LONG st = InterlockedCompareExchange(&g_online, 0, 0);
+    LONG rv = InterlockedCompareExchange(&g_receiver, 0, 0);
     std::wstring s;
     int state = 3;
     if (g_pause) { s = L"MCHOSE 自动切换 · 已暂停"; state = 2; }
+    else if (rv == ST_OFFLINE) { s = L"MCHOSE 接收器：未检测到"; state = 3; }
+    else if (rv == ST_UNKNOWN) { s = L"MCHOSE 接收器：检测中"; state = 3; }
     else if (st == ST_ONLINE) { s = L"MCHOSE 耳机：已连接"; state = 0; }
     else if (st == ST_OFFLINE) { s = L"MCHOSE 耳机：已断开"; state = 1; }
     else { s = L"MCHOSE 耳机：检测中"; state = 3; }
@@ -2946,6 +2970,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int)
 
     // 引擎
     InterlockedExchange(&g_online, ST_UNKNOWN);
+    InterlockedExchange(&g_receiver, ST_UNKNOWN);
     InterlockedExchange(&g_pause, g_pref.Pause ? 1 : 0);
     EngineStart();
     Log(L"程序启动");

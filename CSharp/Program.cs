@@ -15,7 +15,7 @@ namespace MchoseAutoSwitch
     // ========================= 版本信息 =========================
     internal static class AppInfo
     {
-        public const string Version = "v1.0.14";
+        public const string Version = "v1.0.15";
         public const string ReleaseUrl = "https://github.com/yss161/MCHOSE-AutoSwitch/releases/latest";
         public const string LatestApi = "https://api.github.com/repos/yss161/MCHOSE-AutoSwitch/releases/latest";
 
@@ -527,6 +527,7 @@ namespace MchoseAutoSwitch
         public event Action<string> OnSwitched;
 
         public bool? Online = null;
+        public bool? ReceiverOnline = null;
         public string LastSwitchTo = "";
 
         private Thread _thread;
@@ -591,8 +592,9 @@ namespace MchoseAutoSwitch
                         if (_probe <= 0)
                         {
                             _openFail++;
-                            if (_openFail >= 5 && Online != false)
+                            if (_openFail >= 5 && ReceiverOnline != false)
                             {
+                                ReceiverOnline = false;
                                 Online = false;
                                 _onlinePending = false;
                                 Log("接收器通道不可用（可能已拔出）");
@@ -603,7 +605,13 @@ namespace MchoseAutoSwitch
                             continue;
                         }
                         _openFail = 0;
-                        Log("探针通道已打开");
+                        if (ReceiverOnline != true)
+                        {
+                            ReceiverOnline = true;
+                            Log("探针通道已打开（接收器已连接）");
+                            Fire();
+                        }
+                        else Log("探针通道已打开");
                     }
 
                     // 应答往返实测 0~2ms（预热 25ms）；首次 80ms、二次确认 140ms 足够，
@@ -968,6 +976,8 @@ namespace MchoseAutoSwitch
             string s;
             int state;
             if (Prefs.PauseMonitor) { s = "MCHOSE 自动切换 · 已暂停"; state = 2; }
+            else if (_engine.ReceiverOnline == false) { s = "MCHOSE 接收器：未检测到"; state = 3; }
+            else if (_engine.ReceiverOnline == null) { s = "MCHOSE 接收器：检测中"; state = 3; }
             else if (_engine.Online == true) { s = "MCHOSE 耳机：已连接"; state = 0; }
             else if (_engine.Online == false) { s = "MCHOSE 耳机：已断开"; state = 1; }
             else { s = "MCHOSE 耳机：检测中"; state = 3; }

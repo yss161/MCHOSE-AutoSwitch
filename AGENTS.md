@@ -239,6 +239,7 @@ CI 两个 job 在编译后各有一个「代码签名」步骤：读 secrets `SI
 17. **别用 WinForms `Graphics.DrawIcon` / `Icon.ToBitmap()` 画带状态圆点的托盘图标**：在 150% DPI（24px 图标）下，把 32bpp 多尺寸 `app.ico` 画进 `Format32bppArgb` 位图会得到彩色噪点花屏（`GdipCreateBitmapFromHICON` 相关路径的坑）。正确做法是 `g.GetHdc()` → P/Invoke `DrawIconEx(hdc, 0, 0, icon.Handle, w, h, 0, IntPtr.Zero, DI_NORMAL)` → `g.ReleaseHdc(hdc)`，C++ 版本来就是 `DrawIconEx(Graphics::GetHDC())` 所以不受影响；两版状态圆点几何和配色保持一致。
 18. **C# 自绘下拉弹窗的鼠标捕获不能用 WinForms 默认的鼠标抬起处理**：`SmoothDropPopup` 在 `OnShown` 里 `Capture = true` 后，WinForms `Control.WmMouseUp` 会在松开左键时自动 `Capture = false`，触发 `WM_CAPTURECHANGED(lParam=0)` 被弹窗误判成「捕获被抢走」→ 刚拉开就 `CloseDrop()`（现象：点下拉框闪一下又关闭）。修法是 `SmoothDropPopup.WndProc` 自己拦截 `WM_LBUTTONUP (0x0202)`，从 `lParam` 解出坐标调 `HandleMouseUp(x, y)` 做选项选中/拖拽结束，**不要调用 base.WndProc**，这样捕获会保持到弹窗关闭或点到外面。C++ 的 `MCHOSEDropdown` 是原生 `SetCapture` 自己处理抬起，不存在此问题。
 19. **「先开耳机、后插接收器」时端点注册有延迟，别只切一次**：接收器插入后 HID 探针通道立刻可用、程序马上判定「耳机已连上」，但 Windows 的 USB 音频端点要过几百毫秒到几秒才注册进 `MMDevices\Audio\Render`。此时 `FindHeadsetId()` 找不到 MCHOSE 端点（日志「没找到耳机的输出端点，跳过」），如果之后不再重试，就会一直停在线状态但默认设备没切过去。两版现在都用 `ScheduleOnlineRetry()` / `TickOnlineRetry()`：切换失败（端点未出现或 `SetDefaultEndpoint` 暂未生效）后 10 秒内每 300 ms 重试，成功/用户改选别的设备/超时才停止；重试期间用 quiet 参数压掉重复日志。改切换逻辑时别把这个重试删掉。
+20. **接收器状态和耳机状态是分开的**：C# `Engine.ReceiverOnline` / C++ `g_receiver`（`ST_UNKNOWN/ST_OFFLINE/ST_ONLINE`）单独记录 HID 通道是否打开；界面状态卡片同时显示耳机状态和接收器状态，托盘在接收器未检测到时用灰点+「接收器：未检测到」，耳机断开才用红点。打开失败分支必须按 `ReceiverOnline != false` / `g_receiver != ST_OFFLINE` 判断是否首次变为「接收器不在」，否则耳机本来就离线时再拔接收器不会刷新状态（旧代码只判断 `Online`，会漏掉）。
 
 ---
 

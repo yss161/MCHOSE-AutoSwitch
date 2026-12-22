@@ -50,7 +50,7 @@ static const COLORREF C_BTN_HOVER = RGB(0xF4, 0xF8, 0xFC);
 static const COLORREF C_BTN_DOWN = RGB(0xE9, 0xF0, 0xF6);
 static const COLORREF C_BTN_TEXT = RGB(0x33, 0x40, 0x4F);
 
-static const wchar_t* APP_VERSION = L"v1.0.13";
+static const wchar_t* APP_VERSION = L"v1.0.14";
 static const wchar_t* RELEASE_URL = L"https://github.com/yss161/MCHOSE-AutoSwitch/releases/latest";
 
 // ---------------- 全局 ----------------
@@ -610,7 +610,7 @@ static void LogAndNotify(const std::wstring& msg)
     Log(msg);
 }
 
-static void SwitchTo(const std::wstring& target, const wchar_t* reason)
+static bool SwitchTo(const std::wstring& target, const wchar_t* reason, bool quiet = false)
 {
     LARGE_INTEGER f, t0, t1;
     QueryPerformanceFrequency(&f);
@@ -623,8 +623,9 @@ static void SwitchTo(const std::wstring& target, const wchar_t* reason)
     std::wstring now = AudioGetDefaultId();
     std::wstring nm = NameOf(target);
     bool ok = (now == target);
-    LogAndNotify(Fmt(L"切换(%s) -> %s : %s; 生效=%s ; 调用 %d ms",
-        reason, nm.c_str(), res.c_str(), ok ? L"是" : L"否", callMs));
+    if (!quiet || ok)
+        LogAndNotify(Fmt(L"切换(%s) -> %s : %s; 生效=%s ; 调用 %d ms",
+            reason, nm.c_str(), res.c_str(), ok ? L"是" : L"否", callMs));
     if (ok)
     {
         WakeAudio();
@@ -635,6 +636,7 @@ static void SwitchTo(const std::wstring& target, const wchar_t* reason)
             if (!PostMessageW(g_hWnd, WM_APP_SWITCH, (WPARAM)p, 0)) delete p;
         }
     }
+    return ok;
 }
 
 static void ApplyOffline(const wchar_t* reason)
@@ -646,16 +648,69 @@ static void ApplyOffline(const wchar_t* reason)
     SwitchTo(g_pref.OfflineId, reason);
 }
 
-static void ApplyOnline(const wchar_t* reason)
+// 返回 true 表示已处理完（已切换 / 已是耳机 / 用户选了别的设备不抢）；
+// false 表示需要重试（音频端点还没注册出来，或切换调用暂时没生效）。
+static bool ApplyOnline(const wchar_t* reason, bool quiet = false)
 {
     std::wstring target = g_pref.OnlineId;
     if (target.empty()) target = FindHeadsetId();
-    if (target.empty()) { LogAndNotify(L"没找到耳机的输出端点，跳过"); return; }
+    if (target.empty())
+    {
+        if (!quiet) LogAndNotify(L"没找到耳机的输出端点，稍后重试");
+        return false;
+    }
     std::wstring cur = AudioGetDefaultId();
-    if (cur == target) { LogAndNotify(L"当前已是耳机，无需切换"); return; }
+    if (cur == target)
+    {
+        if (!quiet) LogAndNotify(L"当前已是耳机，无需切换");
+        return true;
+    }
     bool okToTake = cur.empty() || (!g_pref.OfflineId.empty() && cur == g_pref.OfflineId);
-    if (!okToTake) { LogAndNotify(L"当前默认是别的设备（" + NameOf(cur) + L"），不抢"); return; }
-    SwitchTo(target, reason);
+    if (!okToTake)
+    {
+        if (!quiet) LogAndNotify(L"当前默认是别的设备（" + NameOf(cur) + L"），不抢");
+        return true;
+    }
+    return SwitchTo(target, reason, quiet);
+}
+
+// 刚插上接收器时，Windows 的音频端点可能还要过一会儿才注册进注册表。
+// 这期间切换到耳机会因为「找不到端点」失败，需要自动重试几秒。
+static const DWORD ONLINE_RETRY_MS = 10000;
+static const DWORD ONLINE_RETRY_STEP_MS = 300;
+static bool g_onlinePending = false;
+static DWORD g_onlineRetryAt = 0, g_onlineRetryUntil = 0;
+
+static void ScheduleOnlineRetry()
+{
+    g_onlinePending = true;
+    DWORD now = GetTickCount();
+    g_onlineRetryAt = now + ONLINE_RETRY_STEP_MS;
+    g_onlineRetryUntil = now + ONLINE_RETRY_MS;
+}
+
+static void TickOnlineRetry()
+{
+    if (!g_onlinePending) return;
+    if (InterlockedCompareExchange(&g_online, 0, 0) != ST_ONLINE) { g_onlinePending = false; return; }
+    DWORD now = GetTickCount();
+    if ((LONG)(now - g_onlineRetryAt) < 0) return;
+    if (ApplyOnline(L"重连重试", true))
+    {
+        g_onlinePending = false;
+        return;
+    }
+    if ((LONG)(now - g_onlineRetryUntil) >= 0)
+    {
+        g_onlinePending = false;
+        std::wstring t = g_pref.OnlineId;
+        if (t.empty()) t = FindHeadsetId();
+        LogAndNotify(t.empty() ? L"重试超时，仍未找到耳机的输出端点，放弃切换" : L"重试超时，切换到耳机未生效，放弃");
+    }
+    else
+    {
+        g_onlineRetryAt = now + ONLINE_RETRY_STEP_MS;
+    }
 }
 
 static void NotifyState()
@@ -686,6 +741,7 @@ static DWORD WINAPI EngineProc(LPVOID)
                 if (++openFail >= 5 && InterlockedCompareExchange(&g_online, 0, 0) != ST_OFFLINE)
                 {
                     InterlockedExchange(&g_online, ST_OFFLINE);
+                    g_onlinePending = false;
                     LogAndNotify(L"接收器通道不可用（可能已拔出）");
                     NotifyState();
                     ApplyOffline(L"接收器不在");
@@ -716,12 +772,26 @@ static DWORD WINAPI EngineProc(LPVOID)
 
         if (online == ST_UNKNOWN)
         {
-            if (ok >= 2) { InterlockedExchange(&g_online, ST_ONLINE); LogAndNotify(L"初始状态：耳机已连接"); NotifyState(); }
-            else if (fail >= 2) { InterlockedExchange(&g_online, ST_OFFLINE); LogAndNotify(L"初始状态：耳机未连接"); NotifyState(); ApplyOffline(L"启动时未连接"); }
+            if (ok >= 2)
+            {
+                InterlockedExchange(&g_online, ST_ONLINE);
+                LogAndNotify(L"初始状态：耳机已连接");
+                NotifyState();
+                if (!ApplyOnline(L"启动时已连接")) ScheduleOnlineRetry();
+            }
+            else if (fail >= 2)
+            {
+                InterlockedExchange(&g_online, ST_OFFLINE);
+                g_onlinePending = false;
+                LogAndNotify(L"初始状态：耳机未连接");
+                NotifyState();
+                ApplyOffline(L"启动时未连接");
+            }
         }
         else if (online == ST_ONLINE && fail >= 2)
         {
             InterlockedExchange(&g_online, ST_OFFLINE);
+            g_onlinePending = false;
             LogAndNotify(L"检测到耳机断开");
             NotifyState();
             ApplyOffline(L"断连");
@@ -731,8 +801,10 @@ static DWORD WINAPI EngineProc(LPVOID)
             InterlockedExchange(&g_online, ST_ONLINE);
             LogAndNotify(L"检测到耳机已连上");
             NotifyState();
-            ApplyOnline(L"重连");
+            if (!ApplyOnline(L"重连")) ScheduleOnlineRetry();
         }
+
+        TickOnlineRetry();
 
         if (!answered) sleepMs = 0;
         else if (answered != lastAnswered) sleepMs = 40;

@@ -15,7 +15,7 @@ namespace MchoseAutoSwitch
     // ========================= 版本信息 =========================
     internal static class AppInfo
     {
-        public const string Version = "v1.0.13";
+        public const string Version = "v1.0.14";
         public const string ReleaseUrl = "https://github.com/yss161/MCHOSE-AutoSwitch/releases/latest";
         public const string LatestApi = "https://api.github.com/repos/yss161/MCHOSE-AutoSwitch/releases/latest";
 
@@ -535,6 +535,13 @@ namespace MchoseAutoSwitch
         private int _openFail;
         private DateTime _failAt, _okAt, _lastOkAt, _tJudge;
 
+        // 刚插上接收器时，Windows 的音频端点可能还要过一会儿才注册进注册表。
+        // 这期间切换到耳机会因为「找不到端点」失败，需要自动重试几秒。
+        private const int OnlineRetryMs = 10000;
+        private const int OnlineRetryStepMs = 300;
+        private bool _onlinePending;
+        private DateTime _onlineRetryAt, _onlineRetryUntil;
+
         private void Log(string m) { Prefs.Log(m); if (OnLog != null) OnLog(m); }
         private void Fire() { if (OnState != null) OnState(); }
 
@@ -587,6 +594,7 @@ namespace MchoseAutoSwitch
                             if (_openFail >= 5 && Online != false)
                             {
                                 Online = false;
+                                _onlinePending = false;
                                 Log("接收器通道不可用（可能已拔出）");
                                 Fire();
                                 ApplyOffline("接收器不在");
@@ -617,21 +625,32 @@ namespace MchoseAutoSwitch
 
                     if (Online == null)
                     {
-                        if (ok >= Debounce) { Online = true; Log("初始状态：耳机已连接"); Fire(); }
-                        else if (fail >= Debounce) { Online = false; Log("初始状态：耳机未连接"); Fire(); ApplyOffline("启动时未连接"); }
+                        if (ok >= Debounce)
+                        {
+                            Online = true; Log("初始状态：耳机已连接"); Fire();
+                            if (!ApplyOnline("启动时已连接")) ScheduleOnlineRetry();
+                        }
+                        else if (fail >= Debounce)
+                        {
+                            Online = false; _onlinePending = false;
+                            Log("初始状态：耳机未连接"); Fire(); ApplyOffline("启动时未连接");
+                        }
                     }
                     else if (Online == true && fail >= Debounce)
                     {
                         int judge = (int)(DateTime.Now - _failAt).TotalMilliseconds;
                         int sinceOk = _lastOkAt == DateTime.MinValue ? -1 : (int)(DateTime.Now - _lastOkAt).TotalMilliseconds;
-                        Online = false;
+                        Online = false; _onlinePending = false;
                         Log("检测到耳机断开（判定 " + judge + " ms，距最后一次应答 " + sinceOk + " ms）");
                         Fire(); ApplyOffline("断连");
                     }
                     else if (Online == false && ok >= Debounce)
                     {
-                        Online = true; Log("检测到耳机已连上（判定耗时 " + (int)(DateTime.Now - _okAt).TotalMilliseconds + " ms）"); Fire(); ApplyOnline("重连");
+                        Online = true; Log("检测到耳机已连上（判定耗时 " + (int)(DateTime.Now - _okAt).TotalMilliseconds + " ms）"); Fire();
+                        if (!ApplyOnline("重连")) ScheduleOnlineRetry();
                     }
+
+                    TickOnlineRetry();
 
                     // 没应答就立刻复查，别空等一整轮；刚恢复应答时也尽快确认连上
                     if (!answered) sleepMs = 0;
@@ -668,20 +687,66 @@ namespace MchoseAutoSwitch
             SwitchTo(target, reason);
         }
 
-        private void ApplyOnline(string reason)
+        // 返回 true 表示已处理完（已切换 / 已是耳机 / 用户选了别的设备不抢）；
+        // false 表示需要重试（音频端点还没注册出来，或切换调用暂时没生效）。
+        private bool ApplyOnline(string reason, bool quiet = false)
         {
             _tJudge = DateTime.Now;
             string target = Prefs.OnlineId;
             if (string.IsNullOrEmpty(target)) target = Audio.FindHeadsetId();
-            if (string.IsNullOrEmpty(target)) { Log("没找到耳机的输出端点，跳过"); return; }
+            if (string.IsNullOrEmpty(target))
+            {
+                if (!quiet) Log("没找到耳机的输出端点，稍后重试");
+                return false;
+            }
             string cur = Audio.GetDefaultId();
-            if (cur == target) { Log("当前已是耳机，无需切换"); return; }
+            if (cur == target)
+            {
+                if (!quiet) Log("当前已是耳机，无需切换");
+                return true;
+            }
             bool okToTake = (cur == "") || (Prefs.OfflineId.Length > 0 && cur == Prefs.OfflineId);
-            if (!okToTake) { Log("当前默认是别的设备（" + Audio.NameOf(cur) + "），不抢"); return; }
-            SwitchTo(target, reason);
+            if (!okToTake)
+            {
+                if (!quiet) Log("当前默认是别的设备（" + Audio.NameOf(cur) + "），不抢");
+                return true;
+            }
+            return SwitchTo(target, reason, quiet);
         }
 
-        public void SwitchTo(string target, string reason)
+        private void ScheduleOnlineRetry()
+        {
+            _onlinePending = true;
+            DateTime now = DateTime.Now;
+            _onlineRetryAt = now.AddMilliseconds(OnlineRetryStepMs);
+            _onlineRetryUntil = now.AddMilliseconds(OnlineRetryMs);
+        }
+
+        private void TickOnlineRetry()
+        {
+            if (!_onlinePending) return;
+            if (Online != true) { _onlinePending = false; return; }
+            DateTime now = DateTime.Now;
+            if (now < _onlineRetryAt) return;
+            if (ApplyOnline("重连重试", true))
+            {
+                _onlinePending = false;
+                return;
+            }
+            if (now >= _onlineRetryUntil)
+            {
+                _onlinePending = false;
+                string t = Prefs.OnlineId;
+                if (string.IsNullOrEmpty(t)) t = Audio.FindHeadsetId();
+                Log(string.IsNullOrEmpty(t) ? "重试超时，仍未找到耳机的输出端点，放弃切换" : "重试超时，切换到耳机未生效，放弃");
+            }
+            else
+            {
+                _onlineRetryAt = now.AddMilliseconds(OnlineRetryStepMs);
+            }
+        }
+
+        public bool SwitchTo(string target, string reason, bool quiet = false)
         {
             DateTime t0 = DateTime.Now;
             int prep = _tJudge == DateTime.MinValue ? -1 : (int)(t0 - _tJudge).TotalMilliseconds;
@@ -690,15 +755,18 @@ namespace MchoseAutoSwitch
             Thread.Sleep(60);
             string now = Audio.GetDefaultId();
             string nm = Audio.NameOf(target);
-            Log("切换(" + reason + ") -> " + nm + " : " + res + " ; 生效=" + (now == target ? "是" : "否(" + Audio.NameOf(now) + ")") + " ; 判定→调用 " + prep + " ms, 调用 " + callMs + " ms");
+            bool ok = (now == target);
+            if (!quiet || ok)
+                Log("切换(" + reason + ") -> " + nm + " : " + res + " ; 生效=" + (ok ? "是" : "否(" + Audio.NameOf(now) + ")") + " ; 判定→调用 " + prep + " ms, 调用 " + callMs + " ms");
             LastSwitchTo = nm;
-            if (now == target)
+            if (ok)
             {
                 // 目标端点空闲时会被 Windows 挂起，切换后要重新唤醒才能出声。
                 // 播一段静音把音频引擎叫起来，能明显缩短「切完到真的听得到声音」的间隔。
                 Wake.Warm();
                 if (OnSwitched != null) OnSwitched(nm);
             }
+            return ok;
         }
     }
 

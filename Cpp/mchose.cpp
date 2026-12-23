@@ -2478,6 +2478,8 @@ static std::wstring g_battIconKey;
 static bool g_battAdded = false;
 static int g_lowNotified = 0;   // 0 未提醒 / 1 已提醒 20% / 2 已提醒 10%
 
+static void TrayBalloon(const std::wstring& title, const std::wstring& text);
+
 // 托盘图标右下角加状态小圆点：绿=在线 / 红=断开 / 橙=暂停 / 灰=检测中
 static HICON MakeTrayIcon(int state)
 {

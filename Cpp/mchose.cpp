@@ -50,7 +50,7 @@ static const COLORREF C_BTN_HOVER = RGB(0xF4, 0xF8, 0xFC);
 static const COLORREF C_BTN_DOWN = RGB(0xE9, 0xF0, 0xF6);
 static const COLORREF C_BTN_TEXT = RGB(0x33, 0x40, 0x4F);
 
-static const wchar_t* APP_VERSION = L"v1.0.16";
+static const wchar_t* APP_VERSION = L"v1.0.17";
 static const wchar_t* RELEASE_URL = L"https://github.com/yss161/MCHOSE-AutoSwitch/releases/latest";
 
 // ---------------- 全局 ----------------
@@ -2520,9 +2520,9 @@ static HICON MakeBatteryTrayIcon(const std::wstring& text, COLORREF bg)
         Graphics g(&bmp);
         g.Clear(Color(0, 0, 0, 0));
         g.SetSmoothingMode(SmoothingModeAntiAlias);
-        g.SetTextRenderingHint(TextRenderingHintAntiAlias);
+        g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
         REAL s = (REAL)sz;
-        REAL d = s * 0.30f;
+        REAL d = s * 0.44f;
         RectF rf(0, 0, s - 1, s - 1);
         GraphicsPath path;
         path.AddArc(rf.X, rf.Y, d, d, 180, 90);
@@ -2533,15 +2533,21 @@ static HICON MakeBatteryTrayIcon(const std::wstring& text, COLORREF bg)
         SolidBrush fill(Color(255, GetRValue(bg), GetGValue(bg), GetBValue(bg)));
         g.FillPath(&fill, &path);
 
-        FontFamily ff(L"Segoe UI");
-        REAL fs = text.size() >= 3 ? s * 0.36f : (text.size() == 2 ? s * 0.44f : s * 0.56f);
-        Font font(&ff, fs, FontStyleBold, UnitPixel);
+        FontFamily ffBahn(L"Bahnschrift");
+        FontFamily ffSegoe(L"Segoe UI");
+        const FontFamily* ff = (ffBahn.GetLastStatus() == Ok) ? &ffBahn : &ffSegoe;
+        REAL fs = text.size() >= 3 ? s * 0.53f : (text.size() == 2 ? s * 0.66f : s * 0.76f);
+        Font font(ff, fs, FontStyleBold, UnitPixel);
         SolidBrush tb(Color(255, 255, 255, 255));
-        StringFormat fmt;
-        fmt.SetAlignment(StringAlignmentCenter);
-        fmt.SetLineAlignment(StringAlignmentCenter);
-        RectF tr(0, -s * 0.03f, s, s);
-        g.DrawString(text.c_str(), -1, &font, tr, &fmt, &tb);
+        StringFormat* fmt = StringFormat::GenericTypographic()->Clone();
+        if (fmt)
+        {
+            fmt->SetAlignment(StringAlignmentCenter);
+            fmt->SetLineAlignment(StringAlignmentCenter);
+            fmt->SetFormatFlags(fmt->GetFormatFlags() | StringFormatFlagsNoWrap);
+            g.DrawString(text.c_str(), -1, &font, PointF(s * 0.5f, s * 0.5f - s * 0.01f), fmt, &tb);
+            delete fmt;
+        }
     }
     bmp.GetHICON(&out);
     return out;

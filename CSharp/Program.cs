@@ -16,7 +16,7 @@ namespace MchoseAutoSwitch
     // ========================= 版本信息 =========================
     internal static class AppInfo
     {
-        public const string Version = "v1.0.16";
+        public const string Version = "v1.0.17";
         public const string ReleaseUrl = "https://github.com/yss161/MCHOSE-AutoSwitch/releases/latest";
         public const string LatestApi = "https://api.github.com/repos/yss161/MCHOSE-AutoSwitch/releases/latest";
 
@@ -1089,15 +1089,19 @@ namespace MchoseAutoSwitch
                             p.CloseFigure();
                             using (SolidBrush b = new SolidBrush(bg)) g.FillPath(b, p);
                         }
-                        float em = bs * (text.Length >= 3 ? 0.40f : 0.60f);
-                        using (Font f = new Font("Segoe UI", em, FontStyle.Bold, GraphicsUnit.Pixel))
+                        float em = bs * (text.Length >= 3 ? 0.53f : (text.Length == 2 ? 0.66f : 0.76f));
+                        FontFamily family = null;
+                        try { family = new FontFamily("Bahnschrift"); }
+                        catch { family = new FontFamily("Segoe UI"); }
+                        using (family)
+                        using (Font f = new Font(family, em, FontStyle.Bold, GraphicsUnit.Pixel))
                         using (SolidBrush tb = new SolidBrush(Color.White))
-                        using (StringFormat sf = new StringFormat())
+                        using (StringFormat sf = (StringFormat)StringFormat.GenericTypographic.Clone())
                         {
                             sf.Alignment = StringAlignment.Center;
                             sf.LineAlignment = StringAlignment.Center;
                             sf.FormatFlags = StringFormatFlags.NoWrap;
-                            g.DrawString(text, f, tb, new RectangleF(0, -bs * 0.02f, bs, bs), sf);
+                            g.DrawString(text, f, tb, new PointF(bs * 0.5f, bs * 0.5f - bs * 0.01f), sf);
                         }
                     }
                     IntPtr hi = bmp.GetHicon();

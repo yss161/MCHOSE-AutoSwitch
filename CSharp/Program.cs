@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Drawing.Text;
 using System.IO;
 using System.Net;
 using System.Runtime.InteropServices;
@@ -15,7 +16,7 @@ namespace MchoseAutoSwitch
     // ========================= 版本信息 =========================
     internal static class AppInfo
     {
-        public const string Version = "v1.0.15";
+        public const string Version = "v1.0.16";
         public const string ReleaseUrl = "https://github.com/yss161/MCHOSE-AutoSwitch/releases/latest";
         public const string LatestApi = "https://api.github.com/repos/yss161/MCHOSE-AutoSwitch/releases/latest";
 
@@ -63,6 +64,10 @@ namespace MchoseAutoSwitch
         public static string OnlineId = "";
         public static int PollMs = 100;
         public static bool PauseMonitor = false;
+        // 电量是辅助功能：默认 15 分钟查一次，0 = 关闭自动查询；托盘第二图标/低电量提醒默认开启
+        public static int BatteryPollMin = 15;
+        public static bool ShowBatteryTray = true;
+        public static bool LowBatteryNotify = true;
 
         public static void Init()
         {
@@ -88,10 +93,15 @@ namespace MchoseAutoSwitch
                     else if (k == "OnlineId") OnlineId = v;
                     else if (k == "PollMs") { int n; if (int.TryParse(v, out n)) PollMs = n; }
                     else if (k == "PauseMonitor") PauseMonitor = (v == "1");
+                    else if (k == "BatteryPollMin") { int n; if (int.TryParse(v, out n)) BatteryPollMin = n; }
+                    else if (k == "ShowBatteryTray") ShowBatteryTray = (v == "1");
+                    else if (k == "LowBatteryNotify") LowBatteryNotify = (v == "1");
                 }
             }
             catch { }
             if (PollMs < 60) PollMs = 100;
+            if (BatteryPollMin < 0) BatteryPollMin = 15;
+            if (BatteryPollMin > 1440) BatteryPollMin = 1440;
         }
 
         public static void Save()
@@ -106,6 +116,9 @@ namespace MchoseAutoSwitch
                 sb.AppendLine("OnlineId=" + OnlineId);
                 sb.AppendLine("PollMs=" + PollMs);
                 sb.AppendLine("PauseMonitor=" + (PauseMonitor ? "1" : "0"));
+                sb.AppendLine("BatteryPollMin=" + BatteryPollMin);
+                sb.AppendLine("ShowBatteryTray=" + (ShowBatteryTray ? "1" : "0"));
+                sb.AppendLine("LowBatteryNotify=" + (LowBatteryNotify ? "1" : "0"));
                 File.WriteAllText(IniPath, sb.ToString(), Encoding.UTF8);
             }
             catch { }
@@ -167,6 +180,8 @@ namespace MchoseAutoSwitch
     internal static class Hid
     {
         public const string ProbeCmd = "55110200";
+        // MCHOSE V9 PRO 电量查询：只读命令 55 65 01，回复 55 65 <percent> <status>
+        public const string BatteryCmd = "556501";
 
         [StructLayout(LayoutKind.Sequential)]
         private struct DID { public int cbSize; public Guid g; public int Flags; public IntPtr Reserved; }
@@ -330,6 +345,39 @@ namespace MchoseAutoSwitch
             }
             catch (Exception ex) { return "ERR:" + ex.Message; }
             finally { Marshal.FreeHGlobal(ov); CloseHandle(ev); }
+        }
+
+        // 解析 "55 65 <percent> <status> ..."；未知/畸形报告返回 false
+        public static bool TryParseBattery(string s, out int pct, out int status)
+        {
+            pct = -1; status = -1;
+            if (string.IsNullOrEmpty(s) || s.Length < 11) return false;
+            if (!s.StartsWith("55 65 ")) return false;
+            try
+            {
+                pct = Convert.ToInt32(s.Substring(6, 2), 16);
+                status = Convert.ToInt32(s.Substring(9, 2), 16);
+            }
+            catch { return false; }
+            return pct >= 0 && pct <= 100;
+        }
+
+        // 专门等电量回复（可能前面混着探针回显或其他报告，忽略并继续等）
+        public static string ReadBattery(long hl, int waitMs)
+        {
+            DateTime deadline = DateTime.UtcNow.AddMilliseconds(waitMs);
+            string last = "TIMEOUT";
+            for (int i = 0; i < 4; i++)
+            {
+                int remain = (int)(deadline - DateTime.UtcNow).TotalMilliseconds;
+                if (remain < 0) remain = 0;
+                string r = ReadIn(hl, remain);
+                if (r.StartsWith("55 65 ")) return r;
+                if (r.StartsWith("ERR:")) return r;
+                last = r;
+                if (DateTime.UtcNow >= deadline) break;
+            }
+            return last;
         }
     }
 
@@ -530,6 +578,42 @@ namespace MchoseAutoSwitch
         public bool? ReceiverOnline = null;
         public string LastSwitchTo = "";
 
+        // ---- 电量（辅助信息，不参与在线判定/自动切换）----
+        public const int BattErrNone = 0;
+        public const int BattErrNoReply = 1;
+        public const int BattErrPaused = 2;
+        public const int BattErrOffline = 3;
+        public const int BattErrUnsupported = 4;
+        public volatile int BatteryPercent = -1;
+        public volatile int BatteryStatus = -1;
+        public volatile bool BatteryQuerying = false;
+        public volatile int BatteryError = BattErrNone;
+        private long _batteryUpdatedTicks;
+        private long _batteryReq;
+        private bool _batterySupported;
+        private int _batteryFail;
+
+        public DateTime BatteryUpdatedAt
+        {
+            get
+            {
+                long t = Interlocked.Read(ref _batteryUpdatedTicks);
+                return t <= 0 ? DateTime.MinValue : new DateTime(t);
+            }
+        }
+
+        public static string BatteryStatusName(int st)
+        {
+            if (st == 2) return "使用中";
+            if (st == 3) return "充电中";
+            if (st == 4) return "已充满";
+            if (st == 26) return "休眠";
+            return "";
+        }
+
+        public void RequestBattery() { Interlocked.Exchange(ref _batteryReq, 1); }
+        public void RefreshState() { Fire(); }
+
         private Thread _thread;
         private volatile bool _stop;
         private long _probe;
@@ -563,19 +647,65 @@ namespace MchoseAutoSwitch
 
         private long OpenProbe()
         {
+            _batterySupported = false;
             foreach (string p in Hid.Paths())
             {
                 long h = Hid.Open(p);
                 if (h <= 0) continue;
-                if (Hid.Caps(h).Contains("FF90")) return h;
+                if (Hid.Caps(h).Contains("FF90"))
+                {
+                    // 只对 V9 PRO 的 291D:385D 发电量查询，别泛化到未知型号
+                    _batterySupported = p.ToLower().Contains("pid_385d");
+                    return h;
+                }
                 Hid.Close(h);
             }
             return 0;
         }
 
+        private void UpdateBattery(int pct, int status)
+        {
+            BatteryPercent = (status == 26) ? -1 : pct;
+            BatteryStatus = status;
+            BatteryError = BattErrNone;
+            BatteryQuerying = false;
+            Interlocked.Exchange(ref _batteryUpdatedTicks, DateTime.Now.Ticks);
+            Fire();
+        }
+
+        private void QueryBattery()
+        {
+            if (_probe <= 0) return;
+            if (!_batterySupported) { BatteryError = BattErrUnsupported; BatteryQuerying = false; Fire(); return; }
+            if (Online != true) { BatteryError = BattErrOffline; BatteryQuerying = false; Fire(); return; }
+            BatteryQuerying = true;
+            BatteryError = BattErrNone;
+            Fire();
+            Hid.WriteCmd(_probe, Hid.BatteryCmd, 120);
+            string r = Hid.ReadBattery(_probe, 300);
+            int bp, bs;
+            if (Hid.TryParseBattery(r, out bp, out bs))
+            {
+                if (_batteryFail > 0) Log("电量查询已恢复");
+                _batteryFail = 0;
+                UpdateBattery(bp, bs);
+            }
+            else
+            {
+                _batteryFail++;
+                BatteryError = BattErrNoReply;
+                BatteryQuerying = false;
+                if (_batteryFail == 1) Log("电量查询无应答（可能固件不支持或耳机休眠）");
+                Fire();
+            }
+        }
+
         private void Loop()
         {
             int ok = 0, fail = 0, beat = 0;
+            long lastBattTry = 0;
+            int lastBattMin = -1;
+            bool forceBatt = false;
             Log("监控线程启动");
             while (!_stop)
             {
@@ -584,7 +714,17 @@ namespace MchoseAutoSwitch
                 int sleepMs = Prefs.PollMs;
                 try
                 {
-                    if (Prefs.PauseMonitor) { Thread.Sleep(300); continue; }
+                    if (Prefs.PauseMonitor)
+                    {
+                        if (Interlocked.Exchange(ref _batteryReq, 0) != 0)
+                        {
+                            BatteryQuerying = false;
+                            BatteryError = BattErrPaused;
+                            Fire();
+                        }
+                        Thread.Sleep(300);
+                        continue;
+                    }
 
                     if (_probe <= 0)
                     {
@@ -619,7 +759,24 @@ namespace MchoseAutoSwitch
                     wasOnline = Online == true;
                     int readTo = (fail > 0) ? 100 : 50;
                     Hid.WriteCmd(_probe, Hid.ProbeCmd, 120);
-                    string r = Hid.ReadIn(_probe, readTo);
+                    string r = "TIMEOUT";
+                    DateTime rdl = DateTime.UtcNow.AddMilliseconds(readTo);
+                    // 探针读的时候可能混入耳机的 55 65 电量推送：解析掉继续等 55 11，不能当探针应答
+                    for (int ri = 0; ri < 3; ri++)
+                    {
+                        int rem = (int)(rdl - DateTime.UtcNow).TotalMilliseconds;
+                        if (rem < 0) rem = 0;
+                        r = Hid.ReadIn(_probe, rem);
+                        if (r.StartsWith("55 11")) break;
+                        int sp, ss;
+                        if (_batterySupported && Hid.TryParseBattery(r, out sp, out ss))
+                        {
+                            UpdateBattery(sp, ss);
+                            rdl = DateTime.UtcNow.AddMilliseconds(Math.Max(30, readTo));
+                            continue;
+                        }
+                        break;
+                    }
                     answered = r.StartsWith("55 11");
 
                     if (answered) { if (ok == 0) _okAt = DateTime.Now; ok++; fail = 0; _lastOkAt = DateTime.Now; }
@@ -628,6 +785,7 @@ namespace MchoseAutoSwitch
                     if (r.StartsWith("ERR:"))
                     {
                         Hid.Close(_probe); _probe = 0;
+                        _batterySupported = false;
                         Log("通道异常(" + r + ")，将重开");
                     }
 
@@ -635,7 +793,7 @@ namespace MchoseAutoSwitch
                     {
                         if (ok >= Debounce)
                         {
-                            Online = true; Log("初始状态：耳机已连接"); Fire();
+                            Online = true; forceBatt = true; Log("初始状态：耳机已连接"); Fire();
                             if (!ApplyOnline("启动时已连接")) ScheduleOnlineRetry();
                         }
                         else if (fail >= Debounce)
@@ -649,16 +807,51 @@ namespace MchoseAutoSwitch
                         int judge = (int)(DateTime.Now - _failAt).TotalMilliseconds;
                         int sinceOk = _lastOkAt == DateTime.MinValue ? -1 : (int)(DateTime.Now - _lastOkAt).TotalMilliseconds;
                         Online = false; _onlinePending = false;
+                        BatteryQuerying = false;
                         Log("检测到耳机断开（判定 " + judge + " ms，距最后一次应答 " + sinceOk + " ms）");
                         Fire(); ApplyOffline("断连");
                     }
                     else if (Online == false && ok >= Debounce)
                     {
-                        Online = true; Log("检测到耳机已连上（判定耗时 " + (int)(DateTime.Now - _okAt).TotalMilliseconds + " ms）"); Fire();
+                        Online = true; forceBatt = true; Log("检测到耳机已连上（判定耗时 " + (int)(DateTime.Now - _okAt).TotalMilliseconds + " ms）"); Fire();
                         if (!ApplyOnline("重连")) ScheduleOnlineRetry();
                     }
 
                     TickOnlineRetry();
+
+                    // ---- 电量轮询（串行复用探针句柄；失败/超时绝不影响断连判定）----
+                    int battMin = Prefs.BatteryPollMin;
+                    if (battMin != lastBattMin) { lastBattMin = battMin; lastBattTry = 0; }
+                    bool manualBatt = Interlocked.Exchange(ref _batteryReq, 0) != 0;
+                    if (manualBatt)
+                    {
+                        if (_probe <= 0) { BatteryQuerying = false; BatteryError = BattErrNoReply; Fire(); }
+                        else if (!_batterySupported) { BatteryQuerying = false; BatteryError = BattErrUnsupported; Fire(); }
+                        else if (Online != true) { BatteryQuerying = false; BatteryError = BattErrOffline; Fire(); }
+                        else
+                        {
+                            lastBattTry = DateTime.UtcNow.Ticks;
+                            forceBatt = false;
+                            QueryBattery();
+                        }
+                    }
+                    else if (battMin > 0 && Online == true && _probe > 0)
+                    {
+                        bool due = forceBatt || lastBattTry == 0 ||
+                            (DateTime.UtcNow.Ticks - lastBattTry >= TimeSpan.FromMinutes(battMin).Ticks);
+                        if (due)
+                        {
+                            forceBatt = false;
+                            lastBattTry = DateTime.UtcNow.Ticks;
+                            if (!_batterySupported)
+                            {
+                                BatteryQuerying = false;
+                                BatteryError = BattErrUnsupported;
+                                Fire();
+                            }
+                            else QueryBattery();
+                        }
+                    }
 
                     // 没应答就立刻复查，别空等一整轮；刚恢复应答时也尽快确认连上
                     if (!answered) sleepMs = 0;
@@ -853,19 +1046,94 @@ namespace MchoseAutoSwitch
         }
     }
 
+    // 第二个托盘图标：圆角方块里画电量数字/--/?，参考 mchose-v9-pro-battery-tray 的思路
+    internal static class BatteryTrayIcon
+    {
+        [DllImport("user32.dll")]
+        private static extern bool DestroyIcon(IntPtr hIcon);
+
+        public static Icon Create(int percent, bool dongleMissing, int side)
+        {
+            int s = side > 0 ? side : 16;
+            string text = dongleMissing ? "?" : (percent >= 0 ? percent.ToString() : "--");
+            Color bg;
+            if (percent >= 0)
+            {
+                if (percent <= 20) bg = Color.FromArgb(0xD1, 0x34, 0x38);
+                else if (percent <= 40) bg = Color.FromArgb(0xC9, 0x7A, 0x16);
+                else bg = Color.FromArgb(0x10, 0x80, 0x5A);
+            }
+            else bg = Color.FromArgb(0x6E, 0x77, 0x85);
+
+            try
+            {
+                using (Bitmap bmp = new Bitmap(s, s, System.Drawing.Imaging.PixelFormat.Format32bppArgb))
+                {
+                    using (Graphics g = Graphics.FromImage(bmp))
+                    {
+                        g.Clear(Color.Transparent);
+                        g.SmoothingMode = SmoothingMode.AntiAlias;
+                        g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+                        float bs = s;
+                        float rad = Math.Max(2f, bs * 0.22f);
+                        using (GraphicsPath p = new GraphicsPath())
+                        {
+                            float d = rad * 2f;
+                            RectangleF rf = new RectangleF(0.5f, 0.5f, bs - 1f, bs - 1f);
+                            if (d > rf.Width) d = rf.Width;
+                            if (d > rf.Height) d = rf.Height;
+                            p.AddArc(rf.X, rf.Y, d, d, 180, 90);
+                            p.AddArc(rf.X + rf.Width - d, rf.Y, d, d, 270, 90);
+                            p.AddArc(rf.X + rf.Width - d, rf.Y + rf.Height - d, d, d, 0, 90);
+                            p.AddArc(rf.X, rf.Y + rf.Height - d, d, d, 90, 90);
+                            p.CloseFigure();
+                            using (SolidBrush b = new SolidBrush(bg)) g.FillPath(b, p);
+                        }
+                        float em = bs * (text.Length >= 3 ? 0.40f : 0.60f);
+                        using (Font f = new Font("Segoe UI", em, FontStyle.Bold, GraphicsUnit.Pixel))
+                        using (SolidBrush tb = new SolidBrush(Color.White))
+                        using (StringFormat sf = new StringFormat())
+                        {
+                            sf.Alignment = StringAlignment.Center;
+                            sf.LineAlignment = StringAlignment.Center;
+                            sf.FormatFlags = StringFormatFlags.NoWrap;
+                            g.DrawString(text, f, tb, new RectangleF(0, -bs * 0.02f, bs, bs), sf);
+                        }
+                    }
+                    IntPtr hi = bmp.GetHicon();
+                    try
+                    {
+                        using (Icon tmp = Icon.FromHandle(hi)) return (Icon)tmp.Clone();
+                    }
+                    finally { DestroyIcon(hi); }
+                }
+            }
+            catch { return null; }
+        }
+    }
+
     // ========================= 托盘 =========================
     internal class TrayApp : ApplicationContext
     {
         private readonly NotifyIcon _ni;
+        private readonly NotifyIcon _niBattery;
         private readonly Engine _engine;
+        private readonly ContextMenuStrip _menu;
         private MainForm _form;
         private System.Windows.Forms.Timer _showTimer;   // 必须用字段持有，局部变量在 Release 下可能被 GC 掉导致轮询停止
         private readonly ToolStripMenuItem _miPause;
         private readonly ToolStripMenuItem _miAutoStart;
+        private readonly ToolStripMenuItem _miBatteryStatus;
+        private readonly ToolStripMenuItem _miBatteryNow;
+        private readonly ToolStripMenuItem _miBatteryTray;
+        private readonly ToolStripMenuItem _miLowBattery;
         private Icon _baseIcon;
         private Icon _curIcon;
         private IntPtr _curIconHandle = IntPtr.Zero;
         private int _iconState = -1;
+        private Icon _battIcon;
+        private string _battIconKey = "";
+        private bool _warned20, _warned10;
 
         [DllImport("user32.dll")]
         private static extern bool DestroyIcon(IntPtr hIcon);
@@ -877,8 +1145,15 @@ namespace MchoseAutoSwitch
         {
             _engine = new Engine();
 
-            ContextMenuStrip menu = new ContextMenuStrip();
+            _menu = new ContextMenuStrip();
+            ContextMenuStrip menu = _menu;
             menu.Font = new Font("Microsoft YaHei UI", 9f);
+            menu.Opening += delegate { SyncTrayMenu(); };
+
+            _miBatteryStatus = new ToolStripMenuItem("V9 PRO 电量：--");
+            _miBatteryStatus.Enabled = false;
+            menu.Items.Add(_miBatteryStatus);
+            menu.Items.Add(new ToolStripSeparator());
 
             ToolStripMenuItem miOpen = new ToolStripMenuItem("打开主界面");
             miOpen.Font = new Font("Microsoft YaHei UI", 9f, FontStyle.Bold);
@@ -909,6 +1184,34 @@ namespace MchoseAutoSwitch
             menu.Items.Add(_miAutoStart);
 
             menu.Items.Add(new ToolStripSeparator());
+            _miBatteryNow = new ToolStripMenuItem("立即获取电量");
+            _miBatteryNow.Click += delegate { _engine.RequestBattery(); };
+            menu.Items.Add(_miBatteryNow);
+
+            _miBatteryTray = new ToolStripMenuItem("托盘显示电量图标");
+            _miBatteryTray.Click += delegate
+            {
+                Prefs.ShowBatteryTray = !Prefs.ShowBatteryTray;
+                Prefs.Save();
+                _miBatteryTray.Checked = Prefs.ShowBatteryTray;
+                Prefs.Log("托盘电量图标 = " + (Prefs.ShowBatteryTray ? "开" : "关"));
+                SyncFormToggles();
+                UpdateTip();
+            };
+            menu.Items.Add(_miBatteryTray);
+
+            _miLowBattery = new ToolStripMenuItem("低电量提醒（20%/10%）");
+            _miLowBattery.Click += delegate
+            {
+                Prefs.LowBatteryNotify = !Prefs.LowBatteryNotify;
+                Prefs.Save();
+                _miLowBattery.Checked = Prefs.LowBatteryNotify;
+                Prefs.Log("低电量提醒 = " + (Prefs.LowBatteryNotify ? "开" : "关"));
+                SyncFormToggles();
+            };
+            menu.Items.Add(_miLowBattery);
+
+            menu.Items.Add(new ToolStripSeparator());
             ToolStripMenuItem miUpdate = new ToolStripMenuItem("检查更新");
             miUpdate.Click += delegate { CheckUpdate(); };
             menu.Items.Add(miUpdate);
@@ -923,8 +1226,10 @@ namespace MchoseAutoSwitch
                 try
                 {
                     _ni.Icon = null;
+                    if (_niBattery != null) { _niBattery.Visible = false; _niBattery.Dispose(); }
                     if (_curIcon != null) { _curIcon.Dispose(); _curIcon = null; }
                     if (_curIconHandle != IntPtr.Zero) { DestroyIcon(_curIconHandle); _curIconHandle = IntPtr.Zero; }
+                    if (_battIcon != null) { _battIcon.Dispose(); _battIcon = null; }
                 }
                 catch { }
                 ExitThread();
@@ -941,8 +1246,14 @@ namespace MchoseAutoSwitch
             _ni.ContextMenuStrip = menu;
             _ni.DoubleClick += delegate { ShowForm(); };
 
+            _niBattery = new NotifyIcon();
+            _niBattery.ContextMenuStrip = menu;
+            _niBattery.DoubleClick += delegate { ShowForm(); };
+
             _miPause.Checked = Prefs.PauseMonitor;
             _miAutoStart.Checked = Prefs.GetAutoStart();
+            _miBatteryTray.Checked = Prefs.ShowBatteryTray;
+            _miLowBattery.Checked = Prefs.LowBatteryNotify;
 
             _engine.OnState += delegate { UpdateTipSafe(); };
             _engine.OnSwitched += delegate (string name)
@@ -978,12 +1289,129 @@ namespace MchoseAutoSwitch
             if (Prefs.PauseMonitor) { s = "MCHOSE 自动切换 · 已暂停"; state = 2; }
             else if (_engine.ReceiverOnline == false) { s = "MCHOSE 接收器：未检测到"; state = 3; }
             else if (_engine.ReceiverOnline == null) { s = "MCHOSE 接收器：检测中"; state = 3; }
-            else if (_engine.Online == true) { s = "MCHOSE 耳机：已连接"; state = 0; }
+            else if (_engine.Online == true)
+            {
+                s = "MCHOSE 耳机：已连接";
+                if (_engine.BatteryPercent >= 0 && _engine.BatteryStatus != 26) s += " · " + _engine.BatteryPercent + "%";
+                state = 0;
+            }
             else if (_engine.Online == false) { s = "MCHOSE 耳机：已断开"; state = 1; }
             else { s = "MCHOSE 耳机：检测中"; state = 3; }
             if (s.Length > 60) s = s.Substring(0, 60);
             try { _ni.Text = s; } catch { }
             ApplyTrayIcon(state);
+            UpdateBatteryTray();
+            MaybeLowBatteryNotify();
+            SyncTrayMenu();
+        }
+
+        private void SyncFormToggles()
+        {
+            try { if (_form != null && !_form.IsDisposed) _form.SyncBatteryToggles(); } catch { }
+        }
+
+        private void SyncTrayMenu()
+        {
+            try
+            {
+                _miPause.Checked = Prefs.PauseMonitor;
+                _miBatteryTray.Checked = Prefs.ShowBatteryTray;
+                _miLowBattery.Checked = Prefs.LowBatteryNotify;
+                _miBatteryStatus.Text = "V9 PRO 电量：" + BatteryShortText();
+            }
+            catch { }
+        }
+
+        private string BatteryShortText()
+        {
+            if (Prefs.PauseMonitor) return "监控已暂停";
+            if (_engine.ReceiverOnline == false) return "接收器未连接";
+            if (_engine.Online != true) return "耳机未连接";
+            int pct = _engine.BatteryPercent;
+            int st = _engine.BatteryStatus;
+            if (pct >= 0 && st != 26)
+            {
+                string sn = Engine.BatteryStatusName(st);
+                return pct + "%" + (sn.Length > 0 ? " · " + sn : "");
+            }
+            if (_engine.BatteryQuerying) return "获取中…";
+            if (st == 26) return "休眠";
+            if (_engine.BatteryError == Engine.BattErrUnsupported) return "接收器不支持";
+            if (_engine.BatteryError == Engine.BattErrNoReply) return "无应答";
+            return "暂无";
+        }
+
+        private void UpdateBatteryTray()
+        {
+            try
+            {
+                bool show = Prefs.ShowBatteryTray;
+                if (_niBattery.Visible != show) _niBattery.Visible = show;
+                if (!show) return;
+
+                int pct = -1;
+                bool dongleMissing = false;
+                string tip;
+                if (_engine.ReceiverOnline == false) { dongleMissing = true; tip = "MCHOSE 电量：接收器未连接"; }
+                else if (Prefs.PauseMonitor) tip = "MCHOSE 电量：监控已暂停";
+                else if (_engine.Online != true) tip = "MCHOSE 电量：耳机未连接";
+                else if (_engine.BatteryPercent >= 0 && _engine.BatteryStatus != 26)
+                {
+                    pct = _engine.BatteryPercent;
+                    string sn = Engine.BatteryStatusName(_engine.BatteryStatus);
+                    tip = "MCHOSE 电量：" + pct + "%" + (sn.Length > 0 ? " · " + sn : "");
+                }
+                else if (_engine.BatteryQuerying) tip = "MCHOSE 电量：获取中…";
+                else tip = "MCHOSE 电量：暂无电量信息";
+
+                Size sz = SystemInformation.SmallIconSize;
+                string key = pct + "|" + (dongleMissing ? "1" : "0") + "|" + sz.Width + "x" + sz.Height;
+                if (key != _battIconKey || _battIcon == null)
+                {
+                    Icon ni = BatteryTrayIcon.Create(pct, dongleMissing, Math.Min(sz.Width, sz.Height));
+                    if (ni != null)
+                    {
+                        Icon old = _battIcon;
+                        _battIcon = ni;
+                        _battIconKey = key;
+                        _niBattery.Icon = ni;
+                        if (old != null) old.Dispose();
+                    }
+                }
+                if (tip.Length > 60) tip = tip.Substring(0, 60);
+                _niBattery.Text = tip;
+            }
+            catch { }
+        }
+
+        private void MaybeLowBatteryNotify()
+        {
+            try
+            {
+                if (!Prefs.LowBatteryNotify || Prefs.PauseMonitor || _engine.Online != true) return;
+                int pct = _engine.BatteryPercent;
+                int st = _engine.BatteryStatus;
+                if (pct < 0 || st == 26) return;
+                if (st == 3 || st == 4) { _warned20 = false; _warned10 = false; return; }
+                if (pct >= 25) { _warned20 = false; _warned10 = false; return; }
+                if (pct <= 10)
+                {
+                    if (!_warned10)
+                    {
+                        _warned10 = true; _warned20 = true;
+                        if (_ni.Visible) _ni.ShowBalloonTip(2500, "耳机电量很低", "当前电量约 " + pct + "%，请尽快充电。", ToolTipIcon.Warning);
+                    }
+                }
+                else if (pct <= 20)
+                {
+                    if (!_warned20)
+                    {
+                        _warned20 = true;
+                        if (_ni.Visible) _ni.ShowBalloonTip(2000, "耳机电量偏低", "当前电量约 " + pct + "%。", ToolTipIcon.Info);
+                    }
+                }
+            }
+            catch { }
         }
 
         // 托盘图标右下角加状态小圆点：绿=在线 / 红=断开 / 橙=暂停 / 灰=检测中
@@ -1236,11 +1664,60 @@ namespace MchoseAutoSwitch
         // 共享互斥量必须用静态字段一直持有，否则被 GC 终结就等于放弃防呆
         private static Mutex _mutexCommon;
 
+        [DllImport("kernel32.dll")]
+        private static extern bool AttachConsole(int processId);
+
+        private static void Diag(string msg)
+        {
+            Prefs.Log(msg);
+            try { Console.WriteLine(msg); } catch { }
+        }
+
+        // --probe-battery：只读探测一次 V9 PRO 电量，不启动监控、不改任何配置
+        private static int RunProbeBattery()
+        {
+            Prefs.Init();
+            try { AttachConsole(-1); } catch { }
+            try { Console.OutputEncoding = Encoding.UTF8; } catch { }
+            Diag("[诊断] 电量探测开始（如果主程序正在运行，请先退出，避免抢同一个 HID 集合）");
+            bool found = false;
+            foreach (string p in Hid.Paths())
+            {
+                if (!p.ToLower().Contains("pid_385d")) continue;
+                long h = Hid.Open(p);
+                if (h <= 0) continue;
+                if (!Hid.Caps(h).Contains("FF90")) { Hid.Close(h); continue; }
+                found = true;
+                Diag("[诊断] 找到 MCHOSE V9 PRO 接收器: " + p);
+                bool wrote = Hid.WriteCmd(h, Hid.BatteryCmd, 300);
+                string raw = Hid.ReadBattery(h, 800);
+                int pct, st;
+                bool ok = Hid.TryParseBattery(raw, out pct, out st);
+                Diag("[诊断] 发送 55 65 01，写入=" + (wrote ? "成功" : "失败") + "，原始回复=" + raw);
+                if (ok)
+                {
+                    string sn = Engine.BatteryStatusName(st);
+                    Diag("[诊断] 电量=" + pct + "%，状态字节=0x" + st.ToString("X2")
+                        + (sn.Length > 0 ? "（" + sn + "）" : ""));
+                }
+                else Diag("[诊断] 未收到有效电量回复（可能固件不支持、耳机休眠，或 MCHOSE HUB 占用）");
+                Hid.Close(h);
+                return ok ? 0 : 3;
+            }
+            if (!found) Diag("[诊断] 未找到 V9 PRO 接收器（USB\\VID_291D&PID_385D，UsagePage 0xFF90）");
+            return 2;
+        }
+
         [STAThread]
         private static void Main(string[] args)
         {
             // 必须先声明 DPI 感知，再创建任何窗口，否则 150% 缩放下整窗会被位图拉伸、字体发虚
             Dpi.Init();
+
+            if (args != null && args.Length > 0 && args[0] == "--probe-battery")
+            {
+                Environment.Exit(RunProbeBattery());
+            }
 
             // 命令行自检：--test-switch 立即切到配置的目标设备后退出
             if (args != null && args.Length > 0 && args[0] == "--test-switch")

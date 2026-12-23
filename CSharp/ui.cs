@@ -1041,20 +1041,26 @@ namespace MchoseAutoSwitch
         private Label _lblReceiver;
         private Label _lblCurrent;
         private Label _lblMonitor;
+        private Label _lblBattery;
+        private Label _lblBatteryUpdated;
         private Label _lblTarget;
         private ComboBox _cmbOffline;
         private ComboBox _cmbOnline;
         private CheckBox _chkAutoStart;
         private CheckBox _chkPause;
+        private CheckBox _chkTrayBattery;
+        private CheckBox _chkLowBattery;
         private Stepper _numPoll;
+        private Stepper _numBattery;
         private TextBox _txtLog;
         private CardPanel _cardConflict;
         private Label _lblConflictTitle;
         private Label _lblConflictBody;
         private System.Windows.Forms.Timer _guardTimer;
-        private PillButton _btnSave, _btnTest, _btnRefresh, _btnLogDir;
+        private PillButton _btnSave, _btnTest, _btnRefresh, _btnLogDir, _btnBattery, _btnCopyLog;
         private SmoothDropPopup _drop;
         private ComboHook _hookOffline, _hookOnline;
+        private bool _syncingToggles;
 
         // 字体只建一次并复用：每开一次界面 new 十几个 Font 会不断累积 GDI 句柄
         private static Font F(float size) { return FontCache.Get("Microsoft YaHei UI", size, FontStyle.Regular); }
@@ -1097,7 +1103,7 @@ namespace MchoseAutoSwitch
             StartPosition = FormStartPosition.CenterScreen;
             Font = F(9f);
             BackColor = BgColor;
-            ClientSize = new Size(Dpi.S(520), Dpi.S(630));
+            ClientSize = new Size(Dpi.S(520), Dpi.S(660));
 
             DoubleBuffered = true;
 
@@ -1106,7 +1112,7 @@ namespace MchoseAutoSwitch
 
             // ---------- 状态卡片 ----------
             CardPanel card = new CardPanel();
-            B(card, 16, 16, 488, 96);
+            B(card, 16, 16, 488, 128);
             Controls.Add(card);
 
             Label capStatus = Caption("运行状态");
@@ -1149,9 +1155,28 @@ namespace MchoseAutoSwitch
             B(_lblMonitor, 18, 78, 450, 16);
             card.Controls.Add(_lblMonitor);
 
+            _lblBattery = new Label();
+            _lblBattery.Font = F(10f, FontStyle.Bold);
+            _lblBattery.ForeColor = TextMuted;
+            _lblBattery.BackColor = Color.Transparent;
+            _lblBattery.AutoEllipsis = true;
+            _lblBattery.Text = "电量：检测中…";
+            B(_lblBattery, 18, 100, 296, 22);
+            card.Controls.Add(_lblBattery);
+
+            _lblBatteryUpdated = new Label();
+            _lblBatteryUpdated.Font = F(8.5f);
+            _lblBatteryUpdated.ForeColor = TextMuted;
+            _lblBatteryUpdated.BackColor = Color.Transparent;
+            _lblBatteryUpdated.TextAlign = ContentAlignment.MiddleRight;
+            _lblBatteryUpdated.AutoEllipsis = true;
+            _lblBatteryUpdated.Text = "尚未获取";
+            B(_lblBatteryUpdated, 312, 103, 156, 18);
+            card.Controls.Add(_lblBatteryUpdated);
+
             // ---------- 切换规则 ----------
             CardPanel card2 = new CardPanel();
-            B(card2, 16, 122, 488, 176);
+            B(card2, 16, 154, 488, 176);
             Controls.Add(card2);
 
             Label capRule = Caption("切换规则");
@@ -1198,7 +1223,7 @@ namespace MchoseAutoSwitch
 
             // ---------- 启动与运行 ----------
             CardPanel card3 = new CardPanel();
-            B(card3, 16, 310, 488, 96);
+            B(card3, 16, 340, 488, 156);
             Controls.Add(card3);
 
             Label capRun = Caption("启动与运行");
@@ -1251,16 +1276,74 @@ namespace MchoseAutoSwitch
             B(l4, 322, 66, 40, 18);
             card3.Controls.Add(l4);
 
+            Label l5 = Body("电量间隔", 9f, TextSub);
+            B(l5, 18, 98, 58, 18);
+            card3.Controls.Add(l5);
+
+            _numBattery = new Stepper();
+            _numBattery.Minimum = 0;
+            _numBattery.Maximum = 1440;
+            _numBattery.Step = 1;
+            _numBattery.Value = Math.Max(0, Math.Min(1440, Prefs.BatteryPollMin));
+            B(_numBattery, 78, 94, 76, 26);
+            card3.Controls.Add(_numBattery);
+
+            Label l6 = Body("分钟（0=关闭）", 8.5f, TextMuted);
+            B(l6, 160, 98, 110, 18);
+            card3.Controls.Add(l6);
+
+            _btnBattery = new PillButton(false);
+            _btnBattery.Text = "立即获取";
+            B(_btnBattery, 370, 92, 100, 28);
+            _btnBattery.Click += delegate { _engine.RequestBattery(); UpdateLabels(); };
+            card3.Controls.Add(_btnBattery);
+
+            _syncingToggles = true;
+            _chkTrayBattery = new CheckBox();
+            _chkTrayBattery.Text = "托盘显示电量图标";
+            _chkTrayBattery.Font = F(9f);
+            _chkTrayBattery.ForeColor = TextMain;
+            _chkTrayBattery.BackColor = Color.Transparent;
+            _chkTrayBattery.Checked = Prefs.ShowBatteryTray;
+            _chkTrayBattery.CheckedChanged += delegate
+            {
+                if (_syncingToggles) return;
+                Prefs.ShowBatteryTray = _chkTrayBattery.Checked;
+                Prefs.Save();
+                Prefs.Log("托盘电量图标 = " + (Prefs.ShowBatteryTray ? "开" : "关"));
+                _engine.RefreshState();
+            };
+            B(_chkTrayBattery, 18, 126, 180, 22);
+            card3.Controls.Add(_chkTrayBattery);
+
+            _chkLowBattery = new CheckBox();
+            _chkLowBattery.Text = "低电量提醒（20%/10%）";
+            _chkLowBattery.Font = F(9f);
+            _chkLowBattery.ForeColor = TextMain;
+            _chkLowBattery.BackColor = Color.Transparent;
+            _chkLowBattery.Checked = Prefs.LowBatteryNotify;
+            _chkLowBattery.CheckedChanged += delegate
+            {
+                if (_syncingToggles) return;
+                Prefs.LowBatteryNotify = _chkLowBattery.Checked;
+                Prefs.Save();
+                Prefs.Log("低电量提醒 = " + (Prefs.LowBatteryNotify ? "开" : "关"));
+                _engine.RefreshState();
+            };
+            B(_chkLowBattery, 206, 126, 260, 22);
+            card3.Controls.Add(_chkLowBattery);
+            _syncingToggles = false;
+
             // ---------- 按钮 ----------
             _btnSave = new PillButton(true);
             _btnSave.Text = "保存并应用";
-            B(_btnSave, 16, 418, 160, 38);
+            B(_btnSave, 16, 506, 126, 38);
             _btnSave.Click += delegate { SaveSettings(); };
             Controls.Add(_btnSave);
 
             _btnTest = new PillButton(false);
             _btnTest.Text = "立即切到所选设备";
-            B(_btnTest, 184, 418, 158, 38);
+            B(_btnTest, 150, 506, 158, 38);
             _btnTest.Click += delegate
             {
                 Endpoint ep = _cmbOffline.SelectedItem as Endpoint;
@@ -1270,9 +1353,23 @@ namespace MchoseAutoSwitch
             };
             Controls.Add(_btnTest);
 
+            _btnCopyLog = new PillButton(false);
+            _btnCopyLog.Text = "复制日志";
+            B(_btnCopyLog, 316, 506, 86, 38);
+            _btnCopyLog.Click += delegate
+            {
+                try
+                {
+                    if (_txtLog.TextLength > 0) Clipboard.SetText(_txtLog.Text);
+                    Prefs.Log("日志已复制到剪贴板");
+                }
+                catch (Exception ex) { Prefs.Log("复制日志失败: " + ex.Message); }
+            };
+            Controls.Add(_btnCopyLog);
+
             _btnLogDir = new PillButton(false);
             _btnLogDir.Text = "打开数据目录";
-            B(_btnLogDir, 350, 418, 154, 38);
+            B(_btnLogDir, 410, 506, 94, 38);
             _btnLogDir.Click += delegate
             {
                 try { System.Diagnostics.Process.Start("explorer.exe", "\"" + Prefs.Dir + "\""); } catch { }
@@ -1289,7 +1386,7 @@ namespace MchoseAutoSwitch
             _txtLog.ForeColor = Color.FromArgb(0x4A, 0x55, 0x63);
             _txtLog.Font = FontCache.Get("Consolas", 8.5f, FontStyle.Regular);
             _txtLog.WordWrap = false;
-            B(_txtLog, 16, 472, 488, 142);
+            B(_txtLog, 16, 554, 488, 90);
             Controls.Add(_txtLog);
 
             _engine.OnLog += OnEngineLog;
@@ -1305,7 +1402,7 @@ namespace MchoseAutoSwitch
             _cardConflict = new CardPanel();
             _cardConflict.FillColor = Color.FromArgb(0xFD, 0xEC, 0xEA);
             _cardConflict.BorderColor = Color.FromArgb(0xE8, 0xA0, 0x97);
-            B(_cardConflict, 16, 16, 488, 96);
+            B(_cardConflict, 16, 16, 488, 128);
             _cardConflict.Visible = false;
             Controls.Add(_cardConflict);
 
@@ -1557,6 +1654,68 @@ namespace MchoseAutoSwitch
             _lblMonitor.Text = Prefs.PauseMonitor ? "监控：已暂停"
                 : ("监控：运行中 · 每 " + Prefs.PollMs + " ms 检测一次");
             _lblTarget.Text = "监控目标：" + TargetText();
+            UpdateBatteryLabel();
+        }
+
+        private void UpdateBatteryLabel()
+        {
+            if (_lblBattery == null || _lblBatteryUpdated == null) return;
+            string txt;
+            Color col = TextMuted;
+            if (Prefs.PauseMonitor) txt = "电量：--（监控已暂停）";
+            else if (_engine.ReceiverOnline == false) txt = "电量：--（接收器未连接）";
+            else if (_engine.ReceiverOnline == null) txt = "电量：检测中…";
+            else if (_engine.Online == false) txt = "电量：--（耳机未连接）";
+            else if (_engine.Online == null) txt = "电量：检测中…";
+            else if (_engine.BatteryQuerying) txt = "电量：获取中…";
+            else if (_engine.BatteryError == Engine.BattErrUnsupported) txt = "电量：--（接收器不支持）";
+            else if (_engine.BatteryStatus == 26) txt = "电量：休眠";
+            else if (_engine.BatteryPercent >= 0)
+            {
+                int pct = _engine.BatteryPercent;
+                int st = _engine.BatteryStatus;
+                string sn = Engine.BatteryStatusName(st);
+                txt = "电量：" + pct + "%" + (sn.Length > 0 ? " · " + sn : "");
+                if (st == 3 || st == 4) col = Color.FromArgb(0x2E, 0x94, 0x8C);
+                else if (pct <= 20) col = Color.FromArgb(0xD6, 0x58, 0x58);
+                else if (pct <= 40) col = Color.FromArgb(0xC9, 0x7A, 0x16);
+                else col = Color.FromArgb(0x10, 0x98, 0x6A);
+                if (_engine.BatteryError == Engine.BattErrNoReply)
+                {
+                    txt += "（无应答）";
+                    col = TextMuted;
+                }
+            }
+            else if (_engine.BatteryError == Engine.BattErrNoReply) txt = "电量：--（无应答）";
+            else txt = "电量：--";
+
+            DateTime ut = _engine.BatteryUpdatedAt;
+            bool stale = false;
+            if (ut != DateTime.MinValue && Prefs.BatteryPollMin > 0 && _engine.BatteryPercent >= 0)
+            {
+                int staleMin = Math.Max(Prefs.BatteryPollMin * 2, 30);
+                if ((DateTime.Now - ut).TotalMinutes > staleMin) stale = true;
+            }
+            if (stale) col = TextMuted;
+            _lblBattery.Text = txt;
+            _lblBattery.ForeColor = col;
+
+            if (_engine.BatteryQuerying) _lblBatteryUpdated.Text = "获取中…";
+            else if (ut == DateTime.MinValue) _lblBatteryUpdated.Text = "尚未获取";
+            else _lblBatteryUpdated.Text = (stale ? "上次 " : "更新 ") + ut.ToString("HH:mm:ss");
+            _lblBatteryUpdated.ForeColor = TextMuted;
+        }
+
+        public void SyncBatteryToggles()
+        {
+            if (_chkTrayBattery == null || _chkLowBattery == null) return;
+            _syncingToggles = true;
+            try
+            {
+                _chkTrayBattery.Checked = Prefs.ShowBatteryTray;
+                _chkLowBattery.Checked = Prefs.LowBatteryNotify;
+            }
+            finally { _syncingToggles = false; }
         }
 
         // 监控目标：手动指定的重连端点优先，否则显示自动识别到的 MCHOSE 耳机端点
@@ -1579,7 +1738,7 @@ namespace MchoseAutoSwitch
         private void ApplyDpiLayout()
         {
             ApplyDpiTo(this);
-            ClientSize = new Size(Dpi.S(520), Dpi.S(630));
+            ClientSize = new Size(Dpi.S(520), Dpi.S(660));
             Invalidate(true);
         }
 
@@ -1671,11 +1830,17 @@ namespace MchoseAutoSwitch
             Prefs.OnlineId = (on == null) ? "" : on.Id;
             _numPoll.CommitEdit();
             Prefs.PollMs = _numPoll.Value;
+            _numBattery.CommitEdit();
+            Prefs.BatteryPollMin = Math.Max(0, Math.Min(1440, _numBattery.Value));
+            Prefs.ShowBatteryTray = _chkTrayBattery.Checked;
+            Prefs.LowBatteryNotify = _chkLowBattery.Checked;
             Prefs.PauseMonitor = _chkPause.Checked;
             Prefs.Save();
 
             Prefs.Log("设置已保存：断连→" + off.Name + "；重连→"
-                + ((on == null || on.Id == "") ? "自动(MCHOSE)" : on.Name) + "；间隔=" + Prefs.PollMs + "ms");
+                + ((on == null || on.Id == "") ? "自动(MCHOSE)" : on.Name) + "；间隔=" + Prefs.PollMs
+                + "ms；电量间隔=" + (Prefs.BatteryPollMin == 0 ? "关闭自动" : Prefs.BatteryPollMin + "分钟"));
+            _engine.RefreshState();
             UpdateLabels();
             MessageBox.Show(this, "已保存并立即生效。", "MCHOSE 自动切换");
         }

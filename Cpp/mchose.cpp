@@ -50,7 +50,7 @@ static const COLORREF C_BTN_HOVER = RGB(0xF4, 0xF8, 0xFC);
 static const COLORREF C_BTN_DOWN = RGB(0xE9, 0xF0, 0xF6);
 static const COLORREF C_BTN_TEXT = RGB(0x33, 0x40, 0x4F);
 
-static const wchar_t* APP_VERSION = L"v1.0.15";
+static const wchar_t* APP_VERSION = L"v1.0.16";
 static const wchar_t* RELEASE_URL = L"https://github.com/yss161/MCHOSE-AutoSwitch/releases/latest";
 
 // ---------------- 全局 ----------------
@@ -121,8 +121,12 @@ struct PrefsT
     std::wstring OnlineId;
     int PollMs;
     bool Pause;
+    // 电量辅助功能：默认 15 分钟查一次；0 = 关闭自动查询
+    int BatteryPollMin;
+    bool ShowBatteryTray;
+    bool LowBatteryNotify;
 
-    PrefsT() : PollMs(100), Pause(false) {}
+    PrefsT() : PollMs(100), Pause(false), BatteryPollMin(15), ShowBatteryTray(true), LowBatteryNotify(true) {}
 };
 
 static PrefsT g_pref;
@@ -153,7 +157,15 @@ static void PrefsInit()
     std::wstring pm = rd(L"PollMs");
     if (pm.size() > 0) g_pref.PollMs = _wtoi(pm.c_str());
     g_pref.Pause = (rd(L"PauseMonitor") == L"1");
+    std::wstring bp = rd(L"BatteryPollMin");
+    if (bp.size() > 0) g_pref.BatteryPollMin = _wtoi(bp.c_str());
+    std::wstring sb = rd(L"ShowBatteryTray");
+    if (sb.size() > 0) g_pref.ShowBatteryTray = (sb == L"1");
+    std::wstring lb = rd(L"LowBatteryNotify");
+    if (lb.size() > 0) g_pref.LowBatteryNotify = (lb == L"1");
     if (g_pref.PollMs < 60) g_pref.PollMs = 100;
+    if (g_pref.BatteryPollMin < 0) g_pref.BatteryPollMin = 15;
+    if (g_pref.BatteryPollMin > 1440) g_pref.BatteryPollMin = 1440;
 }
 
 static void PrefsSave()
@@ -164,6 +176,9 @@ static void PrefsSave()
     WritePrivateProfileStringW(L"cfg", L"OnlineId", g_pref.OnlineId.c_str(), g_pref.IniPath.c_str());
     WritePrivateProfileStringW(L"cfg", L"PollMs", Fmt(L"%d", g_pref.PollMs).c_str(), g_pref.IniPath.c_str());
     WritePrivateProfileStringW(L"cfg", L"PauseMonitor", g_pref.Pause ? L"1" : L"0", g_pref.IniPath.c_str());
+    WritePrivateProfileStringW(L"cfg", L"BatteryPollMin", Fmt(L"%d", g_pref.BatteryPollMin).c_str(), g_pref.IniPath.c_str());
+    WritePrivateProfileStringW(L"cfg", L"ShowBatteryTray", g_pref.ShowBatteryTray ? L"1" : L"0", g_pref.IniPath.c_str());
+    WritePrivateProfileStringW(L"cfg", L"LowBatteryNotify", g_pref.LowBatteryNotify ? L"1" : L"0", g_pref.IniPath.c_str());
     LeaveCriticalSection(&g_cfgLock);
 }
 
@@ -442,6 +457,8 @@ static void WakeAudio()
 
 // ---------------- HID 探针 ----------------
 static const BYTE PROBE_CMD[4] = { 0x55, 0x11, 0x02, 0x00 };
+// MCHOSE V9 PRO 电量查询：只读命令 55 65 01，回复 55 65 <percent> <status>
+static const BYTE BATTERY_CMD[3] = { 0x55, 0x65, 0x01 };
 
 static std::vector<std::wstring> HidPaths()
 {
@@ -486,11 +503,13 @@ struct Probe
 {
     HANDLE h;
     HANDLE ev;   // 收发共用的重叠 IO 事件，整个 Probe 生命周期只建一个
+    bool batteryOk;   // 仅 V9 PRO（PID_385D）允许发送电量查询
 
-    Probe() : h(INVALID_HANDLE_VALUE), ev(NULL) {}
+    Probe() : h(INVALID_HANDLE_VALUE), ev(NULL), batteryOk(false) {}
 
     bool Open()
     {
+        batteryOk = false;
         std::vector<std::wstring> paths = HidPaths();
         for (size_t i = 0; i < paths.size(); i++)
         {
@@ -502,6 +521,8 @@ struct Probe
                 h = hh;
                 if (!ev) ev = CreateEventW(NULL, TRUE, FALSE, NULL);
                 if (!ev) { CloseHandle(h); h = INVALID_HANDLE_VALUE; return false; }
+                std::wstring up = Upper(paths[i]);
+                batteryOk = Contains(up, L"PID_385D");
                 return true;
             }
             CloseHandle(hh);
@@ -513,6 +534,7 @@ struct Probe
     {
         if (h != INVALID_HANDLE_VALUE) { CloseHandle(h); h = INVALID_HANDLE_VALUE; }
         if (ev) { CloseHandle(ev); ev = NULL; }
+        batteryOk = false;
     }
 
     // 一次重叠 IO，收发共用同一个事件。
@@ -543,7 +565,8 @@ struct Probe
     }
 
     // 返回 1 有应答 / 0 超时或无应答 / -1 通道出错
-    int Ask(int timeoutMs)
+    // 读取时若混入耳机的 55 65 电量推送，解析出来继续等 55 11，不能当探针应答
+    int Ask(int timeoutMs, int* batPct = NULL, int* batStatus = NULL)
     {
         if (h == INVALID_HANDLE_VALUE || !ev) return -1;
 
@@ -555,12 +578,69 @@ struct Probe
         int w = Io(true, out, 120, &wrote);
         if (w <= 0) return w;
 
-        BYTE in[64];
-        memset(in, 0, sizeof(in));
-        DWORD got = 0;
-        int r = Io(false, in, timeoutMs, &got);
-        if (r <= 0) return r;
-        return (got >= 2 && in[0] == 0x55 && in[1] == 0x11) ? 1 : 0;
+        ULONGLONG deadline = GetTickCount64() + (ULONGLONG)(timeoutMs > 0 ? timeoutMs : 1);
+        for (int tries = 0; tries < 4; tries++)
+        {
+            ULONGLONG now = GetTickCount64();
+            if (now >= deadline && tries > 0) return 0;
+            int remain = (int)(deadline - now);
+            if (remain < 1) remain = 1;
+            BYTE in[64];
+            memset(in, 0, sizeof(in));
+            DWORD got = 0;
+            int r = Io(false, in, remain, &got);
+            if (r <= 0) return r;
+            if (got >= 2 && in[0] == 0x55 && in[1] == 0x11) return 1;
+            if (got >= 4 && in[0] == 0x55 && in[1] == 0x65 && in[2] <= 100)
+            {
+                if (batPct) *batPct = in[2];
+                if (batStatus) *batStatus = in[3];
+                if (GetTickCount64() >= deadline) return 0;
+                continue;
+            }
+            if (GetTickCount64() >= deadline) return 0;
+        }
+        return 0;
+    }
+
+    // 返回 1 收到有效电量回复 / 0 超时或无对应报告 / -1 通道出错
+    int AskBattery(int timeoutMs, int* pct, int* status)
+    {
+        if (h == INVALID_HANDLE_VALUE || !ev) return -1;
+        if (!batteryOk) return 0;
+
+        BYTE out[64];
+        memset(out, 0, sizeof(out));
+        memcpy(out, BATTERY_CMD, 3);
+        DWORD wrote = 0;
+        int w = Io(true, out, 120, &wrote);
+        if (w <= 0) return w;
+
+        ULONGLONG deadline = GetTickCount64() + (ULONGLONG)(timeoutMs > 0 ? timeoutMs : 1);
+        for (int tries = 0; tries < 4; tries++)
+        {
+            ULONGLONG now = GetTickCount64();
+            if (now >= deadline && tries > 0) return 0;
+            int remain = (int)(deadline - now);
+            if (remain < 1) remain = 1;
+            BYTE in[64];
+            memset(in, 0, sizeof(in));
+            DWORD got = 0;
+            int r = Io(false, in, remain, &got);
+            if (r <= 0) return r;
+            if (got >= 4 && in[0] == 0x55 && in[1] == 0x65)
+            {
+                if (in[2] <= 100)
+                {
+                    if (pct) *pct = in[2];
+                    if (status) *status = in[3];
+                    return 1;
+                }
+                return 0;
+            }
+            if (GetTickCount64() >= deadline) return 0;
+        }
+        return 0;
     }
 };
 
@@ -575,6 +655,31 @@ static volatile LONG g_stop = 0;
 static volatile LONG g_conflict = 0;
 static HANDLE g_engineThread = NULL;
 static std::wstring g_lastSwitchTo;
+
+// ---- 电量辅助状态（跨线程只读写这些 LONG，避免 std::wstring 竞争）----
+enum {
+    BERR_NONE = 0,
+    BERR_NO_REPLY = 1,
+    BERR_PAUSED = 2,
+    BERR_OFFLINE = 3,
+    BERR_UNSUPPORTED = 4
+};
+static volatile LONG g_batteryPct = -1;
+static volatile LONG g_batteryStatus = -1;
+static volatile LONG g_batteryQuerying = 0;
+static volatile LONG g_batteryErr = BERR_NONE;
+static volatile LONG g_batteryUpdatedClock = 0;   // 本地时间 00:00 起的秒数，仅用于显示 HH:mm:ss
+static volatile LONG g_batteryUpdatedTick = 0;    // GetTickCount64()/1000，用于判断过期
+static volatile LONG g_batteryReq = 0;
+
+static const wchar_t* BatteryStatusName(int st)
+{
+    if (st == 2) return L"使用中";
+    if (st == 3) return L"充电中";
+    if (st == 4) return L"已充满";
+    if (st == 26) return L"休眠";
+    return L"";
+}
 
 // 两个版本抢同一个接收器通道和同一个默认播放设备，所以只允许一个生效。
 // 判断方式只是试探对方那个命名互斥量，不做进程枚举，开销可以忽略。
@@ -719,6 +824,61 @@ static void NotifyState()
     if (g_hWnd) PostMessageW(g_hWnd, WM_APP_STATE, 0, 0);
 }
 
+static void ApplyBatteryReading(int pct, int status)
+{
+    InterlockedExchange(&g_batteryPct, status == 26 ? -1 : pct);
+    InterlockedExchange(&g_batteryStatus, status);
+    InterlockedExchange(&g_batteryErr, BERR_NONE);
+    InterlockedExchange(&g_batteryQuerying, 0);
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    InterlockedExchange(&g_batteryUpdatedClock, (LONG)(st.wHour * 3600 + st.wMinute * 60 + st.wSecond));
+    InterlockedExchange(&g_batteryUpdatedTick, (LONG)(GetTickCount64() / 1000));
+    NotifyState();
+}
+
+static void DoBatteryQuery(Probe& probe, int& failStreak)
+{
+    if (probe.h == INVALID_HANDLE_VALUE) return;
+    if (!probe.batteryOk)
+    {
+        InterlockedExchange(&g_batteryQuerying, 0);
+        InterlockedExchange(&g_batteryErr, BERR_UNSUPPORTED);
+        NotifyState();
+        return;
+    }
+    if (InterlockedCompareExchange(&g_online, 0, 0) != ST_ONLINE)
+    {
+        InterlockedExchange(&g_batteryQuerying, 0);
+        InterlockedExchange(&g_batteryErr, BERR_OFFLINE);
+        NotifyState();
+        return;
+    }
+    InterlockedExchange(&g_batteryQuerying, 1);
+    InterlockedExchange(&g_batteryErr, BERR_NONE);
+    NotifyState();
+
+    int pct = -1, st = -1;
+    int r = probe.AskBattery(300, &pct, &st);
+    if (r == 1)
+    {
+        if (failStreak > 0) LogAndNotify(L"电量查询已恢复");
+        failStreak = 0;
+        ApplyBatteryReading(pct, st);
+        return;
+    }
+    failStreak++;
+    InterlockedExchange(&g_batteryQuerying, 0);
+    InterlockedExchange(&g_batteryErr, BERR_NO_REPLY);
+    if (failStreak == 1) LogAndNotify(L"电量查询无应答（可能固件不支持或耳机休眠）");
+    if (r < 0)
+    {
+        LogAndNotify(L"电量查询通道异常，将重开探针");
+        probe.Close();
+    }
+    NotifyState();
+}
+
 static DWORD WINAPI EngineProc(LPVOID)
 {
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
@@ -727,22 +887,43 @@ static DWORD WINAPI EngineProc(LPVOID)
     Probe probe;
     int ok = 0, fail = 0, beat = 0;
     int openFail = 0;
+    int battFail = 0;
+    ULONGLONG lastBattTry = 0;
+    int lastBattMin = -1;
+    bool forceBatt = false;
     bool lastAnswered = false;
 
     while (InterlockedCompareExchange(&g_stop, 0, 0) == 0)
     {
         int sleepMs = g_pref.PollMs;
 
-        if (InterlockedCompareExchange(&g_pause, 0, 0) != 0) { Sleep(300); continue; }
+        if (InterlockedCompareExchange(&g_pause, 0, 0) != 0)
+        {
+            if (InterlockedExchange(&g_batteryReq, 0) != 0)
+            {
+                InterlockedExchange(&g_batteryQuerying, 0);
+                InterlockedExchange(&g_batteryErr, BERR_PAUSED);
+                NotifyState();
+            }
+            Sleep(300);
+            continue;
+        }
 
         if (probe.h == INVALID_HANDLE_VALUE)
         {
             if (!probe.Open())
             {
+                if (InterlockedExchange(&g_batteryReq, 0) != 0)
+                {
+                    InterlockedExchange(&g_batteryQuerying, 0);
+                    InterlockedExchange(&g_batteryErr, BERR_NO_REPLY);
+                    NotifyState();
+                }
                 if (++openFail >= 5 && InterlockedCompareExchange(&g_receiver, 0, 0) != ST_OFFLINE)
                 {
                     InterlockedExchange(&g_receiver, ST_OFFLINE);
                     InterlockedExchange(&g_online, ST_OFFLINE);
+                    InterlockedExchange(&g_batteryQuerying, 0);
                     g_onlinePending = false;
                     LogAndNotify(L"接收器通道不可用（可能已拔出）");
                     NotifyState();
@@ -764,13 +945,16 @@ static DWORD WINAPI EngineProc(LPVOID)
         LONG online = InterlockedCompareExchange(&g_online, 0, 0);
         bool wasOnline = (online == ST_ONLINE);
         int readTo = (fail > 0) ? 100 : 50;
-        int ar = probe.Ask(readTo);
+        int bp = -1, bs = -1;
+        int ar = probe.Ask(readTo, &bp, &bs);
+        if (bp >= 0) { battFail = 0; ApplyBatteryReading(bp, bs); }
         bool answered = (ar == 1);
         if (ar < 0)
         {
             // 写/读直接报错（不是超时）：多半是接收器被拔掉了。
             // 关掉探针通道，下一轮走 Open 失败分支（那里有 500ms 退避），否则会变成忙等刷屏心跳。
             probe.Close();
+            InterlockedExchange(&g_batteryQuerying, 0);
             LogAndNotify(L"探针通道异常，将尝试重开");
             Sleep(200);   // 防止「打开成功但立刻报错」时高速循环刷日志
         }
@@ -783,6 +967,7 @@ static DWORD WINAPI EngineProc(LPVOID)
             if (ok >= 2)
             {
                 InterlockedExchange(&g_online, ST_ONLINE);
+                forceBatt = true;
                 LogAndNotify(L"初始状态：耳机已连接");
                 NotifyState();
                 if (!ApplyOnline(L"启动时已连接")) ScheduleOnlineRetry();
@@ -799,6 +984,7 @@ static DWORD WINAPI EngineProc(LPVOID)
         else if (online == ST_ONLINE && fail >= 2)
         {
             InterlockedExchange(&g_online, ST_OFFLINE);
+            InterlockedExchange(&g_batteryQuerying, 0);
             g_onlinePending = false;
             LogAndNotify(L"检测到耳机断开");
             NotifyState();
@@ -807,12 +993,48 @@ static DWORD WINAPI EngineProc(LPVOID)
         else if (online == ST_OFFLINE && ok >= 2)
         {
             InterlockedExchange(&g_online, ST_ONLINE);
+            forceBatt = true;
             LogAndNotify(L"检测到耳机已连上");
             NotifyState();
             if (!ApplyOnline(L"重连")) ScheduleOnlineRetry();
         }
 
         TickOnlineRetry();
+
+        // ---- 电量轮询：串行复用探针句柄，只在在线时查；失败不影响断连判定 ----
+        int bmin = g_pref.BatteryPollMin;
+        if (bmin != lastBattMin) { lastBattMin = bmin; lastBattTry = 0; }
+        bool manualBatt = InterlockedExchange(&g_batteryReq, 0) != 0;
+        if (manualBatt)
+        {
+            if (probe.h == INVALID_HANDLE_VALUE) { InterlockedExchange(&g_batteryQuerying, 0); InterlockedExchange(&g_batteryErr, BERR_NO_REPLY); NotifyState(); }
+            else if (!probe.batteryOk) { InterlockedExchange(&g_batteryQuerying, 0); InterlockedExchange(&g_batteryErr, BERR_UNSUPPORTED); NotifyState(); }
+            else if (InterlockedCompareExchange(&g_online, 0, 0) != ST_ONLINE) { InterlockedExchange(&g_batteryQuerying, 0); InterlockedExchange(&g_batteryErr, BERR_OFFLINE); NotifyState(); }
+            else
+            {
+                lastBattTry = GetTickCount64();
+                forceBatt = false;
+                DoBatteryQuery(probe, battFail);
+            }
+        }
+        else if (bmin > 0 && answered && InterlockedCompareExchange(&g_online, 0, 0) == ST_ONLINE && probe.h != INVALID_HANDLE_VALUE)
+        {
+            ULONGLONG now = GetTickCount64();
+            ULONGLONG intervalMs = (ULONGLONG)bmin * 60000ULL;
+            bool due = forceBatt || lastBattTry == 0 || (now - lastBattTry >= intervalMs);
+            if (due)
+            {
+                forceBatt = false;
+                lastBattTry = now;
+                if (!probe.batteryOk)
+                {
+                    InterlockedExchange(&g_batteryQuerying, 0);
+                    InterlockedExchange(&g_batteryErr, BERR_UNSUPPORTED);
+                    NotifyState();
+                }
+                else DoBatteryQuery(probe, battFail);
+            }
+        }
 
         if (!answered) sleepMs = 0;
         else if (answered != lastAnswered) sleepMs = 40;
@@ -859,7 +1081,8 @@ static HFONT g_fBtnPrimary = NULL;// 9.5pt bold
 
 static HWND g_cmbOffline = NULL, g_cmbOnline = NULL;
 static HWND g_chkAutoStart = NULL, g_chkPause = NULL;
-static HWND g_stepPoll = NULL;
+static HWND g_chkTrayBattery = NULL, g_chkLowBattery = NULL;
+static HWND g_stepPoll = NULL, g_stepBattery = NULL;
 static HWND g_editLog = NULL;
 static HICON g_icon = NULL;
 
@@ -873,9 +1096,9 @@ struct Btn
     bool down;
     int id;
 };
-enum { BTN_SAVE = 1, BTN_TEST, BTN_LOGDIR, BTN_REFRESH };
+enum { BTN_SAVE = 1, BTN_TEST, BTN_LOGDIR, BTN_REFRESH, BTN_BATTERY, BTN_COPYLOG };
 
-static Btn g_btns[4];
+static Btn g_btns[8];
 static int g_btnCount = 0;
 
 static std::vector<Endpoint> g_eps;
@@ -935,6 +1158,7 @@ static void DrawRoundRect(Graphics& g, RECT r, int radius, COLORREF fill, COLORR
 }
 
 static bool g_uiAutoStart = false, g_uiPause = false;
+static bool g_uiTrayBattery = true, g_uiLowBattery = true;
 static void DrawTextGdi(HDC dc, HFONT f, COLORREF c, RECT r, const std::wstring& s, UINT flags);
 
 static void DrawCheckOwner(const DRAWITEMSTRUCT* di, bool checked, const wchar_t* text)
@@ -1617,13 +1841,33 @@ struct StepperState
     std::wstring buf;
     bool caretOn;
     int repeatCount;
+
+    StepperState() : value(0), minV(0), maxV(100), step(1), hover(0), down(0), focused(false), editing(false), caretOn(false), repeatCount(0) {}
 };
-static StepperState g_step = { 100, 60, 3000, 20, 0, 0, false, false, L"", false, 0 };
+
+// 每个步进器控件各自一份状态，挂在 GWLP_USERDATA 上（原来全局 g_step 导致两个步进器共用同一个值）
+static StepperState* StepOf(HWND hwnd)
+{
+    return (StepperState*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+}
+
+static void Step_Init(HWND hwnd, int minV, int maxV, int step, int value)
+{
+    StepperState* sp = new StepperState();
+    sp->minV = minV;
+    sp->maxV = maxV;
+    sp->step = step;
+    if (value < minV) value = minV;
+    if (value > maxV) value = maxV;
+    sp->value = value;
+    SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)sp);
+}
 
 static int Step_BtnW() { return S(24); }
 
 static int Step_Hit(HWND hwnd, int x, int y)
 {
+    StepperState& st = *StepOf(hwnd);
     RECT rc; GetClientRect(hwnd, &rc);
     if (y < 0 || y >= rc.bottom) return 0;
     int bw = Step_BtnW();
@@ -1634,49 +1878,54 @@ static int Step_Hit(HWND hwnd, int x, int y)
 
 static void Step_SetValue(HWND hwnd, int v)
 {
-    if (v < g_step.minV) v = g_step.minV;
-    if (v > g_step.maxV) v = g_step.maxV;
-    if (v != g_step.value)
+    StepperState& st = *StepOf(hwnd);
+    if (v < st.minV) v = st.minV;
+    if (v > st.maxV) v = st.maxV;
+    if (v != st.value)
     {
-        g_step.value = v;
+        st.value = v;
         InvalidateRect(hwnd, NULL, FALSE);
     }
 }
 
 static void Step_Commit(HWND hwnd)
 {
-    if (!g_step.editing) return;
-    g_step.editing = false;
+    StepperState& st = *StepOf(hwnd);
+    if (!st.editing) return;
+    st.editing = false;
     KillTimer(hwnd, 2);
-    g_step.caretOn = false;
+    st.caretOn = false;
     bool hasDigit = false;
-    for (size_t i = 0; i < g_step.buf.size(); i++)
-        if (g_step.buf[i] >= L'0' && g_step.buf[i] <= L'9') { hasDigit = true; break; }
-    int v = _wtoi(g_step.buf.c_str());
-    g_step.buf.clear();
+    for (size_t i = 0; i < st.buf.size(); i++)
+        if (st.buf[i] >= L'0' && st.buf[i] <= L'9') { hasDigit = true; break; }
+    int v = _wtoi(st.buf.c_str());
+    st.buf.clear();
     if (hasDigit) Step_SetValue(hwnd, v);
     else InvalidateRect(hwnd, NULL, FALSE);
 }
 
 static void Step_Cancel(HWND hwnd)
 {
-    if (!g_step.editing) return;
-    g_step.editing = false;
-    g_step.buf.clear();
-    g_step.caretOn = false;
+    StepperState& st = *StepOf(hwnd);
+    if (!st.editing) return;
+    st.editing = false;
+    st.buf.clear();
+    st.caretOn = false;
     KillTimer(hwnd, 2);
     InvalidateRect(hwnd, NULL, FALSE);
 }
 
 static void Step_Add(HWND hwnd, int delta)
 {
+    StepperState& st = *StepOf(hwnd);
     Step_Commit(hwnd);
-    Step_SetValue(hwnd, g_step.value + delta);
+    Step_SetValue(hwnd, st.value + delta);
 }
 
 static void Step_RestartCaret(HWND hwnd)
 {
-    g_step.caretOn = true;
+    StepperState& st = *StepOf(hwnd);
+    st.caretOn = true;
     KillTimer(hwnd, 2);
     SetTimer(hwnd, 2, 530, NULL);
     InvalidateRect(hwnd, NULL, FALSE);
@@ -1684,6 +1933,7 @@ static void Step_RestartCaret(HWND hwnd)
 
 static void Step_Paint(HWND hwnd, HDC target)
 {
+    StepperState& st = *StepOf(hwnd);
     RECT rc; GetClientRect(hwnd, &rc);
     int w = rc.right, h = rc.bottom;
     if (w <= 0 || h <= 0) return;
@@ -1716,8 +1966,8 @@ static void Step_Paint(HWND hwnd, HDC target)
         g.FillPath(&fill, &path);
 
         // 左右按钮的悬停/按下底色（裁剪在圆角内）
-        bool minusHi = (g_step.down == 1) || (g_step.down == 0 && g_step.hover == 1);
-        bool plusHi = (g_step.down == 2) || (g_step.down == 0 && g_step.hover == 2);
+        bool minusHi = (st.down == 1) || (st.down == 0 && st.hover == 1);
+        bool plusHi = (st.down == 2) || (st.down == 0 && st.hover == 2);
         if (minusHi || plusHi)
         {
             Region oldRgn;
@@ -1725,21 +1975,21 @@ static void Step_Paint(HWND hwnd, HDC target)
             g.SetClip(&path, CombineModeReplace);
             if (minusHi)
             {
-                COLORREF c = (g_step.down == 1) ? RGB(0xD9, 0xE7, 0xEA) : RGB(0xEC, 0xF3, 0xF6);
+                COLORREF c = (st.down == 1) ? RGB(0xD9, 0xE7, 0xEA) : RGB(0xEC, 0xF3, 0xF6);
                 SolidBrush b(Color(255, GetRValue(c), GetGValue(c), GetBValue(c)));
                 g.FillRectangle(&b, 0, 0, bw, h);
             }
             if (plusHi)
             {
-                COLORREF c = (g_step.down == 2) ? RGB(0xD9, 0xE7, 0xEA) : RGB(0xEC, 0xF3, 0xF6);
+                COLORREF c = (st.down == 2) ? RGB(0xD9, 0xE7, 0xEA) : RGB(0xEC, 0xF3, 0xF6);
                 SolidBrush b(Color(255, GetRValue(c), GetGValue(c), GetBValue(c)));
                 g.FillRectangle(&b, w - bw, 0, bw, h);
             }
             g.SetClip(&oldRgn);
         }
 
-        COLORREF bc = g_step.focused ? C_PRIMARY : C_BTN_BORDER;
-        REAL pw = g_step.focused ? (REAL)(1.4f * g_scale) : 1.0f;
+        COLORREF bc = st.focused ? C_PRIMARY : C_BTN_BORDER;
+        REAL pw = st.focused ? (REAL)(1.4f * g_scale) : 1.0f;
         Pen border(Color(255, GetRValue(bc), GetGValue(bc), GetBValue(bc)), pw);
         g.DrawPath(&border, &path);
 
@@ -1748,13 +1998,13 @@ static void Step_Paint(HWND hwnd, HDC target)
         float cy = h / 2.0f;
         float cx1 = bw / 2.0f;
         float cx2 = w - bw / 2.0f;
-        bool atMin = (!g_step.editing && g_step.value <= g_step.minV);
-        bool atMax = (!g_step.editing && g_step.value >= g_step.maxV);
-        COLORREF cm = (g_step.down == 1) ? C_PRIMARY_DOWN
-                     : (g_step.hover == 1 && !atMin) ? C_PRIMARY
+        bool atMin = (!st.editing && st.value <= st.minV);
+        bool atMax = (!st.editing && st.value >= st.maxV);
+        COLORREF cm = (st.down == 1) ? C_PRIMARY_DOWN
+                     : (st.hover == 1 && !atMin) ? C_PRIMARY
                      : (atMin ? RGB(0xB4, 0xBE, 0xCC) : RGB(0x46, 0x53, 0x63));
-        COLORREF cp = (g_step.down == 2) ? C_PRIMARY_DOWN
-                     : (g_step.hover == 2 && !atMax) ? C_PRIMARY
+        COLORREF cp = (st.down == 2) ? C_PRIMARY_DOWN
+                     : (st.hover == 2 && !atMax) ? C_PRIMARY
                      : (atMax ? RGB(0xB4, 0xBE, 0xCC) : RGB(0x46, 0x53, 0x63));
         {
             Pen p(Color(255, GetRValue(cm), GetGValue(cm), GetBValue(cm)), 1.6f * gs);
@@ -1769,11 +2019,11 @@ static void Step_Paint(HWND hwnd, HDC target)
         }
     }
 
-    std::wstring s = g_step.editing ? g_step.buf : Fmt(L"%d", g_step.value);
+    std::wstring s = st.editing ? st.buf : Fmt(L"%d", st.value);
     RECT tr = { bw, 0, w - bw, h };
     DrawTextGdi(mem, g_fBody, C_TEXT_MAIN, tr, s, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
 
-    if (g_step.editing && g_step.focused && g_step.caretOn)
+    if (st.editing && st.focused && st.caretOn)
     {
         SIZE sz = { 0, 0 };
         HFONT oldf = (HFONT)SelectObject(mem, g_fBody);
@@ -1795,8 +2045,23 @@ static void Step_Paint(HWND hwnd, HDC target)
     DeleteDC(mem);
 }
 
+static int Step_GetValue(HWND hwnd)
+{
+    StepperState* sp = StepOf(hwnd);
+    return sp ? sp->value : 0;
+}
+
 static LRESULT CALLBACK StepProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
+    if (msg == WM_NCDESTROY)
+    {
+        delete StepOf(hwnd);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+    StepperState* sp = StepOf(hwnd);
+    if (!sp) return DefWindowProcW(hwnd, msg, wp, lp);
+    StepperState& st = *sp;
     switch (msg)
     {
     case WM_PAINT:
@@ -1814,15 +2079,15 @@ static LRESULT CALLBACK StepProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return DLGC_WANTARROWS | DLGC_WANTCHARS;
 
     case WM_SETFOCUS:
-        g_step.focused = true;
+        st.focused = true;
         InvalidateRect(hwnd, NULL, FALSE);
         return 0;
 
     case WM_KILLFOCUS:
         Step_Commit(hwnd);
-        g_step.focused = false;
-        g_step.down = 0;
-        g_step.hover = 0;
+        st.focused = false;
+        st.down = 0;
+        st.hover = 0;
         KillTimer(hwnd, 1);
         InvalidateRect(hwnd, NULL, TRUE);
         return 0;
@@ -1832,18 +2097,18 @@ static LRESULT CALLBACK StepProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     {
         if (msg == WM_MOUSELEAVE)
         {
-            if (g_step.down == 0 && g_step.hover != 0)
+            if (st.down == 0 && st.hover != 0)
             {
-                g_step.hover = 0;
+                st.hover = 0;
                 InvalidateRect(hwnd, NULL, FALSE);
             }
             return 0;
         }
         int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
-        int hv = (g_step.down != 0) ? g_step.hover : Step_Hit(hwnd, x, y);
-        if (hv != g_step.hover)
+        int hv = (st.down != 0) ? st.hover : Step_Hit(hwnd, x, y);
+        if (hv != st.hover)
         {
-            g_step.hover = hv;
+            st.hover = hv;
             InvalidateRect(hwnd, NULL, FALSE);
         }
         TRACKMOUSEEVENT tme;
@@ -1861,12 +2126,12 @@ static LRESULT CALLBACK StepProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         Step_Commit(hwnd);
         int hit = Step_Hit(hwnd, x, y);
         if (hit == 0) return 0;
-        if (hit == 1 && g_step.value <= g_step.minV) return 0;
-        if (hit == 2 && g_step.value >= g_step.maxV) return 0;
-        g_step.down = hit;
-        g_step.hover = hit;
-        Step_Add(hwnd, hit == 1 ? -g_step.step : g_step.step);
-        g_step.repeatCount = 0;
+        if (hit == 1 && st.value <= st.minV) return 0;
+        if (hit == 2 && st.value >= st.maxV) return 0;
+        st.down = hit;
+        st.hover = hit;
+        Step_Add(hwnd, hit == 1 ? -st.step : st.step);
+        st.repeatCount = 0;
         SetTimer(hwnd, 1, 420, NULL);
         SetCapture(hwnd);
         InvalidateRect(hwnd, NULL, FALSE);
@@ -1875,11 +2140,11 @@ static LRESULT CALLBACK StepProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
     case WM_LBUTTONUP:
     {
-        if (g_step.down != 0)
+        if (st.down != 0)
         {
             KillTimer(hwnd, 1);
-            g_step.down = 0;
-            g_step.hover = Step_Hit(hwnd, GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
+            st.down = 0;
+            st.hover = Step_Hit(hwnd, GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
             if (GetCapture() == hwnd) ReleaseCapture();
             InvalidateRect(hwnd, NULL, FALSE);
         }
@@ -1887,10 +2152,10 @@ static LRESULT CALLBACK StepProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     }
 
     case WM_CAPTURECHANGED:
-        if ((HWND)lp != hwnd && g_step.down != 0)
+        if ((HWND)lp != hwnd && st.down != 0)
         {
             KillTimer(hwnd, 1);
-            g_step.down = 0;
+            st.down = 0;
             InvalidateRect(hwnd, NULL, FALSE);
         }
         return 0;
@@ -1898,16 +2163,16 @@ static LRESULT CALLBACK StepProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_TIMER:
         if (wp == 1)
         {
-            if (g_step.down == 0) { KillTimer(hwnd, 1); return 0; }
-            g_step.repeatCount++;
-            if (g_step.repeatCount == 1) SetTimer(hwnd, 1, 45, NULL);
-            Step_Add(hwnd, g_step.down == 1 ? -g_step.step : g_step.step);
+            if (st.down == 0) { KillTimer(hwnd, 1); return 0; }
+            st.repeatCount++;
+            if (st.repeatCount == 1) SetTimer(hwnd, 1, 45, NULL);
+            Step_Add(hwnd, st.down == 1 ? -st.step : st.step);
         }
         else if (wp == 2)
         {
-            if (g_step.editing && g_step.focused)
+            if (st.editing && st.focused)
             {
-                g_step.caretOn = !g_step.caretOn;
+                st.caretOn = !st.caretOn;
                 InvalidateRect(hwnd, NULL, FALSE);
             }
             else KillTimer(hwnd, 2);
@@ -1917,18 +2182,18 @@ static LRESULT CALLBACK StepProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_KEYDOWN:
         switch (wp)
         {
-        case VK_UP:    Step_Add(hwnd, g_step.step); return 0;
-        case VK_DOWN:  Step_Add(hwnd, -g_step.step); return 0;
-        case VK_PRIOR: Step_Add(hwnd, g_step.step * 10); return 0;
-        case VK_NEXT:  Step_Add(hwnd, -g_step.step * 10); return 0;
-        case VK_HOME:  Step_Commit(hwnd); Step_SetValue(hwnd, g_step.minV); return 0;
-        case VK_END:   Step_Commit(hwnd); Step_SetValue(hwnd, g_step.maxV); return 0;
+        case VK_UP:    Step_Add(hwnd, st.step); return 0;
+        case VK_DOWN:  Step_Add(hwnd, -st.step); return 0;
+        case VK_PRIOR: Step_Add(hwnd, st.step * 10); return 0;
+        case VK_NEXT:  Step_Add(hwnd, -st.step * 10); return 0;
+        case VK_HOME:  Step_Commit(hwnd); Step_SetValue(hwnd, st.minV); return 0;
+        case VK_END:   Step_Commit(hwnd); Step_SetValue(hwnd, st.maxV); return 0;
         case VK_RETURN: Step_Commit(hwnd); return 0;
         case VK_ESCAPE: Step_Cancel(hwnd); return 0;
         case VK_BACK:
-            if (g_step.editing)
+            if (st.editing)
             {
-                if (!g_step.buf.empty()) g_step.buf.erase(g_step.buf.size() - 1);
+                if (!st.buf.empty()) st.buf.erase(st.buf.size() - 1);
                 Step_RestartCaret(hwnd);
             }
             return 0;
@@ -1940,12 +2205,12 @@ static LRESULT CALLBACK StepProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         wchar_t ch = (wchar_t)wp;
         if (ch >= L'0' && ch <= L'9')
         {
-            if (!g_step.editing)
+            if (!st.editing)
             {
-                g_step.editing = true;
-                g_step.buf.clear();
+                st.editing = true;
+                st.buf.clear();
             }
-            if (g_step.buf.size() < 4) g_step.buf.push_back(ch);
+            if (st.buf.size() < 4) st.buf.push_back(ch);
             Step_RestartCaret(hwnd);
             return 0;
         }
@@ -1967,33 +2232,40 @@ static void LayoutControls(HWND hwnd)
 
     // 下拉框只按「显示高度」放置；高度给大会把下面控件的点击挡住，
     // 下拉列表的可见项数用 CB_SETMINVISIBLE 撑开。
-    MoveWindow(g_cmbOffline, S(34), S(180), S(452), S(28), TRUE);
-    MoveWindow(g_cmbOnline, S(34), S(236), S(452), S(28), TRUE);
+    MoveWindow(g_cmbOffline, S(34), S(212), S(452), S(28), TRUE);
+    MoveWindow(g_cmbOnline, S(34), S(268), S(452), S(28), TRUE);
     SendMessageW(g_cmbOffline, CB_SETMINVISIBLE, 10, 0);
     SendMessageW(g_cmbOnline, CB_SETMINVISIBLE, 10, 0);
 
-    MoveWindow(g_chkAutoStart, S(34), S(348), S(340), S(24), TRUE);
-    MoveWindow(g_chkPause, S(34), S(374), S(116), S(24), TRUE);
-    MoveWindow(g_stepPoll, S(220), S(372), S(96), S(26), TRUE);
-    MoveWindow(g_editLog, S(16), S(472), S(488), S(142), TRUE);
+    MoveWindow(g_chkAutoStart, S(34), S(378), S(340), S(24), TRUE);
+    MoveWindow(g_chkPause, S(34), S(404), S(116), S(24), TRUE);
+    MoveWindow(g_stepPoll, S(220), S(402), S(96), S(26), TRUE);
+    MoveWindow(g_chkTrayBattery, S(34), S(466), S(170), S(24), TRUE);
+    MoveWindow(g_chkLowBattery, S(212), S(466), S(270), S(24), TRUE);
+    MoveWindow(g_stepBattery, S(94), S(434), S(76), S(26), TRUE);
+    MoveWindow(g_editLog, S(16), S(554), S(488), S(90), TRUE);
 
     g_btnCount = 0;
     Btn b;
     memset(&b, 0, sizeof(b));
 
-    b.rc.left = S(380); b.rc.top = S(266); b.rc.right = S(470); b.rc.bottom = S(296);
+    b.rc.left = S(380); b.rc.top = S(298); b.rc.right = S(470); b.rc.bottom = S(328);
     b.text = L"刷新列表"; b.primary = false; b.id = BTN_REFRESH; g_btns[g_btnCount++] = b;
 
-    b.rc.left = S(16); b.rc.top = S(418); b.rc.right = S(176); b.rc.bottom = S(456);
+    b.rc.left = S(386); b.rc.top = S(432); b.rc.right = S(486); b.rc.bottom = S(460);
+    b.text = L"立即获取"; b.primary = false; b.id = BTN_BATTERY; g_btns[g_btnCount++] = b;
+
+    b.rc.left = S(16); b.rc.top = S(506); b.rc.right = S(142); b.rc.bottom = S(544);
     b.text = L"保存并应用"; b.primary = true; b.id = BTN_SAVE; g_btns[g_btnCount++] = b;
 
-    b.rc.left = S(184); b.rc.top = S(418); b.rc.right = S(342); b.rc.bottom = S(456);
+    b.rc.left = S(150); b.rc.top = S(506); b.rc.right = S(308); b.rc.bottom = S(544);
     b.text = L"立即切到所选设备"; b.primary = false; b.id = BTN_TEST; g_btns[g_btnCount++] = b;
 
-    b.rc.left = S(350); b.rc.top = S(418); b.rc.right = S(504); b.rc.bottom = S(456);
+    b.rc.left = S(316); b.rc.top = S(506); b.rc.right = S(402); b.rc.bottom = S(544);
+    b.text = L"复制日志"; b.primary = false; b.id = BTN_COPYLOG; g_btns[g_btnCount++] = b;
+
+    b.rc.left = S(410); b.rc.top = S(506); b.rc.right = S(504); b.rc.bottom = S(544);
     b.text = L"打开数据目录"; b.primary = false; b.id = BTN_LOGDIR; g_btns[g_btnCount++] = b;
-
-
 }
 
 static void PaintWindow(HWND hwnd, HDC hdcTarget)
@@ -2011,9 +2283,9 @@ static void PaintWindow(HWND hwnd, HDC hdcTarget)
     FillRect(mem, &rc, bg);
     DeleteObject(bg);
 
-    RECT rCard1 = { S(16), S(16), S(504), S(112) };
-    RECT rCard2 = { S(16), S(122), S(504), S(298) };
-    RECT rCard3 = { S(16), S(310), S(504), S(406) };
+    RECT rCard1 = { S(16), S(16), S(504), S(144) };
+    RECT rCard2 = { S(16), S(154), S(504), S(330) };
+    RECT rCard3 = { S(16), S(340), S(504), S(496) };
 
     // GDI+ 画卡片与按钮底板
     {
@@ -2079,29 +2351,82 @@ static void PaintWindow(HWND hwnd, HDC hdcTarget)
     std::wstring mon = g_pause ? L"监控：已暂停" : Fmt(L"监控：运行中 · 每 %d ms 检测一次", g_pref.PollMs);
     DrawTextGdi(mem, g_fSmall, C_TEXT_MUTED, r, mon, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
 
+    // 电量行（辅助信息）：状态 + 百分比，右侧更新时间
+    {
+        LONG pct = InterlockedCompareExchange(&g_batteryPct, 0, 0);
+        LONG bst = InterlockedCompareExchange(&g_batteryStatus, 0, 0);
+        LONG berr = InterlockedCompareExchange(&g_batteryErr, 0, 0);
+        LONG bq = InterlockedCompareExchange(&g_batteryQuerying, 0, 0);
+        LONG updClock = InterlockedCompareExchange(&g_batteryUpdatedClock, 0, 0);
+        LONG updTick = InterlockedCompareExchange(&g_batteryUpdatedTick, 0, 0);
+        std::wstring btxt;
+        COLORREF bcol = C_TEXT_MUTED;
+        if (g_pause) btxt = L"电量：已暂停";
+        else if (rv == ST_OFFLINE) btxt = L"电量：接收器未检测";
+        else if (st != ST_ONLINE) btxt = L"电量：等待耳机连接";
+        else if (bq) btxt = L"电量：查询中…";
+        else if (berr == BERR_UNSUPPORTED) btxt = L"电量：当前固件不支持";
+        else if (pct < 0 && bst == 26) btxt = L"电量：耳机休眠";
+        else if (berr == BERR_NO_REPLY && updClock == 0) btxt = L"电量：暂无数据";
+        else if (pct < 0) btxt = L"电量：暂无数据";
+        else
+        {
+            btxt = Fmt(L"电量：%d%%", (int)pct);
+            const wchar_t* sn = BatteryStatusName((int)bst);
+            if (sn[0]) btxt += std::wstring(L" · ") + sn;
+            if (bst == 3 || bst == 4) bcol = RGB(0x2E, 0x94, 0x8C);
+            else if (pct <= 20) bcol = RGB(0xD6, 0x58, 0x58);
+            else if (pct <= 40) bcol = RGB(0xC9, 0x7A, 0x16);
+            else bcol = C_PRIMARY;
+        }
+        if (berr == BERR_UNSUPPORTED) bcol = C_TEXT_MUTED;
+        r.left = S(34); r.top = S(116); r.right = S(328); r.bottom = S(138);
+        DrawTextGdi(mem, g_fBadge, bcol, r, btxt, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+
+        std::wstring ut = L"尚未获取";
+        int expireMin = g_pref.BatteryPollMin * 2;
+        if (expireMin < 30) expireMin = 30;
+        if (updClock > 0)
+        {
+            int hh = (int)(updClock / 3600), mm = (int)((updClock / 60) % 60), ss = (int)(updClock % 60);
+            LONG nowTick = (LONG)(GetTickCount64() / 1000);
+            bool stale = (nowTick - updTick) > expireMin * 60;
+            ut = Fmt(stale ? L"上次 %02d:%02d:%02d" : L"更新 %02d:%02d:%02d", hh, mm, ss);
+        }
+        r.left = S(300); r.top = S(119); r.right = S(486); r.bottom = S(137);
+        DrawTextGdi(mem, g_fSmall, C_TEXT_MUTED, r, ut, DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
+    }
+
     // 卡片 2
-    r.left = S(34); r.top = S(134); r.right = S(480); r.bottom = S(150);
+    r.left = S(34); r.top = S(166); r.right = S(480); r.bottom = S(182);
     DrawTextGdi(mem, g_fCaption, C_TEXT_MUTED, r, L"切换规则", DT_LEFT | DT_SINGLELINE | DT_VCENTER);
 
-    r.left = S(34); r.top = S(160); r.right = S(400); r.bottom = S(178);
+    r.left = S(34); r.top = S(192); r.right = S(400); r.bottom = S(208);
     DrawTextGdi(mem, g_fBody, C_TEXT_SUB, r, L"耳机断开后，切换到", DT_LEFT | DT_SINGLELINE | DT_VCENTER);
 
-    r.left = S(34); r.top = S(216); r.right = S(400); r.bottom = S(234);
+    r.left = S(34); r.top = S(248); r.right = S(400); r.bottom = S(266);
     DrawTextGdi(mem, g_fBody, C_TEXT_SUB, r, L"耳机重新连上后，切换到", DT_LEFT | DT_SINGLELINE | DT_VCENTER);
 
-    r.left = S(34); r.top = S(266); r.right = S(374); r.bottom = S(296);
+    r.left = S(34); r.top = S(298); r.right = S(374); r.bottom = S(328);
     DrawTextGdi(mem, g_fSmall, C_TEXT_MUTED, r, L"只在当前默认播放确实是耳机时才会自动切换，\r\n你手动选的其它设备不会被抢。",
         DT_LEFT | DT_WORDBREAK);
 
     // 卡片 3
-    r.left = S(34); r.top = S(322); r.right = S(480); r.bottom = S(338);
+    r.left = S(34); r.top = S(352); r.right = S(480); r.bottom = S(368);
     DrawTextGdi(mem, g_fCaption, C_TEXT_MUTED, r, L"启动与运行", DT_LEFT | DT_SINGLELINE | DT_VCENTER);
 
-    r.left = S(160); r.top = S(66 + 310); r.right = S(220); r.bottom = S(84 + 310);
+    r.left = S(160); r.top = S(406); r.right = S(220); r.bottom = S(424);
     DrawTextGdi(mem, g_fBody, C_TEXT_SUB, r, L"检测间隔", DT_LEFT | DT_SINGLELINE | DT_VCENTER);
 
-    r.left = S(322); r.top = S(66 + 310); r.right = S(362); r.bottom = S(84 + 310);
+    r.left = S(322); r.top = S(406); r.right = S(362); r.bottom = S(424);
     DrawTextGdi(mem, g_fSmall, C_TEXT_MUTED, r, L"毫秒", DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+
+    // 电量行：间隔标签 + 提示（步进器和按钮是子控件/自绘按钮）
+    r.left = S(34); r.top = S(438); r.right = S(94); r.bottom = S(456);
+    DrawTextGdi(mem, g_fBody, C_TEXT_SUB, r, L"电量间隔", DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+
+    r.left = S(176); r.top = S(438); r.right = S(330); r.bottom = S(456);
+    DrawTextGdi(mem, g_fSmall, C_TEXT_MUTED, r, L"分钟（0=关闭自动查询）", DT_LEFT | DT_SINGLELINE | DT_VCENTER);
 
     // 按钮文字
     for (int i = 0; i < g_btnCount; i++)
@@ -2146,6 +2471,13 @@ static UINT g_taskbarCreated = 0;
 static HICON g_trayIcon = NULL;
 static int g_trayDotState = -1;
 
+// 第二个托盘图标：耳机电量（辅助功能，可在界面/托盘菜单关闭）
+static NOTIFYICONDATAW g_nidBatt;
+static HICON g_battIcon = NULL;
+static std::wstring g_battIconKey;
+static bool g_battAdded = false;
+static int g_lowNotified = 0;   // 0 未提醒 / 1 已提醒 20% / 2 已提醒 10%
+
 // 托盘图标右下角加状态小圆点：绿=在线 / 红=断开 / 橙=暂停 / 灰=检测中
 static HICON MakeTrayIcon(int state)
 {
@@ -2176,6 +2508,151 @@ static HICON MakeTrayIcon(int state)
     return out;
 }
 
+static HICON MakeBatteryTrayIcon(const std::wstring& text, COLORREF bg)
+{
+    int sz = GetSystemMetrics(SM_CXSMICON);
+    if (sz < 16) sz = 16;
+    HICON out = NULL;
+    Bitmap bmp(sz, sz, PixelFormat32bppARGB);
+    {
+        Graphics g(&bmp);
+        g.Clear(Color(0, 0, 0, 0));
+        g.SetSmoothingMode(SmoothingModeAntiAlias);
+        g.SetTextRenderingHint(TextRenderingHintAntiAlias);
+        REAL s = (REAL)sz;
+        REAL d = s * 0.30f;
+        RectF rf(0, 0, s - 1, s - 1);
+        GraphicsPath path;
+        path.AddArc(rf.X, rf.Y, d, d, 180, 90);
+        path.AddArc(rf.X + rf.Width - d, rf.Y, d, d, 270, 90);
+        path.AddArc(rf.X + rf.Width - d, rf.Y + rf.Height - d, d, d, 0, 90);
+        path.AddArc(rf.X, rf.Y + rf.Height - d, d, d, 90, 90);
+        path.CloseFigure();
+        SolidBrush fill(Color(255, GetRValue(bg), GetGValue(bg), GetBValue(bg)));
+        g.FillPath(&fill, &path);
+
+        FontFamily ff(L"Segoe UI");
+        REAL fs = text.size() >= 3 ? s * 0.36f : (text.size() == 2 ? s * 0.44f : s * 0.56f);
+        Font font(&ff, fs, FontStyleBold, UnitPixel);
+        SolidBrush tb(Color(255, 255, 255, 255));
+        StringFormat fmt;
+        fmt.SetAlignment(StringAlignmentCenter);
+        fmt.SetLineAlignment(StringAlignmentCenter);
+        RectF tr(0, -s * 0.03f, s, s);
+        g.DrawString(text.c_str(), -1, &font, tr, &fmt, &tb);
+    }
+    bmp.GetHICON(&out);
+    return out;
+}
+
+static void TrayUpdateBattery()
+{
+    if (!g_pref.ShowBatteryTray)
+    {
+        if (g_battAdded)
+        {
+            Shell_NotifyIconW(NIM_DELETE, &g_nidBatt);
+            g_battAdded = false;
+        }
+        return;
+    }
+
+    LONG st = InterlockedCompareExchange(&g_online, 0, 0);
+    LONG rv = InterlockedCompareExchange(&g_receiver, 0, 0);
+    LONG pct = InterlockedCompareExchange(&g_batteryPct, 0, 0);
+    LONG bst = InterlockedCompareExchange(&g_batteryStatus, 0, 0);
+    LONG bq = InterlockedCompareExchange(&g_batteryQuerying, 0, 0);
+
+    std::wstring text = L"--";
+    COLORREF bg = RGB(0x6E, 0x77, 0x85);
+    std::wstring tip = L"MCHOSE V9 PRO 电量：暂无数据";
+    if (rv == ST_OFFLINE)
+    {
+        text = L"?";
+        tip = L"MCHOSE 接收器未检测到";
+    }
+    else if (g_pause)
+    {
+        tip = L"MCHOSE 自动切换已暂停 · 电量 --";
+    }
+    else if (bq)
+    {
+        tip = L"MCHOSE V9 PRO 电量：查询中…";
+    }
+    else if (st == ST_ONLINE && pct >= 0)
+    {
+        text = Fmt(L"%d", (int)pct);
+        if (pct <= 20) bg = RGB(0xD1, 0x34, 0x38);
+        else if (pct <= 40) bg = RGB(0xC9, 0x7A, 0x16);
+        else bg = RGB(0x10, 0x80, 0x5A);
+        const wchar_t* sn = BatteryStatusName((int)bst);
+        tip = Fmt(L"MCHOSE V9 PRO 电量：%d%%", (int)pct);
+        if (sn[0]) tip += std::wstring(L" · ") + sn;
+    }
+    else if (st == ST_OFFLINE)
+    {
+        tip = L"MCHOSE 耳机未连接 · 电量 --";
+    }
+
+    if (!g_battAdded)
+    {
+        memset(&g_nidBatt, 0, sizeof(g_nidBatt));
+        g_nidBatt.cbSize = sizeof(g_nidBatt);
+        g_nidBatt.hWnd = g_hWnd;
+        g_nidBatt.uID = 2;
+        g_nidBatt.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+        g_nidBatt.uCallbackMessage = WM_TRAYICON;
+        wcsncpy(g_nidBatt.szTip, tip.c_str(), 127);
+        g_nidBatt.szTip[127] = 0;
+    }
+
+    std::wstring key = text + Fmt(L"|%06X", (unsigned)bg);
+    if (key != g_battIconKey || !g_battIcon)
+    {
+        HICON ni = MakeBatteryTrayIcon(text, bg);
+        if (ni)
+        {
+            HICON old = g_battIcon;
+            g_battIcon = ni;
+            g_battIconKey = key;
+            if (old) DestroyIcon(old);
+        }
+    }
+    g_nidBatt.hIcon = g_battIcon ? g_battIcon : g_icon;
+    wcsncpy(g_nidBatt.szTip, tip.c_str(), 127);
+    g_nidBatt.szTip[127] = 0;
+    g_nidBatt.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    if (!g_battAdded)
+    {
+        Shell_NotifyIconW(NIM_ADD, &g_nidBatt);
+        g_battAdded = true;
+    }
+    else Shell_NotifyIconW(NIM_MODIFY, &g_nidBatt);
+}
+
+static void MaybeLowBatteryNotify()
+{
+    LONG st = InterlockedCompareExchange(&g_online, 0, 0);
+    LONG pct = InterlockedCompareExchange(&g_batteryPct, 0, 0);
+    LONG bst = InterlockedCompareExchange(&g_batteryStatus, 0, 0);
+    if (!g_pref.LowBatteryNotify || g_pause || st != ST_ONLINE || pct < 0 || bst == 3 || bst == 4 || bst == 26)
+    {
+        if (bst == 3 || bst == 4 || pct > 25) g_lowNotified = 0;
+        return;
+    }
+    if (pct > 25) { g_lowNotified = 0; return; }
+    if (pct <= 10 && g_lowNotified < 2)
+    {
+        g_lowNotified = 2;
+        TrayBalloon(L"耳机电量低", Fmt(L"MCHOSE V9 PRO 电量仅剩 %d%%，请尽快充电。", (int)pct));
+    }
+    else if (pct <= 20 && g_lowNotified < 1)
+    {
+        g_lowNotified = 1;
+        TrayBalloon(L"耳机电量偏低", Fmt(L"MCHOSE V9 PRO 电量剩余 %d%%，注意及时充电。", (int)pct));
+    }
+}
+
 static void TrayAdd(HWND hwnd)
 {
     memset(&g_nid, 0, sizeof(g_nid));
@@ -2187,6 +2664,7 @@ static void TrayAdd(HWND hwnd)
     g_nid.hIcon = g_trayIcon ? g_trayIcon : g_icon;
     wcscpy(g_nid.szTip, L"MCHOSE 耳机自动切换");
     Shell_NotifyIconW(NIM_ADD, &g_nid);
+    g_battAdded = false;   // 任务栏重建后第二个电量图标也要重新加
 }
 
 static void TrayUpdateTip()
@@ -2201,6 +2679,13 @@ static void TrayUpdateTip()
     else if (st == ST_ONLINE) { s = L"MCHOSE 耳机：已连接"; state = 0; }
     else if (st == ST_OFFLINE) { s = L"MCHOSE 耳机：已断开"; state = 1; }
     else { s = L"MCHOSE 耳机：检测中"; state = 3; }
+    LONG bpct = InterlockedCompareExchange(&g_batteryPct, 0, 0);
+    if (!g_pause && st == ST_ONLINE && bpct >= 0)
+    {
+        s += Fmt(L" · 电量 %d%%", (int)bpct);
+        const wchar_t* sn = BatteryStatusName((int)InterlockedCompareExchange(&g_batteryStatus, 0, 0));
+        if (sn[0]) s += std::wstring(L" · ") + sn;
+    }
     wcsncpy(g_nid.szTip, s.c_str(), 127);
     g_nid.szTip[127] = 0;
     g_nid.uFlags = NIF_TIP;
@@ -2218,6 +2703,8 @@ static void TrayUpdateTip()
         }
     }
     Shell_NotifyIconW(NIM_MODIFY, &g_nid);
+    TrayUpdateBattery();
+    MaybeLowBatteryNotify();
 }
 
 // ---------------- 检查更新（GitHub Release） ----------------
@@ -2370,6 +2857,22 @@ static void ShowMainWindow(HWND hwnd)
 static void ShowTrayMenu(HWND hwnd)
 {
     HMENU m = CreatePopupMenu();
+    LONG bpct = InterlockedCompareExchange(&g_batteryPct, 0, 0);
+    LONG bq = InterlockedCompareExchange(&g_batteryQuerying, 0, 0);
+    std::wstring bstat;
+    if (bq) bstat = L"V9 PRO 电量：查询中…";
+    else if (bpct >= 0)
+    {
+        bstat = Fmt(L"V9 PRO 电量：%d%%", (int)bpct);
+        const wchar_t* sn = BatteryStatusName((int)InterlockedCompareExchange(&g_batteryStatus, 0, 0));
+        if (sn[0]) bstat += std::wstring(L" · ") + sn;
+    }
+    else bstat = L"V9 PRO 电量：暂无数据";
+    AppendMenuW(m, MF_STRING | MF_DISABLED | MF_GRAYED, 0, bstat.c_str());
+    AppendMenuW(m, MF_STRING, 1006, L"立即获取电量");
+    AppendMenuW(m, MF_STRING | (g_pref.ShowBatteryTray ? MF_CHECKED : 0), 1007, L"托盘显示电量图标");
+    AppendMenuW(m, MF_STRING | (g_pref.LowBatteryNotify ? MF_CHECKED : 0), 1008, L"低电量提醒（20%/10%）");
+    AppendMenuW(m, MF_SEPARATOR, 0, NULL);
     AppendMenuW(m, MF_STRING, 1001, L"打开主界面");
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
     AppendMenuW(m, MF_STRING | (g_pause ? MF_CHECKED : 0), 1002, L"暂停监控");
@@ -2400,13 +2903,20 @@ static void SaveSettingsFromUI(HWND hwnd)
     else if (selOn - 1 < (int)g_eps.size()) g_pref.OnlineId = g_eps[selOn - 1].Id;
 
     Step_Commit(g_stepPoll);
-    g_pref.PollMs = g_step.value;
+    g_pref.PollMs = Step_GetValue(g_stepPoll);
+
+    Step_Commit(g_stepBattery);
+    int bp = Step_GetValue(g_stepBattery);
+    if (bp < 0) bp = 0;
+    if (bp > 1440) bp = 1440;
+    g_pref.BatteryPollMin = bp;
 
     g_pref.Pause = g_uiPause;
     InterlockedExchange(&g_pause, g_pref.Pause ? 1 : 0);
 
     PrefsSave();
-    LogAndNotify(Fmt(L"已保存：断连→%s，间隔 %d ms", g_pref.OfflineName.c_str(), g_pref.PollMs));
+    LogAndNotify(Fmt(L"已保存：断连→%s，间隔 %d ms，电量间隔 %d 分钟",
+        g_pref.OfflineName.c_str(), g_pref.PollMs, g_pref.BatteryPollMin));
     UpdateLabels(hwnd);
 }
 
@@ -2438,6 +2948,33 @@ static void DoButton(int idx, HWND hwnd)
         ShellExecuteW(hwnd, L"open", g_pref.Dir.c_str(), NULL, NULL, SW_SHOWNORMAL);
     }
     else if (id == BTN_REFRESH) { RefreshEndpointList(hwnd, true); UpdateLabels(hwnd); }
+    else if (id == BTN_BATTERY)
+    {
+        InterlockedExchange(&g_batteryReq, 1);
+        TrayUpdateTip();
+        UpdateLabels(hwnd);
+    }
+    else if (id == BTN_COPYLOG)
+    {
+        if (!g_editLog) return;
+        int len = GetWindowTextLengthW(g_editLog);
+        std::wstring t((size_t)len + 1, 0);
+        GetWindowTextW(g_editLog, &t[0], len + 1);
+        t.resize((size_t)len);
+        if (OpenClipboard(hwnd))
+        {
+            EmptyClipboard();
+            HGLOBAL hg = GlobalAlloc(GMEM_MOVEABLE, (len + 1) * sizeof(wchar_t));
+            if (hg)
+            {
+                wchar_t* dst = (wchar_t*)GlobalLock(hg);
+                if (dst) { memcpy(dst, t.c_str(), ((size_t)len + 1) * sizeof(wchar_t)); GlobalUnlock(hg); }
+                SetClipboardData(CF_UNICODETEXT, hg);
+            }
+            CloseClipboard();
+            Log(L"日志已复制到剪贴板");
+        }
+    }
 }
 
 static void CreateChildControls(HWND hwnd)
@@ -2455,9 +2992,18 @@ static void CreateChildControls(HWND hwnd)
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, 0, 0, 100, 22, hwnd, (HMENU)2003, g_hInst, NULL);
     g_chkPause = CreateWindowExW(0, L"BUTTON", L"暂停监控",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, 0, 0, 100, 22, hwnd, (HMENU)2004, g_hInst, NULL);
+    g_chkTrayBattery = CreateWindowExW(0, L"BUTTON", L"托盘显示电量图标",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, 0, 0, 100, 22, hwnd, (HMENU)2008, g_hInst, NULL);
+    g_chkLowBattery = CreateWindowExW(0, L"BUTTON", L"低电量提醒（20%/10%）",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, 0, 0, 100, 22, hwnd, (HMENU)2009, g_hInst, NULL);
 
     g_stepPoll = CreateWindowExW(0, STEP_CLASS, L"",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP, 0, 0, 96, 26, hwnd, (HMENU)2005, g_hInst, NULL);
+    Step_Init(g_stepPoll, 60, 3000, 20, g_pref.PollMs);
+
+    g_stepBattery = CreateWindowExW(0, STEP_CLASS, L"",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP, 0, 0, 76, 26, hwnd, (HMENU)2006, g_hInst, NULL);
+    Step_Init(g_stepBattery, 0, 1440, 1, g_pref.BatteryPollMin);
 
     g_editLog = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
         WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL,
@@ -2468,6 +3014,8 @@ static void CreateChildControls(HWND hwnd)
     SendMessageW(g_cmbOnline, WM_SETFONT, (WPARAM)g_fBody, TRUE);
     SendMessageW(g_chkAutoStart, WM_SETFONT, (WPARAM)g_fBody, TRUE);
     SendMessageW(g_chkPause, WM_SETFONT, (WPARAM)g_fBody, TRUE);
+    SendMessageW(g_chkTrayBattery, WM_SETFONT, (WPARAM)g_fBody, TRUE);
+    SendMessageW(g_chkLowBattery, WM_SETFONT, (WPARAM)g_fBody, TRUE);
     SendMessageW(g_editLog, WM_SETFONT, (WPARAM)g_fMono, TRUE);
 }
 
@@ -2491,7 +3039,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
         g_uiAutoStart = GetAutoStart();
         g_uiPause = g_pref.Pause;
+        g_uiTrayBattery = g_pref.ShowBatteryTray;
+        g_uiLowBattery = g_pref.LowBatteryNotify;
         Step_SetValue(g_stepPoll, g_pref.PollMs);
+        Step_SetValue(g_stepBattery, g_pref.BatteryPollMin);
 
         LayoutControls(hwnd);
         RefreshEndpointList(hwnd, false);
@@ -2509,6 +3060,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         const DRAWITEMSTRUCT* di = (const DRAWITEMSTRUCT*)lp;
         if (di && di->CtlID == 2003) DrawCheckOwner(di, g_uiAutoStart, L"开机自动启动（登录后在托盘静默运行）");
         else if (di && di->CtlID == 2004) DrawCheckOwner(di, g_uiPause, L"暂停监控");
+        else if (di && di->CtlID == 2008) DrawCheckOwner(di, g_uiTrayBattery, L"托盘显示电量图标");
+        else if (di && di->CtlID == 2009) DrawCheckOwner(di, g_uiLowBattery, L"低电量提醒（20%/10%）");
         return TRUE;
     }
 
@@ -2660,6 +3213,32 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             if (th) CloseHandle(th);
             return 0;
         }
+        if (id == 1006)
+        {
+            InterlockedExchange(&g_batteryReq, 1);
+            TrayUpdateTip();
+            return 0;
+        }
+        if (id == 1007)
+        {
+            g_pref.ShowBatteryTray = !g_pref.ShowBatteryTray;
+            g_uiTrayBattery = g_pref.ShowBatteryTray;
+            PrefsSave();
+            Log(Fmt(L"托盘显示电量图标 = %s", g_pref.ShowBatteryTray ? L"开" : L"关"));
+            if (g_chkTrayBattery) InvalidateRect(g_chkTrayBattery, NULL, TRUE);
+            TrayUpdateTip();
+            return 0;
+        }
+        if (id == 1008)
+        {
+            g_pref.LowBatteryNotify = !g_pref.LowBatteryNotify;
+            g_uiLowBattery = g_pref.LowBatteryNotify;
+            if (g_pref.LowBatteryNotify) g_lowNotified = 0;
+            PrefsSave();
+            Log(Fmt(L"低电量提醒 = %s", g_pref.LowBatteryNotify ? L"开" : L"关"));
+            if (g_chkLowBattery) InvalidateRect(g_chkLowBattery, NULL, TRUE);
+            return 0;
+        }
         if (id == 2003 && code == BN_CLICKED)
         {
             bool on = !g_uiAutoStart;
@@ -2679,6 +3258,26 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             TrayUpdateTip();
             InvalidateRect(g_chkPause, NULL, TRUE);
             InvalidateRect(hwnd, NULL, FALSE);
+        }
+        else if (id == 2008 && code == BN_CLICKED)
+        {
+            bool on = !g_uiTrayBattery;
+            g_uiTrayBattery = on;
+            g_pref.ShowBatteryTray = on;
+            PrefsSave();
+            Log(Fmt(L"托盘显示电量图标 = %s", on ? L"开" : L"关"));
+            InvalidateRect(g_chkTrayBattery, NULL, TRUE);
+            TrayUpdateTip();
+        }
+        else if (id == 2009 && code == BN_CLICKED)
+        {
+            bool on = !g_uiLowBattery;
+            g_uiLowBattery = on;
+            g_pref.LowBatteryNotify = on;
+            if (on) g_lowNotified = 0;
+            PrefsSave();
+            Log(Fmt(L"低电量提醒 = %s", on ? L"开" : L"关"));
+            InvalidateRect(g_chkLowBattery, NULL, TRUE);
         }
         return 0;
     }
@@ -2798,6 +3397,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         SendMessageW(g_cmbOnline, WM_SETFONT, (WPARAM)g_fBody, TRUE);
         SendMessageW(g_chkAutoStart, WM_SETFONT, (WPARAM)g_fBody, TRUE);
         SendMessageW(g_chkPause, WM_SETFONT, (WPARAM)g_fBody, TRUE);
+        SendMessageW(g_chkTrayBattery, WM_SETFONT, (WPARAM)g_fBody, TRUE);
+        SendMessageW(g_chkLowBattery, WM_SETFONT, (WPARAM)g_fBody, TRUE);
         SendMessageW(g_editLog, WM_SETFONT, (WPARAM)g_fMono, TRUE);
         LayoutControls(hwnd);
         RECT* pr = (RECT*)lp;
@@ -2805,6 +3406,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             SWP_NOZORDER | SWP_NOACTIVATE);
         InvalidateRect(hwnd, NULL, TRUE);
         if (g_stepPoll) InvalidateRect(g_stepPoll, NULL, TRUE);
+        if (g_stepBattery) InvalidateRect(g_stepBattery, NULL, TRUE);
         return 0;
     }
 
@@ -2824,6 +3426,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_DESTROY:
         if (g_dd.hwnd) DD_Close();
         if (g_trayIcon) { DestroyIcon(g_trayIcon); g_trayIcon = NULL; }
+        if (g_battIcon) { DestroyIcon(g_battIcon); g_battIcon = NULL; }
+        if (g_battAdded) { Shell_NotifyIconW(NIM_DELETE, &g_nidBatt); g_battAdded = false; }
         KillTimer(hwnd, 1);
         Shell_NotifyIconW(NIM_DELETE, &g_nid);
         PostQuitMessage(0);
@@ -2877,6 +3481,53 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int)
             Log(Fmt(L"[自检]   [%d] %s  %s", (int)i, eps[i].Name.c_str(), eps[i].Id.c_str()));
         CoUninitialize();
         return 0;
+    }
+
+    // 电量诊断：发送一次 55 65 01，打印原始回复后退出
+    // 退出码：0 成功 / 2 未找到接收器或型号不支持 / 3 无有效回复
+    if (wcsstr(lpCmdLine, L"--probe-battery") != NULL)
+    {
+        std::wstring out;
+        int code = 0;
+        Probe probe;
+        if (!probe.Open())
+        {
+            out = L"[电量诊断] 未找到 MCHOSE 接收器的探针通道（接收器未插或已被其它程序占用）";
+            code = 2;
+        }
+        else if (!probe.batteryOk)
+        {
+            out = L"[电量诊断] 当前接收器不是 V9 PRO（PID_385D），不发送电量查询";
+            code = 2;
+        }
+        else
+        {
+            int pct = -1, st = -1;
+            int r = probe.AskBattery(800, &pct, &st);
+            if (r == 1)
+            {
+                out = Fmt(L"[电量诊断] 原始回复: 55 65 %02X %02X（电量 %d%%，状态 %d %s）",
+                    pct, st, pct, st, BatteryStatusName(st));
+                code = 0;
+            }
+            else
+            {
+                out = Fmt(L"[电量诊断] 800ms 内没有收到有效的 55 65 电量回复（结果=%d，可能固件不支持或耳机休眠）", r);
+                code = 3;
+            }
+        }
+        probe.Close();
+        Log(out);
+        AttachConsole(ATTACH_PARENT_PROCESS);
+        HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
+        if (hOut && hOut != INVALID_HANDLE_VALUE)
+        {
+            std::wstring line = out + L"\r\n";
+            DWORD written = 0;
+            WriteConsoleW(hOut, line.c_str(), (DWORD)line.size(), &written, NULL);
+        }
+        CoUninitialize();
+        return code;
     }
 
     // 单实例
@@ -2955,7 +3606,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int)
 
     g_taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
 
-    int w = S(520), h = S(630);
+    int w = S(520), h = S(660);
     RECT rc = { 0, 0, w, h };
     AdjustWindowRectEx(&rc, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, FALSE, 0);
     int ww = rc.right - rc.left, wh = rc.bottom - rc.top;

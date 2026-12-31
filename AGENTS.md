@@ -21,13 +21,13 @@
 ## 1. 目录结构
 
 ```
-CSharp/Program.cs        引擎：HID 探针、音频端点 COM、配置、托盘、日志、单实例
+CSharp/Program.cs        引擎：HID 探针、音频端点 COM、手机音频 WinRT 反射、配置、托盘、日志、单实例
 CSharp/ui.cs             WinForms 主界面（卡片布局、自绘圆角按钮、日志框）
 CSharp/app.manifest      DPI 感知声明（permonitorv2）—— 缺了它 150% 缩放下字体整个发虚
 CSharp/app.ico           图标（9 档尺寸）
 CSharp/build.bat         本地编译脚本
 
-Cpp/mchose.cpp           单文件 C++ 版，功能与 C# 版等价（约 1600 行）
+Cpp/mchose.cpp           单文件 C++ 版，功能与 C# 版等价（Win32 + WinRT ABI 手写调用）
 Cpp/res.rc               图标资源
 Cpp/build.bat            MinGW 编译脚本
 
@@ -81,6 +81,8 @@ Windows 上能观察到的所有「耳机状态」信号，对 2.4G 接收器**�
 改完这四处，功能就应该能跑。如果跑不起来，问题几乎一定在 ③④ 的抓包结论上，回第 4 节重抓。
 
 **关于电量功能（v1.0.16，仅 V9 PRO 辅助功能）**：电量查询只对路径里带 `PID_385D` 的接收器启用，命令是只读的 `55 65 01`，回复 `55 65 <percent 0~100> <status>`（`2=使用中 / 3=充电中 / 4=已充满 / 26=休眠`）。适配别的型号时，要么把 `batteryOk` 判断改成新型号的 PID 并确认它支持同样命令，要么直接禁用这个辅助功能；**不要给未知型号盲发 `55 65 01`**。电量查询和 `55 11` 探针串行共用同一个 HID 句柄，任何情况下都不能影响断连判定，超时必须压到 300ms 左右。
+
+**关于手机蓝牙音频（v1.1.0，辅助功能，与耳机型号无关）**：两版都直接调用 Windows 10 2004+ 的 `Windows.Media.Audio.AudioPlaybackConnection`（A2DP Sink），把已配对手机的蓝牙音频接到电脑。C# 在 `Program.cs` 的 `WinRtPhone` / `PhoneAudio` 类里通过反射调用 WinRT（避免依赖完整 Windows SDK）；C++ 在 `mchose.cpp` 的手机音频区段里手写 WinRT ABI 结构 + 动态从 `combase.dll` 取 `RoInitialize` / `RoGetActivationFactory` / `WindowsCreateString` 等函数，因为 MinGW 没有 `windows.media.audio.h`。`PhoneAudio` 后台线程（C#）/ `PhoneAudioProc`（C++）是独立状态机，串行处理枚举/连接/断开/重试；`ApplyOnline` 确认耳机就绪后 `PhoneSetHeadsetReady(true)`，`ApplyOffline` 开头 `PhoneSetHeadsetReady(false)`，暂停/退出时 `PhoneSyncConfig()` / `PhoneStop()` 通知线程释放连接。**手机音频线程绝不能阻塞 100ms HID 探针循环，断连判定与切换逻辑不能依赖它。** 新机型适配不需要改手机音频部分（设备由用户在界面选择）。
 
 ---
 
@@ -166,6 +168,10 @@ PauseMonitor=0
 BatteryPollMin=15                  ; 自动查电量的分钟数，0=关闭自动查询
 ShowBatteryTray=1                  ; 第二个托盘电量图标
 LowBatteryNotify=1                 ; 20% / 10% 低电量气泡
+PhoneAudioAuto=0                   ; 耳机连上时自动连接手机蓝牙音频（0=只手动）
+PhoneAudioDeviceId=                ; 已选手机的 WinRT 设备 ID（界面选择后自动保存）
+PhoneAudioDeviceName=              ; 已选手机显示名
+PhoneAudioDisconnectOffline=1      ; 耳机断开时同时断开手机音频
 ```
 
 端点 ID 可以从「声音设置」的注册表看，也可以直接在界面下拉框里选（推荐，不用手写 GUID）。
@@ -180,16 +186,17 @@ LowBatteryNotify=1                 ; 20% / 10% 低电量气泡
 & "$env:SystemRoot\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /target:winexe /platform:anycpu /optimize+ `
   /win32icon:"app.ico" /win32manifest:"app.manifest" `
   /out:"MCHOSE-AutoSwitch.exe" `
-  /r:System.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll `
+  /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.Runtime.WindowsRuntime.dll `
   Program.cs ui.cs
 ```
 
-**两个必须注意的点**：
+**三个必须注意的点**：
 
 1. **`/win32manifest:app.manifest` 不能省**。只用 P/Invoke 调 `SetProcessDpiAwarenessContext` 而不嵌 manifest，窗口仍会按 100% 布局在 150% 屏幕上被位图拉伸 —— 字体就是糊的。
 2. **编译前先杀掉正在运行的进程**，否则文件被占用会编译失败。
+3. **`/r:System.Runtime.WindowsRuntime.dll` 不能省**（v1.1.0 起）：手机音频用 `System.WindowsRuntimeSystemExtensions.AsTask<T>` 等待 WinRT 异步枚举，该类型在这个程序集里；本机 `C:\Windows\Microsoft.NET\Framework64\v4.0.30319\` 和 `windows-latest` 都有。
 
-编译器是 .NET Framework 4.x 的 csc，语法上限约 **C# 5**：不能用字符串插值 `$"..."`、不能用 `?.`、不能用 `nameof`。
+编译器是 .NET Framework 4.x 的 csc，语法上限约 **C# 5**：不能用字符串插值 `$"..."`、不能用 `?.`、不能用 `nameof`。手机音频的 WinRT 调用全部走反射（`WinRtPhone`），不要直接写 `AudioPlaybackConnection` 类型名——本地没有完整 WinRT 元数据，csc 编不过。
 
 ### C++ 版（MinGW-w64 / MSYS2 / w64devkit）
 
@@ -200,7 +207,7 @@ g++ mchose.cpp res.o -o MCHOSE-AutoSwitch-Cpp.exe -std=c++17 -O2 -municode -mwin
   -luser32 -lgdi32 -ladvapi32 -lwinmm -lpsapi -lwinhttp
 ```
 
-`-municode` 必需（入口是 `wWinMain`），`-static` 保证不依赖 libgcc/libstdc++ DLL，`-lwinhttp` 是「检查更新」用的 WinHTTP。
+`-municode` 必需（入口是 `wWinMain`），`-static` 保证不依赖 libgcc/libstdc++ DLL，`-lwinhttp` 是「检查更新」用的 WinHTTP。手机音频不需要新增链接库：WinRT 函数是运行时 `LoadLibraryW(L"combase.dll")` + `GetProcAddress` 取的。
 
 ### 没有编译器怎么办
 
@@ -220,6 +227,7 @@ CI 两个 job 在编译后各有一个「代码签名」步骤：读 secrets `SI
 | 验证音频切换链路 | `MCHOSE-AutoSwitch.exe --test-switch`：立即切一次默认设备后退出，日志里会打印目标 / 当前 / 返回值 / 是否生效 |
 | 验证 COM 接口（仅 C++） | `MCHOSE-AutoSwitch-Cpp.exe --selftest`：把自己设为默认端点再读回确认，打印 `SetDefaultEndpoint(自身) => r0=... r1=... r2=...`，`0x00000000` 是 S_OK |
 | 诊断 V9 PRO 电量协议 | 先退出主程序，再运行 `MCHOSE-AutoSwitch.exe --probe-battery` 或 `MCHOSE-AutoSwitch-Cpp.exe --probe-battery`：发一次 `55 65 01`，日志写入原始回复/电量/状态，退出码 0 成功 / 2 未找到或不支持 / 3 无有效回复 |
+| 验证手机音频（A2DP Sink） | 主界面「手机蓝牙音频」卡片点「刷新」应枚举到已配对手机；点「立即连接」/勾选自动连接后日志出现 `[手机音频] 开始连接：<手机名>` → `[手机音频] 已连接：<手机名>`；暂停监控或退出时出现断开日志。测试时先退出 `AudioPlaybackConnector64.exe`，避免双方抢同一个手机 A2DP Sink |
 | 看运行状态 | `%APPDATA%\<程序名>\app.log`，每约 60 秒一行 `[心跳]` |
 | 抓界面截图（自动化） | 先给 PowerShell 宿主调 `SetProcessDpiAwarenessContext(-4)`，再 `PrintWindow(hwnd, hdc, 0)`；`FindWindowW` 传 class 必须用 `[NullString]::Value`（传 `$null` 会变空串匹配不到） |
 
@@ -253,6 +261,10 @@ CI 两个 job 在编译后各有一个「代码签名」步骤：读 secrets `SI
 24. **C++ 自绘步进器每个 HWND 各自保存状态**：v1.0.16 有「检测间隔」和「电量间隔」两个步进器，原来的全局 `g_step` 会让两个控件互相改值。现在状态挂在 `GWLP_USERDATA`，`Step_Init()` 初始化、`WM_NCDESTROY` 释放，新增步进器必须调用 `Step_Init`，取值用 `Step_GetValue(hwnd)`；C# 版是 `Stepper` 控件实例各管各的。
 25. **电量时间显示用本地时间**：C# 存 `DateTime.Now.Ticks`（别用 `UtcNow`，否则界面会显示成 UTC 时间且被误判为过期）；C++ 用 `GetLocalTime` 的当日秒数 + `GetTickCount64()/1000` 判断过期。过期阈值 `max(BatteryPollMin*2, 30)` 分钟。
 26. **第二个托盘图标要处理任务栏重建和退出**：C# 用 `_niBattery`，退出时必须 `Visible = false` + `Dispose()` 并 `Dispose()` 旧 `_battIcon`；C++ 在 `TrayAdd()` 里把 `g_battAdded` 重置为 false，`TaskbarCreated` 后才会重新 `NIM_ADD` 第二个图标，退出时 `NIM_DELETE` + `DestroyIcon(g_battIcon)`，否则残留幽灵图标或泄漏 HICON。低电量提醒在充满/充电/电量回到 25% 以上后要复位，否则下次低电量不再提醒。
+27. **手机音频不能拖慢 HID 探针**：WinRT 枚举/连接/断开全部放在独立后台线程（C# `PhoneAudio` / C++ `PhoneAudioProc`），不要放到 `Loop()` / `EngineProc` 里同步调用。`Open()` 可能因手机不在附近而阻塞数秒；`ApplyOnline` 只在确认耳机就绪后 `SetHeadsetReady(true)`，`ApplyOffline` 开头先 `SetHeadsetReady(false)`，两者都不等手机音频结果。手机音频失败只更新状态/日志，绝不能改 `g_online` / `fail`。
+28. **C# 反射调 WinRT 的坑**：`Type.GetType` 必须用完整命名空间 `ns + "." + name + ", " + ns + ", ContentType=WindowsRuntime"`，只写 `name, ns` 返回 null；`DeviceInformation.FindAllAsync` 在投影里有多个同名重载（`DeviceClass` / `string`），必须按 `ParameterType.IsInstanceOfType(arg)` 选参数匹配的重载，不能只按参数个数；`AudioPlaybackConnection.GetDeviceSelector()` 返回 AQS 字符串，用 `FindAllAsync(string)`；异步结果用 `System.WindowsRuntimeSystemExtensions.AsTask<T>` 的泛型反射等待。
+29. **C++ 调 WinRT 的 ABI 坑**：MinGW 没有 `windows.media.audio.h`，不要 include；IID 见 `mchose.cpp` 手机音频区段（`IAudioPlaybackConnectionStatics` / `IDeviceInformationStatics` / `IAsyncInfo` / `IClosable`）；`AudioPlaybackConnection` 的 `Open()` 是同步方法，返回 `IAudioPlaybackConnectionOpenResult`，`Status` 0=成功 / 1=请求超时 / 2=系统拒绝 / 3=未知失败；关闭用 `IClosable::Close()`；`DeviceInformationCollection` 默认接口是 `IVectorView<DeviceInformation>`（GetAt 槽 6、Size 槽 7）；`IAsyncOperation<T>` 不继承 `IAsyncInfo`，要 QI `IAsyncInfo` 后轮询 `Status`（0=Started/1=Completed/2=Canceled/3=Error），再调槽 8 `GetResults`。改 ABI 声明后务必核对 windows-rs 的 `*_Vtbl` 槽位顺序，**每个方法签名/槽位错一个都会崩**。
+30. **音频 A2DP Sink 只能有一个程序在抢**：`AudioPlaybackConnector64.exe` 如果也连着同一部手机，两边同时连接/断开可能互相踢掉或连接超时。程序启动/连接前不要依赖另一个程序；文档里已提醒用户退出并取消它的开机自启。手机音频默认关闭（`PhoneAudioAuto=0`），用户勾选一次后写入各自配置；刷新枚举手机时不要在主线程阻塞，C# 用线程池 + `BeginInvoke`，C++ 用临时线程 + `WM_APP_PHONE_DEVS`（`WM_APP+5`）回主线程更新下拉框。
 
 ---
 
@@ -269,6 +281,7 @@ CI 两个 job 在编译后各有一个「代码签名」步骤：读 secrets `SI
 - [ ] 关闭主界面再打开，日志停在最新一行，内存不持续涨
 - [ ] 开机自启勾上后，重启电脑托盘有图标
 - [ ] 电量辅助（V9 PRO）：`--probe-battery` 退出码 0 且日志有 `55 65 xx xx`；主界面显示电量/状态/更新时间；等一个间隔或点「立即获取」能刷新；第二个托盘电量图标数字与界面一致；关闭「托盘显示电量图标」后第二图标消失；断连/重连延迟不受影响（仍约 300~400 ms）；暂停监控、接收器未插、「电量间隔=0」时提示正确；`复制日志`能写入剪贴板
+- [ ] 手机蓝牙音频：界面能枚举到已配对手机；勾选自动连接（或点立即连接）后日志出现「开始连接」→「已连接」，状态变绿、按钮变「立即断开」；耳机关机断开后日志出现「耳机已断开，已断开手机音频」（若关闭「耳机断开时同时断开」则保留连接并显示「已保留连接」）；耳机恢复后自动重连；暂停监控/退出时断开；暂停或退出后再看默认播放设备，手机音频不应占用；探测断连延迟仍约 300~400 ms；无手机/不支持系统时只显示提示不影响原功能
 
 ---
 

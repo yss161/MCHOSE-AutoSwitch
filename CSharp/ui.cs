@@ -4,6 +4,7 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Threading;
 using System.Windows.Forms;
 
 namespace MchoseAutoSwitch
@@ -1058,9 +1059,15 @@ namespace MchoseAutoSwitch
         private Label _lblConflictBody;
         private System.Windows.Forms.Timer _guardTimer;
         private PillButton _btnSave, _btnTest, _btnRefresh, _btnLogDir, _btnBattery, _btnCopyLog;
+        private PillButton _btnPhoneRefresh, _btnPhoneConnect;
+        private Label _lblPhoneStatus;
+        private CheckBox _chkPhoneAuto, _chkPhoneOffline;
+        private ComboBox _cmbPhone;
         private SmoothDropPopup _drop;
-        private ComboHook _hookOffline, _hookOnline;
+        private ComboHook _hookOffline, _hookOnline, _hookPhone;
         private bool _syncingToggles;
+        private bool _syncingPhone;
+        private List<PhoneDevice> _phoneDevs = new List<PhoneDevice>();
 
         // 字体只建一次并复用：每开一次界面 new 十几个 Font 会不断累积 GDI 句柄
         private static Font F(float size) { return FontCache.Get("Microsoft YaHei UI", size, FontStyle.Regular); }
@@ -1103,7 +1110,7 @@ namespace MchoseAutoSwitch
             StartPosition = FormStartPosition.CenterScreen;
             Font = F(9f);
             BackColor = BgColor;
-            ClientSize = new Size(Dpi.S(520), Dpi.S(660));
+            ClientSize = new Size(Dpi.S(520), Dpi.S(838));
 
             DoubleBuffered = true;
 
@@ -1255,6 +1262,7 @@ namespace MchoseAutoSwitch
                 Prefs.PauseMonitor = _chkPause.Checked;
                 Prefs.Save();
                 Prefs.Log("暂停监控 = " + (_chkPause.Checked ? "是" : "否"));
+                _engine.RefreshPhoneAudio();
                 UpdateLabels();
             };
             B(_chkPause, 18, 64, 110, 22);
@@ -1334,16 +1342,122 @@ namespace MchoseAutoSwitch
             card3.Controls.Add(_chkLowBattery);
             _syncingToggles = false;
 
+            // ---------- 手机蓝牙音频（A2DP Sink，辅助功能） ----------
+            CardPanel card4 = new CardPanel();
+            B(card4, 16, 506, 488, 168);
+            Controls.Add(card4);
+
+            Label capPhone = Caption("手机蓝牙音频（A2DP Sink）");
+            B(capPhone, 18, 12, 300, 16);
+            card4.Controls.Add(capPhone);
+
+            _lblPhoneStatus = new Label();
+            _lblPhoneStatus.Font = F(9.5f, FontStyle.Bold);
+            _lblPhoneStatus.ForeColor = TextMuted;
+            _lblPhoneStatus.BackColor = Color.Transparent;
+            _lblPhoneStatus.AutoEllipsis = true;
+            _lblPhoneStatus.Text = "手机音频：未启用";
+            B(_lblPhoneStatus, 18, 33, 452, 22);
+            card4.Controls.Add(_lblPhoneStatus);
+
+            _syncingToggles = true;
+            _chkPhoneAuto = new CheckBox();
+            _chkPhoneAuto.Text = "耳机连上时自动连接手机";
+            _chkPhoneAuto.Font = F(9f);
+            _chkPhoneAuto.ForeColor = TextMain;
+            _chkPhoneAuto.BackColor = Color.Transparent;
+            _chkPhoneAuto.Checked = Prefs.PhoneAudioAuto;
+            _chkPhoneAuto.CheckedChanged += delegate
+            {
+                if (_syncingToggles) return;
+                Prefs.PhoneAudioAuto = _chkPhoneAuto.Checked;
+                Prefs.Save();
+                Prefs.Log("手机音频自动连接 = " + (Prefs.PhoneAudioAuto ? "开" : "关"));
+                _engine.RefreshPhoneAudio();
+                UpdateLabels();
+            };
+            B(_chkPhoneAuto, 18, 60, 244, 22);
+            card4.Controls.Add(_chkPhoneAuto);
+
+            _chkPhoneOffline = new CheckBox();
+            _chkPhoneOffline.Text = "耳机断开时同时断开";
+            _chkPhoneOffline.Font = F(9f);
+            _chkPhoneOffline.ForeColor = TextMain;
+            _chkPhoneOffline.BackColor = Color.Transparent;
+            _chkPhoneOffline.Checked = Prefs.PhoneAudioDisconnectOffline;
+            _chkPhoneOffline.CheckedChanged += delegate
+            {
+                if (_syncingToggles) return;
+                Prefs.PhoneAudioDisconnectOffline = _chkPhoneOffline.Checked;
+                Prefs.Save();
+                Prefs.Log("耳机断开时断开手机音频 = " + (Prefs.PhoneAudioDisconnectOffline ? "开" : "关"));
+                _engine.RefreshPhoneAudio();
+                UpdateLabels();
+            };
+            B(_chkPhoneOffline, 266, 60, 206, 22);
+            card4.Controls.Add(_chkPhoneOffline);
+            _syncingToggles = false;
+
+            Label lPhone = Body("手机设备", 9f, TextSub);
+            B(lPhone, 18, 93, 58, 20);
+            card4.Controls.Add(lPhone);
+
+            _cmbPhone = new ComboBox();
+            _cmbPhone.DropDownStyle = ComboBoxStyle.DropDownList;
+            _cmbPhone.Font = F(9f);
+            _cmbPhone.FlatStyle = FlatStyle.System;
+            _cmbPhone.SelectedIndexChanged += delegate
+            {
+                if (_syncingPhone) return;
+                PhoneDevice pd = _cmbPhone.SelectedItem as PhoneDevice;
+                if (pd == null || pd.Id.Length == 0) return;
+                if (Prefs.PhoneAudioDeviceId == pd.Id && Prefs.PhoneAudioDeviceName == pd.Name) return;
+                Prefs.PhoneAudioDeviceId = pd.Id;
+                Prefs.PhoneAudioDeviceName = pd.Name;
+                Prefs.Save();
+                Prefs.Log("手机音频设备 = " + pd.Name);
+                _engine.RefreshPhoneAudio();
+                UpdateLabels();
+            };
+            B(_cmbPhone, 78, 88, 306, 26);
+            card4.Controls.Add(_cmbPhone);
+
+            _hookPhone = new ComboHook(this, _cmbPhone);
+            _hookPhone.AssignHandle(_cmbPhone.Handle);
+
+            _btnPhoneRefresh = new PillButton(false);
+            _btnPhoneRefresh.Text = "刷新";
+            B(_btnPhoneRefresh, 392, 86, 80, 30);
+            _btnPhoneRefresh.Click += delegate { LoadPhoneDevices(true); };
+            card4.Controls.Add(_btnPhoneRefresh);
+
+            Label phoneHint = Body("需先在系统设置里把手机和电脑蓝牙配对", 8.5f, TextMuted);
+            B(phoneHint, 18, 126, 330, 20);
+            card4.Controls.Add(phoneHint);
+
+            _btnPhoneConnect = new PillButton(false);
+            _btnPhoneConnect.Text = "立即连接";
+            B(_btnPhoneConnect, 366, 122, 104, 30);
+            _btnPhoneConnect.Click += delegate
+            {
+                if (_engine.Phone.Status == PhoneAudio.StConnected || _engine.Phone.Status == PhoneAudio.StConnecting)
+                    _engine.RequestPhoneDisconnect();
+                else
+                    _engine.RequestPhoneConnect();
+                UpdateLabels();
+            };
+            card4.Controls.Add(_btnPhoneConnect);
+
             // ---------- 按钮 ----------
             _btnSave = new PillButton(true);
             _btnSave.Text = "保存并应用";
-            B(_btnSave, 16, 506, 126, 38);
+            B(_btnSave, 16, 684, 126, 38);
             _btnSave.Click += delegate { SaveSettings(); };
             Controls.Add(_btnSave);
 
             _btnTest = new PillButton(false);
             _btnTest.Text = "立即切到所选设备";
-            B(_btnTest, 150, 506, 158, 38);
+            B(_btnTest, 150, 684, 158, 38);
             _btnTest.Click += delegate
             {
                 Endpoint ep = _cmbOffline.SelectedItem as Endpoint;
@@ -1355,7 +1469,7 @@ namespace MchoseAutoSwitch
 
             _btnCopyLog = new PillButton(false);
             _btnCopyLog.Text = "复制日志";
-            B(_btnCopyLog, 316, 506, 86, 38);
+            B(_btnCopyLog, 316, 684, 86, 38);
             _btnCopyLog.Click += delegate
             {
                 try
@@ -1369,7 +1483,7 @@ namespace MchoseAutoSwitch
 
             _btnLogDir = new PillButton(false);
             _btnLogDir.Text = "打开数据目录";
-            B(_btnLogDir, 410, 506, 94, 38);
+            B(_btnLogDir, 410, 684, 94, 38);
             _btnLogDir.Click += delegate
             {
                 try { System.Diagnostics.Process.Start("explorer.exe", "\"" + Prefs.Dir + "\""); } catch { }
@@ -1386,7 +1500,7 @@ namespace MchoseAutoSwitch
             _txtLog.ForeColor = Color.FromArgb(0x4A, 0x55, 0x63);
             _txtLog.Font = FontCache.Get("Consolas", 8.5f, FontStyle.Regular);
             _txtLog.WordWrap = false;
-            B(_txtLog, 16, 554, 488, 90);
+            B(_txtLog, 16, 732, 488, 90);
             Controls.Add(_txtLog);
 
             _engine.OnLog += OnEngineLog;
@@ -1394,6 +1508,7 @@ namespace MchoseAutoSwitch
             _engine.OnSwitched += OnEngineSwitched;
 
             LoadEndpoints(false);
+            LoadPhoneDevices(false);
             UpdateLabels();
             LoadRecentLog();
             CommitIfEmpty();
@@ -1655,6 +1770,166 @@ namespace MchoseAutoSwitch
                 : ("监控：运行中 · 每 " + Prefs.PollMs + " ms 检测一次");
             _lblTarget.Text = "监控目标：" + TargetText();
             UpdateBatteryLabel();
+            UpdatePhoneLabel();
+        }
+
+        private void UpdatePhoneLabel()
+        {
+            if (_lblPhoneStatus == null) return;
+            int st = _engine.Phone.Status;
+            string detail = _engine.Phone.Detail ?? "";
+            string dev = _engine.Phone.DeviceName ?? "";
+            Color green = Color.FromArgb(0x10, 0x98, 0x6A);
+            Color red = Color.FromArgb(0xD6, 0x58, 0x58);
+            Color orange = Color.FromArgb(0xC9, 0x7A, 0x16);
+            Color teal = Color.FromArgb(0x2E, 0x94, 0x8C);
+            Color col = TextMuted;
+            string txt;
+            if (!WinRtPhone.Supported())
+            {
+                txt = "手机音频：当前系统不支持（需 Windows 10 2004 及以上）";
+                col = TextMuted;
+            }
+            else if (st == PhoneAudio.StConnected)
+            {
+                txt = "手机音频：已连接" + (dev.Length > 0 ? " · " + dev : "");
+                if (detail.Length > 0 && detail.IndexOf("保留") >= 0) txt += "（" + detail + "）";
+                col = green;
+            }
+            else if (st == PhoneAudio.StConnecting)
+            {
+                txt = "手机音频：正在连接" + (dev.Length > 0 ? " · " + dev : "") + "…";
+                col = teal;
+            }
+            else if (st == PhoneAudio.StError)
+            {
+                txt = "手机音频：" + (detail.Length > 0 ? detail : "连接失败");
+                col = red;
+            }
+            else if (st == PhoneAudio.StPaused)
+            {
+                txt = "手机音频：监控已暂停";
+                col = TextMuted;
+            }
+            else if (st == PhoneAudio.StUnsupported)
+            {
+                txt = "手机音频：" + (detail.Length > 0 ? detail : "当前系统不支持");
+                col = TextMuted;
+            }
+            else
+            {
+                if (detail.Length > 0)
+                {
+                    txt = "手机音频：" + detail;
+                    if (detail.IndexOf("未选择") >= 0 || detail.IndexOf("未启用") >= 0) col = orange;
+                }
+                else txt = "手机音频：未启用";
+                col = TextMuted;
+            }
+            _lblPhoneStatus.Text = txt;
+            _lblPhoneStatus.ForeColor = col;
+
+            if (_btnPhoneConnect != null)
+            {
+                bool connected = st == PhoneAudio.StConnected || st == PhoneAudio.StConnecting;
+                _btnPhoneConnect.Text = connected ? "立即断开" : "立即连接";
+                PhoneDevice pd = _cmbPhone == null ? null : _cmbPhone.SelectedItem as PhoneDevice;
+                bool hasDev = pd != null && pd.Id.Length > 0;
+                bool online = _engine.Online == true && !Prefs.PauseMonitor;
+                _btnPhoneConnect.Enabled = WinRtPhone.Supported() && hasDev && (connected || online);
+            }
+        }
+
+        private void LoadPhoneDevices(bool notify)
+        {
+            if (!WinRtPhone.Supported())
+            {
+                ApplyPhoneDevices(new List<PhoneDevice>(), "当前系统不支持", notify);
+                return;
+            }
+            if (_btnPhoneRefresh != null) { _btnPhoneRefresh.Enabled = false; _btnPhoneRefresh.Text = "查找中"; }
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                string err;
+                List<PhoneDevice> devs = WinRtPhone.ListDevices(out err);
+                try
+                {
+                    if (!IsDisposed && IsHandleCreated)
+                        BeginInvoke(new Action(delegate { ApplyPhoneDevices(devs, err, notify); }));
+                }
+                catch { }
+            });
+        }
+
+        private void ApplyPhoneDevices(List<PhoneDevice> devs, string err, bool notify)
+        {
+            if (IsDisposed) return;
+            if (_btnPhoneRefresh != null) { _btnPhoneRefresh.Enabled = true; _btnPhoneRefresh.Text = "刷新"; }
+            if (devs == null) devs = new List<PhoneDevice>();
+            _phoneDevs = devs;
+
+            string savedId = Prefs.PhoneAudioDeviceId ?? "";
+            if (_cmbPhone.SelectedItem is PhoneDevice)
+            {
+                PhoneDevice cur = (PhoneDevice)_cmbPhone.SelectedItem;
+                if (cur.Id.Length > 0 && cur.Name.IndexOf("不可用") < 0) savedId = cur.Id;
+            }
+
+            _syncingPhone = true;
+            _cmbPhone.Items.Clear();
+            int sel = -1;
+            foreach (PhoneDevice d in devs)
+            {
+                _cmbPhone.Items.Add(d);
+                if (d.Id == savedId) sel = _cmbPhone.Items.Count - 1;
+            }
+            if (devs.Count > 0)
+            {
+                _cmbPhone.Enabled = true;
+                if (sel < 0 && savedId.Length > 0)
+                {
+                    // 之前选过的手机当前没搜索到：保留在列表里提示，不擅自换设备
+                    string nm = string.IsNullOrEmpty(Prefs.PhoneAudioDeviceName) ? "上次选择的手机" : Prefs.PhoneAudioDeviceName;
+                    _cmbPhone.Items.Add(new PhoneDevice { Id = savedId, Name = nm + "（当前不可用）" });
+                    sel = _cmbPhone.Items.Count - 1;
+                }
+                if (sel < 0) sel = 0;
+                _cmbPhone.SelectedIndex = sel;
+            }
+            else
+            {
+                string ph = string.IsNullOrEmpty(err) ? "未找到已配对手机" : ("查找失败：" + err);
+                if (savedId.Length > 0)
+                {
+                    string nm = string.IsNullOrEmpty(Prefs.PhoneAudioDeviceName) ? "上次选择的手机" : Prefs.PhoneAudioDeviceName;
+                    _cmbPhone.Items.Add(new PhoneDevice { Id = savedId, Name = nm + "（不可用）" });
+                    _cmbPhone.SelectedIndex = 0;
+                }
+                else
+                {
+                    _cmbPhone.Items.Add(new PhoneDevice { Id = "", Name = ph });
+                    _cmbPhone.SelectedIndex = 0;
+                }
+                _cmbPhone.Enabled = false;
+            }
+            _syncingPhone = false;
+
+            PhoneDevice chosen = _cmbPhone.SelectedItem as PhoneDevice;
+            if (chosen != null && chosen.Id.Length > 0 && chosen.Name.IndexOf("不可用") < 0
+                && (chosen.Id != Prefs.PhoneAudioDeviceId || chosen.Name != Prefs.PhoneAudioDeviceName))
+            {
+                Prefs.PhoneAudioDeviceId = chosen.Id;
+                Prefs.PhoneAudioDeviceName = chosen.Name;
+                Prefs.Save();
+                if (notify) Prefs.Log("选择手机音频设备：" + chosen.Name);
+            }
+            _engine.RefreshPhoneAudio();
+            if (notify)
+            {
+                if (devs.Count > 0) Prefs.Log("已找到 " + devs.Count + " 台已配对手机");
+                else Prefs.Log("未找到已配对手机" + (string.IsNullOrEmpty(err) ? "" : "：" + err));
+            }
+            UpdateLabels();
         }
 
         private void UpdateBatteryLabel()
@@ -1738,7 +2013,7 @@ namespace MchoseAutoSwitch
         private void ApplyDpiLayout()
         {
             ApplyDpiTo(this);
-            ClientSize = new Size(Dpi.S(520), Dpi.S(660));
+            ClientSize = new Size(Dpi.S(520), Dpi.S(838));
             Invalidate(true);
         }
 
@@ -1835,12 +2110,21 @@ namespace MchoseAutoSwitch
             Prefs.ShowBatteryTray = _chkTrayBattery.Checked;
             Prefs.LowBatteryNotify = _chkLowBattery.Checked;
             Prefs.PauseMonitor = _chkPause.Checked;
+            Prefs.PhoneAudioAuto = _chkPhoneAuto.Checked;
+            Prefs.PhoneAudioDisconnectOffline = _chkPhoneOffline.Checked;
+            PhoneDevice psel = _cmbPhone.SelectedItem as PhoneDevice;
+            if (psel != null && psel.Id.Length > 0 && psel.Name.IndexOf("不可用") < 0)
+            {
+                Prefs.PhoneAudioDeviceId = psel.Id;
+                Prefs.PhoneAudioDeviceName = psel.Name;
+            }
             Prefs.Save();
 
             Prefs.Log("设置已保存：断连→" + off.Name + "；重连→"
                 + ((on == null || on.Id == "") ? "自动(MCHOSE)" : on.Name) + "；间隔=" + Prefs.PollMs
                 + "ms；电量间隔=" + (Prefs.BatteryPollMin == 0 ? "关闭自动" : Prefs.BatteryPollMin + "分钟"));
             _engine.RefreshState();
+            _engine.RefreshPhoneAudio();
             UpdateLabels();
             MessageBox.Show(this, "已保存并立即生效。", "MCHOSE 自动切换");
         }

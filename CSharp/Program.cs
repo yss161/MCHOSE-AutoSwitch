@@ -5,9 +5,11 @@ using System.Drawing.Drawing2D;
 using System.Drawing.Text;
 using System.IO;
 using System.Net;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
@@ -16,7 +18,7 @@ namespace MchoseAutoSwitch
     // ========================= 版本信息 =========================
     internal static class AppInfo
     {
-        public const string Version = "v1.0.17";
+        public const string Version = "v1.1.0";
         public const string ReleaseUrl = "https://github.com/yss161/MCHOSE-AutoSwitch/releases/latest";
         public const string LatestApi = "https://api.github.com/repos/yss161/MCHOSE-AutoSwitch/releases/latest";
 
@@ -68,6 +70,11 @@ namespace MchoseAutoSwitch
         public static int BatteryPollMin = 15;
         public static bool ShowBatteryTray = true;
         public static bool LowBatteryNotify = true;
+        // 手机蓝牙音频（Windows AudioPlaybackConnection / A2DP Sink）辅助功能
+        public static bool PhoneAudioAuto = false;
+        public static string PhoneAudioDeviceId = "";
+        public static string PhoneAudioDeviceName = "";
+        public static bool PhoneAudioDisconnectOffline = true;
 
         public static void Init()
         {
@@ -96,6 +103,10 @@ namespace MchoseAutoSwitch
                     else if (k == "BatteryPollMin") { int n; if (int.TryParse(v, out n)) BatteryPollMin = n; }
                     else if (k == "ShowBatteryTray") ShowBatteryTray = (v == "1");
                     else if (k == "LowBatteryNotify") LowBatteryNotify = (v == "1");
+                    else if (k == "PhoneAudioAuto") PhoneAudioAuto = (v == "1");
+                    else if (k == "PhoneAudioDeviceId") PhoneAudioDeviceId = v;
+                    else if (k == "PhoneAudioDeviceName") PhoneAudioDeviceName = v;
+                    else if (k == "PhoneAudioDisconnectOffline") PhoneAudioDisconnectOffline = (v == "1");
                 }
             }
             catch { }
@@ -119,6 +130,10 @@ namespace MchoseAutoSwitch
                 sb.AppendLine("BatteryPollMin=" + BatteryPollMin);
                 sb.AppendLine("ShowBatteryTray=" + (ShowBatteryTray ? "1" : "0"));
                 sb.AppendLine("LowBatteryNotify=" + (LowBatteryNotify ? "1" : "0"));
+                sb.AppendLine("PhoneAudioAuto=" + (PhoneAudioAuto ? "1" : "0"));
+                sb.AppendLine("PhoneAudioDeviceId=" + PhoneAudioDeviceId);
+                sb.AppendLine("PhoneAudioDeviceName=" + PhoneAudioDeviceName);
+                sb.AppendLine("PhoneAudioDisconnectOffline=" + (PhoneAudioDisconnectOffline ? "1" : "0"));
                 File.WriteAllText(IniPath, sb.ToString(), Encoding.UTF8);
             }
             catch { }
@@ -565,6 +580,519 @@ namespace MchoseAutoSwitch
         }
     }
 
+    // ========================= 手机蓝牙音频（A2DP Sink） =========================
+    // 用 Windows 自带的 Windows.Media.Audio.AudioPlaybackConnection 把已配对手机的蓝牙音频
+    // 接到电脑上。本地 csc 没有完整 WinRT 元数据，所以通过反射调用，不增加系统 SDK 依赖。
+    internal sealed class PhoneDevice
+    {
+        public string Id = "";
+        public string Name = "";
+        public override string ToString() { return Name; }
+    }
+
+    internal static class WinRtPhone
+    {
+        public static bool Supported()
+        {
+            try
+            {
+                return Type.GetType("Windows.Media.Audio.AudioPlaybackConnection, Windows.Media.Audio, ContentType=WindowsRuntime", false) != null
+                    && Type.GetType("Windows.Devices.Enumeration.DeviceInformation, Windows.Devices.Enumeration, ContentType=WindowsRuntime", false) != null;
+            }
+            catch { return false; }
+        }
+
+        private static Type FindType(string name, string ns)
+        {
+            return Type.GetType(ns + "." + name + ", " + ns + ", ContentType=WindowsRuntime", false);
+        }
+
+        private static MethodInfo PickMethod(Type t, string name, BindingFlags flags, object[] args)
+        {
+            int n = args == null ? 0 : args.Length;
+            foreach (MethodInfo m in t.GetMethods(flags))
+            {
+                if (m.Name != name) continue;
+                ParameterInfo[] ps = m.GetParameters();
+                if (ps.Length != n) continue;
+                bool ok = true;
+                for (int i = 0; i < n; i++)
+                {
+                    if (args[i] == null) continue;
+                    if (!ps[i].ParameterType.IsInstanceOfType(args[i])) { ok = false; break; }
+                }
+                if (ok) return m;
+            }
+            return null;
+        }
+
+        private static object InvokeStatic(Type t, string name, object[] args)
+        {
+            MethodInfo m = PickMethod(t, name, BindingFlags.Public | BindingFlags.Static, args);
+            if (m == null) throw new MissingMethodException(t.Name, name);
+            try { return m.Invoke(null, args); }
+            catch (TargetInvocationException ex) { throw ex.InnerException ?? ex; }
+        }
+
+        private static object Invoke(object obj, string name, object[] args)
+        {
+            MethodInfo m = PickMethod(obj.GetType(), name, BindingFlags.Public | BindingFlags.Instance, args);
+            if (m == null) throw new MissingMethodException(obj.GetType().Name, name);
+            try { return m.Invoke(obj, args); }
+            catch (TargetInvocationException ex) { throw ex.InnerException ?? ex; }
+        }
+
+        private static object Prop(object obj, string name)
+        {
+            PropertyInfo p = obj.GetType().GetProperty(name, BindingFlags.Public | BindingFlags.Instance);
+            if (p == null) throw new MissingMemberException(obj.GetType().Name, name);
+            return p.GetValue(obj, null);
+        }
+
+        public static List<PhoneDevice> ListDevices(out string error)
+        {
+            error = "";
+            List<PhoneDevice> list = new List<PhoneDevice>();
+            try
+            {
+                Type apc = FindType("AudioPlaybackConnection", "Windows.Media.Audio");
+                Type di = FindType("DeviceInformation", "Windows.Devices.Enumeration");
+                Type coll = FindType("DeviceInformationCollection", "Windows.Devices.Enumeration");
+                if (apc == null || di == null || coll == null) { error = "当前系统不支持（需要 Windows 10 2004 及以上）"; return list; }
+                string selector = (string)InvokeStatic(apc, "GetDeviceSelector", null);
+                object op = InvokeStatic(di, "FindAllAsync", new object[] { selector });
+                object result = WaitOperation(op, coll, 8000);
+                if (result == null) { error = "枚举手机蓝牙音频设备超时"; return list; }
+                System.Collections.IEnumerable en = result as System.Collections.IEnumerable;
+                if (en != null)
+                {
+                    foreach (object o in en)
+                    {
+                        PhoneDevice d = FromDevice(o);
+                        if (d != null && d.Id.Length > 0) list.Add(d);
+                    }
+                }
+                else
+                {
+                    // 兜底：部分投影下集合不暴露 IEnumerable，改走 Count / GetAt
+                    object cnt = Prop(result, "Count");
+                    int n = cnt == null ? 0 : Convert.ToInt32(cnt);
+                    for (int i = 0; i < n; i++)
+                    {
+                        object o = Invoke(result, "GetAt", new object[] { (uint)i });
+                        PhoneDevice d = FromDevice(o);
+                        if (d != null && d.Id.Length > 0) list.Add(d);
+                    }
+                }
+                list.Sort(delegate (PhoneDevice a, PhoneDevice b) { return string.Compare(a.Name, b.Name, StringComparison.CurrentCultureIgnoreCase); });
+            }
+            catch (Exception ex) { error = "枚举设备失败：" + ShortError(ex); }
+            return list;
+        }
+
+        private static PhoneDevice FromDevice(object o)
+        {
+            if (o == null) return null;
+            try
+            {
+                PhoneDevice d = new PhoneDevice();
+                object id = Prop(o, "Id");
+                object nm = Prop(o, "Name");
+                d.Id = id == null ? "" : id.ToString();
+                d.Name = nm == null ? "" : nm.ToString();
+                return d;
+            }
+            catch { return null; }
+        }
+
+        private static object WaitOperation(object op, Type resultType, int timeoutMs)
+        {
+            if (op == null) return null;
+            MethodInfo asTask = null;
+            foreach (MethodInfo m in typeof(System.WindowsRuntimeSystemExtensions).GetMethods(BindingFlags.Public | BindingFlags.Static))
+            {
+                if (m.Name != "AsTask" || !m.IsGenericMethodDefinition) continue;
+                if (m.GetGenericArguments().Length != 1) continue;
+                ParameterInfo[] ps = m.GetParameters();
+                if (ps.Length != 1) continue;
+                if (ps[0].ParameterType.Name.StartsWith("IAsyncOperation`1")) { asTask = m; break; }
+            }
+            if (asTask == null) throw new MissingMethodException("AsTask(IAsyncOperation<T>)");
+            MethodInfo closed = asTask.MakeGenericMethod(resultType);
+            Task task = (Task)closed.Invoke(null, new object[] { op });
+            if (!task.Wait(timeoutMs)) throw new TimeoutException("等待系统响应超时");
+            return task.GetType().GetProperty("Result").GetValue(task, null);
+        }
+
+        public static string ShortError(Exception ex)
+        {
+            if (ex == null) return "未知错误";
+            string m = ex.Message;
+            if (string.IsNullOrEmpty(m)) m = ex.GetType().Name;
+            return m;
+        }
+
+        // 连接手机音频。成功放 conn，失败返回中文原因。
+        public static bool OpenConnection(string deviceId, out object conn, out string error)
+        {
+            conn = null;
+            error = "";
+            try
+            {
+                Type apc = FindType("AudioPlaybackConnection", "Windows.Media.Audio");
+                if (apc == null) { error = "系统不支持手机音频连接"; return false; }
+                object c = InvokeStatic(apc, "TryCreateFromId", new object[] { deviceId });
+                if (c == null) { error = "无法创建设备连接（手机可能已取消配对）"; return false; }
+                try
+                {
+                    Invoke(c, "Start", null);
+                    object res = Invoke(c, "Open", null);
+                    string st = res == null ? "UnknownFailure" : Convert.ToString(Prop(res, "Status"));
+                    if (st == "Success" || st == "0")
+                    {
+                        conn = c;
+                        return true;
+                    }
+                    if (st == "RequestTimedOut" || st == "1") error = "连接超时（手机未响应）";
+                    else if (st == "DeniedBySystem" || st == "2") error = "系统拒绝（可能蓝牙未开启或被其它程序占用）";
+                    else error = "连接失败（UnknownFailure）";
+                }
+                finally
+                {
+                    if (conn == null) CloseConnection(c);
+                }
+                return false;
+            }
+            catch (Exception ex)
+            {
+                error = ShortError(ex);
+                return false;
+            }
+        }
+
+        public static void CloseConnection(object conn)
+        {
+            if (conn == null) return;
+            try
+            {
+                IDisposable d = conn as IDisposable;
+                if (d != null) { d.Dispose(); return; }
+                MethodInfo m = conn.GetType().GetMethod("Dispose", BindingFlags.Public | BindingFlags.Instance);
+                if (m != null) m.Invoke(conn, null);
+            }
+            catch { }
+        }
+
+        public static string ConnectionState(object conn)
+        {
+            if (conn == null) return "Closed";
+            try { return Convert.ToString(Prop(conn, "State")); }
+            catch { return "Closed"; }
+        }
+    }
+
+    internal sealed class PhoneAudio
+    {
+        public const int StOff = 0;
+        public const int StConnecting = 1;
+        public const int StConnected = 2;
+        public const int StError = 3;
+        public const int StUnsupported = 4;
+        public const int StPaused = 5;
+
+        public volatile int Status = StOff;
+        public volatile string Detail = "";
+        public volatile string DeviceName = "";
+
+        private readonly Action<string> _log;
+        private readonly Action _changed;
+        private readonly AutoResetEvent _wake = new AutoResetEvent(false);
+        private Thread _thread;
+        private volatile bool _stop;
+        private volatile bool _auto, _offlineDisconnect, _headset, _paused;
+        private volatile string _devId = "", _devName = "";
+        private int _cfgVer;
+
+        private int _reqConnect, _reqDisconnect;
+
+        public PhoneAudio(Action<string> log, Action changed)
+        {
+            _log = log;
+            _changed = changed;
+        }
+
+        public bool IsConnected { get { return Status == StConnected; } }
+
+        public void Configure(bool auto, string devId, string devName, bool offlineDisconnect, bool paused)
+        {
+            bool coreChanged = (_auto != auto) || (_devId != (devId ?? "")) || (_paused != paused);
+            _auto = auto;
+            _devId = devId ?? "";
+            _devName = devName ?? "";
+            _offlineDisconnect = offlineDisconnect;
+            _paused = paused;
+            if (coreChanged) Interlocked.Increment(ref _cfgVer);
+            _wake.Set();
+        }
+
+        public void SetHeadsetReady(bool ready)
+        {
+            if (_headset == ready) return;
+            _headset = ready;
+            _wake.Set();
+        }
+
+        public void RequestConnect()
+        {
+            Interlocked.Exchange(ref _reqDisconnect, 0);
+            Interlocked.Exchange(ref _reqConnect, 1);
+            _wake.Set();
+        }
+
+        public void RequestDisconnect()
+        {
+            Interlocked.Exchange(ref _reqConnect, 0);
+            Interlocked.Exchange(ref _reqDisconnect, 1);
+            _wake.Set();
+        }
+
+        public void Start()
+        {
+            if (_thread != null) return;
+            _stop = false;
+            _thread = new Thread(Worker);
+            _thread.IsBackground = true;
+            _thread.Name = "PhoneAudio";
+            _thread.Start();
+        }
+
+        public void Stop()
+        {
+            _stop = true;
+            _wake.Set();
+            Thread t = _thread;
+            if (t != null) t.Join(1600);
+            _thread = null;
+        }
+
+        private void Publish(int st, string detail, string devName)
+        {
+            bool ch = Status != st || Detail != detail || DeviceName != devName;
+            Status = st;
+            Detail = detail ?? "";
+            DeviceName = devName ?? "";
+            if (ch && _changed != null) { try { _changed(); } catch { } }
+        }
+
+        private void Log(string m)
+        {
+            if (_log != null) { try { _log("[手机音频] " + m); } catch { } }
+        }
+
+        private void Worker()
+        {
+            int seenCfg = -1;
+            bool seenHeadset = false, seenPaused = false;
+            object conn = null;
+            int attempts = 0;
+            DateTime nextAt = DateTime.MinValue;
+            bool exhausted = false, suppressed = false, manual = false;
+            bool unsupported = !WinRtPhone.Supported();
+            if (unsupported) Publish(StUnsupported, "当前系统不支持（需要 Windows 10 2004 及以上）", _devName);
+
+            while (!_stop)
+            {
+                try
+                {
+                    // 1) 配置变更：核心项（自动开关/设备/暂停）变化时断开，按新配置重来
+                    int cfg = _cfgVer;
+                    if (seenCfg < 0) seenCfg = cfg;
+                    else if (cfg != seenCfg)
+                    {
+                        seenCfg = cfg;
+                        if (conn != null) { WinRtPhone.CloseConnection(conn); conn = null; Log("设置已变更，已断开手机音频"); }
+                        attempts = 0; nextAt = DateTime.MinValue; exhausted = false; suppressed = false; manual = false;
+                    }
+
+                    // 2) 手动请求
+                    if (Interlocked.Exchange(ref _reqDisconnect, 0) != 0)
+                    {
+                        if (conn != null) { WinRtPhone.CloseConnection(conn); conn = null; }
+                        manual = false; suppressed = true; exhausted = false; attempts = 0; nextAt = DateTime.MinValue;
+                        Publish(StOff, "已手动断开", _devName);
+                        Log("已手动断开");
+                    }
+                    if (Interlocked.Exchange(ref _reqConnect, 0) != 0)
+                    {
+                        if (unsupported) { Publish(StUnsupported, "当前系统不支持（需要 Windows 10 2004 及以上）", _devName); }
+                        else if (_devId.Length == 0) { Publish(StError, "请先选择手机设备", _devName); }
+                        else if (!_headset) { Publish(StError, "请先连接耳机", _devName); }
+                        else if (conn == null)
+                        {
+                            manual = true; suppressed = false; exhausted = false; attempts = 0; nextAt = DateTime.MinValue;
+                            Log("手动连接手机音频");
+                        }
+                    }
+
+                    // 3) 耳机状态变化（上线/下线）
+                    if (_headset != seenHeadset)
+                    {
+                        seenHeadset = _headset;
+                        attempts = 0; nextAt = DateTime.MinValue; exhausted = false; suppressed = false; manual = false;
+                        if (_headset && conn == null) Log("耳机已就绪，准备连接手机音频");
+                    }
+                    if (_paused != seenPaused)
+                    {
+                        seenPaused = _paused;
+                        attempts = 0; nextAt = DateTime.MinValue; exhausted = false;
+                    }
+
+                    if (unsupported)
+                    {
+                        if (conn != null) { WinRtPhone.CloseConnection(conn); conn = null; }
+                        Publish(StUnsupported, "当前系统不支持（需要 Windows 10 2004 及以上）", _devName);
+                        _wake.WaitOne(200);
+                        continue;
+                    }
+
+                    if (_paused)
+                    {
+                        if (conn != null) { WinRtPhone.CloseConnection(conn); conn = null; Log("监控已暂停，已断开手机音频"); }
+                        Publish(StPaused, "监控已暂停", _devName);
+                        _wake.WaitOne(150);
+                        continue;
+                    }
+
+                    string devId = _devId;
+                    string devName = string.IsNullOrEmpty(_devName) ? "已选手机" : _devName;
+
+                    // 4) 耳机未就绪：默认断开；关闭“断开时同步断开”时只保留已有连接，不再新连
+                    if (!_headset)
+                    {
+                        if (_offlineDisconnect)
+                        {
+                            if (conn != null) { WinRtPhone.CloseConnection(conn); conn = null; Log("耳机已断开，已断开手机音频"); }
+                            Publish(StOff, "等待耳机连接", devName);
+                            attempts = 0; nextAt = DateTime.MinValue; exhausted = false; suppressed = false; manual = false;
+                        }
+                        else
+                        {
+                            if (conn != null)
+                            {
+                                if (WinRtPhone.ConnectionState(conn) == "Opened" || WinRtPhone.ConnectionState(conn) == "1")
+                                {
+                                    Publish(StConnected, "已保留连接（耳机未连接）", devName);
+                                }
+                                else
+                                {
+                                    WinRtPhone.CloseConnection(conn); conn = null;
+                                    Publish(StOff, "等待耳机连接", devName);
+                                }
+                            }
+                            else Publish(StOff, "等待耳机连接", devName);
+                        }
+                        _wake.WaitOne(200);
+                        continue;
+                    }
+
+                    bool autoWanted = _auto && devId.Length > 0 && !suppressed && !exhausted;
+                    bool manualWanted = manual && devId.Length > 0 && !exhausted;
+                    bool should = autoWanted || manualWanted;
+
+                    // 5) 不需要连接就断开（例如关闭自动、手动断开、未选设备）
+                    if (!should)
+                    {
+                        if (conn != null) { WinRtPhone.CloseConnection(conn); conn = null; Log("已断开手机音频"); }
+                        if (_auto && devId.Length == 0) Publish(StOff, "未选择手机设备", devName);
+                        else if (suppressed) Publish(StOff, "已手动断开", devName);
+                        else if (exhausted) { /* 保持上次错误状态 */ }
+                        else Publish(StOff, "未启用（勾选自动连接或点“立即连接”）", devName);
+                        _wake.WaitOne(150);
+                        continue;
+                    }
+
+                    // 6) 已有连接：检查是否仍处于打开状态
+                    if (conn != null)
+                    {
+                        string st = WinRtPhone.ConnectionState(conn);
+                        if (st == "Opened" || st == "1")
+                        {
+                            Publish(StConnected, devName, devName);
+                            _wake.WaitOne(120);
+                            continue;
+                        }
+                        WinRtPhone.CloseConnection(conn); conn = null;
+                        Log("手机音频连接已断开");
+                        attempts = 0; exhausted = false; nextAt = DateTime.UtcNow.AddSeconds(2);
+                        Publish(StOff, "连接已断开，2 秒后重连", devName);
+                        _wake.WaitOne(120);
+                        continue;
+                    }
+
+                    // 7) 到达重试时间再尝试
+                    DateTime now = DateTime.UtcNow;
+                    if (now < nextAt)
+                    {
+                        int remain = (int)Math.Ceiling((nextAt - now).TotalSeconds);
+                        Publish(StError, "连接失败，约 " + remain + " 秒后重试", devName);
+                        _wake.WaitOne(100);
+                        continue;
+                    }
+
+                    attempts++;
+                    Publish(StConnecting, "正在连接 " + devName, devName);
+                    if (attempts == 1) Log("开始连接：" + devName);
+                    else Log("第 " + attempts + " 次尝试连接：" + devName);
+
+                    object c = null;
+                    string err = "";
+                    bool ok = false;
+                    try { ok = WinRtPhone.OpenConnection(devId, out c, out err); }
+                    catch (Exception ex) { err = WinRtPhone.ShortError(ex); }
+
+                    if (_stop)
+                    {
+                        if (c != null) WinRtPhone.CloseConnection(c);
+                        break;
+                    }
+                    if (ok)
+                    {
+                        conn = c; attempts = 0; exhausted = false; nextAt = DateTime.MinValue;
+                        Publish(StConnected, devName, devName);
+                        Log("已连接：" + devName);
+                    }
+                    else
+                    {
+                        if (c != null) WinRtPhone.CloseConnection(c);
+                        if (string.IsNullOrEmpty(err)) err = "未知错误";
+                        Log("连接失败：" + err + "（第 " + attempts + "/3 次）");
+                        if (attempts < 3)
+                        {
+                            nextAt = DateTime.UtcNow.AddSeconds(2);
+                            Publish(StError, err + "，2 秒后重试 (" + attempts + "/3)", devName);
+                        }
+                        else
+                        {
+                            exhausted = true; manual = false;
+                            Publish(StError, err + "（已重试 3 次，停止自动重试）", devName);
+                            Log("已重试 3 次仍未成功，停止自动重试；耳机关机重连或点“立即连接”可再次尝试");
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Log("后台异常：" + WinRtPhone.ShortError(ex));
+                    if (conn != null) { WinRtPhone.CloseConnection(conn); conn = null; }
+                    try { Publish(StError, "后台异常：" + WinRtPhone.ShortError(ex), _devName); } catch { }
+                }
+                _wake.WaitOne(120);
+            }
+
+            if (conn != null) { WinRtPhone.CloseConnection(conn); conn = null; }
+            Publish(StOff, "", _devName);
+        }
+    }
+
     // ========================= 监控引擎 =========================
     internal class Engine
     {
@@ -592,6 +1120,14 @@ namespace MchoseAutoSwitch
         private long _batteryReq;
         private bool _batterySupported;
         private int _batteryFail;
+        private readonly PhoneAudio _phone;
+
+        public Engine()
+        {
+            _phone = new PhoneAudio(Log, Fire);
+        }
+
+        public PhoneAudio Phone { get { return _phone; } }
 
         public DateTime BatteryUpdatedAt
         {
@@ -614,6 +1150,21 @@ namespace MchoseAutoSwitch
         public void RequestBattery() { Interlocked.Exchange(ref _batteryReq, 1); }
         public void RefreshState() { Fire(); }
 
+        private void SyncPhoneConfig()
+        {
+            _phone.Configure(Prefs.PhoneAudioAuto, Prefs.PhoneAudioDeviceId, Prefs.PhoneAudioDeviceName,
+                Prefs.PhoneAudioDisconnectOffline, Prefs.PauseMonitor);
+        }
+
+        public void RefreshPhoneAudio()
+        {
+            SyncPhoneConfig();
+            Fire();
+        }
+
+        public void RequestPhoneConnect() { _phone.RequestConnect(); }
+        public void RequestPhoneDisconnect() { _phone.RequestDisconnect(); }
+
         private Thread _thread;
         private volatile bool _stop;
         private long _probe;
@@ -633,6 +1184,8 @@ namespace MchoseAutoSwitch
         public void Start()
         {
             _stop = false;
+            SyncPhoneConfig();
+            _phone.Start();
             _thread = new Thread(Loop);
             _thread.IsBackground = true;
             _thread.Start();
@@ -641,6 +1194,7 @@ namespace MchoseAutoSwitch
         public void Stop()
         {
             _stop = true;
+            _phone.Stop();
             Thread t = _thread;
             if (t != null) t.Join(1500);
         }
@@ -716,6 +1270,7 @@ namespace MchoseAutoSwitch
                 {
                     if (Prefs.PauseMonitor)
                     {
+                        SyncPhoneConfig();
                         if (Interlocked.Exchange(ref _batteryReq, 0) != 0)
                         {
                             BatteryQuerying = false;
@@ -880,6 +1435,7 @@ namespace MchoseAutoSwitch
         private void ApplyOffline(string reason)
         {
             _tJudge = DateTime.Now;
+            _phone.SetHeadsetReady(false);
             string target = Prefs.OfflineId;
             if (string.IsNullOrEmpty(target)) { Log("未设置「断开后切换到」，跳过"); return; }
             string cur = Audio.GetDefaultId();
@@ -904,15 +1460,19 @@ namespace MchoseAutoSwitch
             if (cur == target)
             {
                 if (!quiet) Log("当前已是耳机，无需切换");
+                _phone.SetHeadsetReady(true);
                 return true;
             }
             bool okToTake = (cur == "") || (Prefs.OfflineId.Length > 0 && cur == Prefs.OfflineId);
             if (!okToTake)
             {
                 if (!quiet) Log("当前默认是别的设备（" + Audio.NameOf(cur) + "），不抢");
+                _phone.SetHeadsetReady(true);
                 return true;
             }
-            return SwitchTo(target, reason, quiet);
+            bool switched = SwitchTo(target, reason, quiet);
+            if (switched) _phone.SetHeadsetReady(true);
+            return switched;
         }
 
         private void ScheduleOnlineRetry()
@@ -1131,6 +1691,7 @@ namespace MchoseAutoSwitch
         private readonly ToolStripMenuItem _miBatteryNow;
         private readonly ToolStripMenuItem _miBatteryTray;
         private readonly ToolStripMenuItem _miLowBattery;
+        private readonly ToolStripMenuItem _miPhoneToggle;
         private Icon _baseIcon;
         private Icon _curIcon;
         private IntPtr _curIconHandle = IntPtr.Zero;
@@ -1172,6 +1733,7 @@ namespace MchoseAutoSwitch
                 Prefs.Save();
                 _miPause.Checked = Prefs.PauseMonitor;
                 Prefs.Log("暂停监控 = " + (Prefs.PauseMonitor ? "是" : "否"));
+                _engine.RefreshPhoneAudio();
                 UpdateTip();
                 if (_form != null && !_form.IsDisposed) _form.UpdateLabels();
             };
@@ -1214,6 +1776,17 @@ namespace MchoseAutoSwitch
                 SyncFormToggles();
             };
             menu.Items.Add(_miLowBattery);
+
+            _miPhoneToggle = new ToolStripMenuItem("连接手机蓝牙音频");
+            _miPhoneToggle.Click += delegate
+            {
+                if (_engine.Phone.Status == PhoneAudio.StConnected || _engine.Phone.Status == PhoneAudio.StConnecting)
+                    _engine.RequestPhoneDisconnect();
+                else
+                    _engine.RequestPhoneConnect();
+                UpdateTip();
+            };
+            menu.Items.Add(_miPhoneToggle);
 
             menu.Items.Add(new ToolStripSeparator());
             ToolStripMenuItem miUpdate = new ToolStripMenuItem("检查更新");
@@ -1322,6 +1895,14 @@ namespace MchoseAutoSwitch
                 _miBatteryTray.Checked = Prefs.ShowBatteryTray;
                 _miLowBattery.Checked = Prefs.LowBatteryNotify;
                 _miBatteryStatus.Text = "V9 PRO 电量：" + BatteryShortText();
+
+                int pst = _engine.Phone.Status;
+                bool pconn = pst == PhoneAudio.StConnected || pst == PhoneAudio.StConnecting;
+                string pdev = Prefs.PhoneAudioDeviceName;
+                _miPhoneToggle.Text = pconn ? ("断开手机音频" + (pdev.Length > 0 ? "（" + pdev + "）" : ""))
+                    : ("连接手机音频" + (pdev.Length > 0 ? "（" + pdev + "）" : ""));
+                bool pDevOk = !string.IsNullOrEmpty(Prefs.PhoneAudioDeviceId);
+                _miPhoneToggle.Enabled = WinRtPhone.Supported() && pDevOk && (pconn || (_engine.Online == true && !Prefs.PauseMonitor));
             }
             catch { }
         }

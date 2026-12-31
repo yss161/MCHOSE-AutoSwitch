@@ -8,6 +8,8 @@
 
 不用手动点声音图标，戴上就用耳机，关机就用外放。
 
+v1.1.0 起还可选把**已配对手机的蓝牙音频**（A2DP Sink）自动接到电脑：耳机连上就自动连手机，手机声音从耳机出来；耳机关机/断开时按设置自动断开。
+
 [![build](https://github.com/yss161/MCHOSE-AutoSwitch/actions/workflows/build.yml/badge.svg)](https://github.com/yss161/MCHOSE-AutoSwitch/actions/workflows/build.yml)
 
 </div>
@@ -65,6 +67,21 @@ MCHOSE V9 PRO 这类 2.4G 无线耳机关机后，Windows **不会**自动把默
 - 诊断：`MCHOSE-AutoSwitch.exe --probe-battery`（C# / C++ 版都支持）发送一次 `55 65 01` 并把原始回复、电量和状态写入日志；退出码 `0` 成功 / `2` 未找到接收器或型号不支持 / `3` 无有效回复。
 
 > 电量协议来自社区对 MCHOSE V9 PRO（接收器 `USB\VID_291D&PID_385D`）的实测；实现参考了 [rafagfran/mchose-v9-pro-battery-tray](https://github.com/rafagfran/mchose-v9-pro-battery-tray)。仅对这个 PID 发送电量查询，避免影响其它型号。
+
+## 手机蓝牙音频（A2DP Sink，辅助功能，v1.1.0）
+
+两版都直接调用 Windows 自带的 **`Windows.Media.Audio.AudioPlaybackConnection`**（WinRT API），把手机蓝牙音频接到电脑，再由电脑转发到当前默认播放设备（耳机）。**不新增独立 exe / 小助手**，也不需要 AudioPlaybackConnector64。
+
+- 主界面新增「手机蓝牙音频（A2DP Sink）」卡片：显示连接状态，支持勾选「耳机连上时自动连接手机」「耳机断开时同时断开」，下拉选择已配对手机，支持「刷新」和「立即连接 / 立即断开」。
+- 自动流程：HID 探针判定耳机上线、且默认播放设备切到耳机（或已经是耳机 / 用户手选了别的设备不抢）后，自动连接已选手机；连接失败每次间隔 2 秒最多自动重试 3 次，失败只写状态和日志，**绝不影响** 100 ms 的 HID 探针与断连判定。
+- 耳机关机 / 断开 / 接收器不在时，默认自动断开手机音频并释放 A2DP Sink；耳机恢复后重新连接。取消勾选「耳机断开时同时断开」则保留已有连接。
+- 暂停监控或退出程序时自动断开并释放连接。托盘右键菜单也提供「连接手机音频 / 断开手机音频」。
+- 手机必须先在 Windows「设置 → 蓝牙和其他设备」里和电脑完成配对；程序只枚举已配对的 A2DP 源设备（手机端）。
+- 默认不自动连接（`PhoneAudioAuto=0`），需要在界面勾选一次「耳机连上时自动连接手机」并保存，或直接点「立即连接」；选择会写入各自的数据目录。
+- 需要 **Windows 10 2004（内部版本 19041）及以上**；老系统会显示「当前系统不支持」并禁用按钮。
+- ⚠️ 如果之前用 **AudioPlaybackConnector64** 开机自启来连手机音频，建议退出它并取消自启，避免两个程序同时占用同一个手机 A2DP Sink 或抢占连接。
+
+> 实测（本机）：枚举已配对手机、启动时自动连接、暂停断开、恢复后重连均正常，连接耗时约 20~40 ms；断连/重连延迟仍保持约 300~400 ms。
 
 ## 断连判定有多快
 
@@ -150,9 +167,10 @@ C++ 版是手写 Win32 + GDI/GDI+ 混合绘制，上面那些全要自己处理�
 2. **双击托盘图标**打开主界面（界面是懒加载的，第一次点才创建窗口）。界面右上角会显示「监控目标」，告诉您现在实际在盯哪个耳机端点。桌面上会有两个托盘图标：耳机图标看连接状态，电量图标（可关）看电量。
 3. 在「切换规则」里选好「断连后切到」（默认自动挑第一个非耳机的活动设备）和「回连后切到」（留空 = 自动识别耳机）。
 4. 在「启动与运行」里设置 **检测间隔**、**电量间隔（分钟，0=关闭自动查询）**，按需勾选「托盘显示电量图标」「低电量提醒（20%/10%）」。
-5. 勾上「开机自动启动」，点「保存并应用」。底部还有「立即切到所选设备」「复制日志」「打开数据目录」。
+5. 在「手机蓝牙音频（A2DP Sink）」卡片选择已配对手机（点「刷新」重新枚举），按需勾选「耳机连上时自动连接手机」「耳机断开时同时断开」；也可随时点「立即连接 / 立即断开」。
+6. 勾上「开机自动启动」，点「保存并应用」。底部还有「立即切到所选设备」「复制日志」「打开数据目录」。
 
-托盘右键菜单：V9 PRO 电量状态 / 立即获取电量 / 托盘显示电量图标 / 低电量提醒（20%/10%）/ 打开主界面 / 暂停监控 / 开机自动启动 / 检查更新 / 退出。关窗口不会退出程序，只隐藏。
+托盘右键菜单：V9 PRO 电量状态 / 立即获取电量 / 托盘显示电量图标 / 低电量提醒（20%/10%）/ 连接手机音频（或断开）/ 打开主界面 / 暂停监控 / 开机自动启动 / 检查更新 / 退出。关窗口不会退出程序，只隐藏。
 
 日志超过 512 KB 会自动轮转成 `app.log.1`（只保留一份旧日志），长时间后台运行不会无限变大。把主界面拖到另一台不同缩放比例的显示器时，界面和字体自动按新 DPI 重排，不会发虚。
 
@@ -166,8 +184,11 @@ C++ 版是手写 Win32 + GDI/GDI+ 混合绘制，上面那些全要自己处理�
 | 低电量提醒（20%/10%） | 电量降到 20% 和 10% 时弹托盘气泡，默认开启 |
 | 暂停监控 | 临时停止探测，不动默认设备 |
 | 开机自动启动 | 写入 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` |
+| 耳机连上时自动连接手机 | 已选手机后，耳机就绪自动连接手机蓝牙音频；默认关闭，关闭时仍可点「立即连接」手动连 |
+| 耳机断开时同时断开 | 耳机断开/接收器不在时自动断开手机音频并释放 A2DP Sink；默认开启 |
+| 手机设备 | 从 Windows 已配对设备里枚举选一个；首次找到会自动保存设备 ID 与名称 |
 
-配置文件 `settings.ini` 就在上面说的数据目录里，键位：`OfflineId` / `OfflineName` / `OnlineId` / `PollMs` / `PauseMonitor` / `BatteryPollMin` / `ShowBatteryTray` / `LowBatteryNotify`。
+配置文件 `settings.ini` 就在上面说的数据目录里，键位：`OfflineId` / `OfflineName` / `OnlineId` / `PollMs` / `PauseMonitor` / `BatteryPollMin` / `ShowBatteryTray` / `LowBatteryNotify` / `PhoneAudioAuto` / `PhoneAudioDeviceId` / `PhoneAudioDeviceName` / `PhoneAudioDisconnectOffline`。
 
 ## 从源码构建
 
@@ -186,10 +207,11 @@ build.bat
 %SystemRoot%\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /target:winexe ^
   /platform:anycpu /optimize+ /win32icon:"app.ico" /win32manifest:"app.manifest" ^
   /out:"..\MCHOSE-AutoSwitch.exe" ^
-  /r:System.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll Program.cs ui.cs
+  /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.Runtime.WindowsRuntime.dll ^
+  Program.cs ui.cs
 ```
 
-> `/win32manifest` 那一段不能省。只靠代码里 P/Invoke `SetProcessDpiAwarenessContext` 不够，在高 DPI 下整个窗口会被位图拉伸，字体发虚。
+> `/win32manifest` 那一段不能省。只靠代码里 P/Invoke `SetProcessDpiAwarenessContext` 不够，在高 DPI 下整个窗口会被位图拉伸，字体发虚。`System.Runtime.WindowsRuntime.dll` 用于在运行时反射调用 WinRT 的 `AudioPlaybackConnection` / `DeviceInformation`（不需要装 Windows SDK）。
 
 ### C++ 版
 
@@ -208,6 +230,7 @@ build.bat
 
 - 只针对 **MCHOSE V9 PRO 的 2.4G 接收器**（`USB\VID_291D&PID_385D`，HID 集合 UsagePage `0xFF90`）。其它型号的探针命令不一样，需要自己抓包确认；电量查询只对 `PID_385D` 发送。
 - 电量查询依赖耳机固件支持 `55 65 01`；如果固件不回包，界面会显示「无应答」，不影响断连检测与自动切换。耳机休眠时也可能暂时查不到。
+- 手机蓝牙音频依赖 Windows 10 2004 以上的 `AudioPlaybackConnection`（A2DP Sink）；手机需要先在系统设置里配对，且一次通常只能被一个电脑端程序占用（不要同时运行 AudioPlaybackConnector64 去连同一部手机）。部分手机/蓝牙驱动在连接失败时需要重开手机蓝牙或重新配对。
 - 依赖厂商固件行为，**固件升级后协议可能失效**。
 - 耳机开机后接收器要几秒才恢复回显，这段时间程序会认为「离线」，属于正常现象。
 - 部分分区的系统自带 Win11 主题差异会导致界面观感略有不同（例如按钮圆角/阴影）；复选框等个别控件仍是原生控件。
@@ -250,6 +273,7 @@ MCHOSE-AutoSwitch-Cpp.exe --probe-battery
 
 ## 更新记录
 
+- **v1.1.0** — 两版加入 **手机蓝牙音频（A2DP Sink）**：直接集成 Windows `Windows.Media.Audio.AudioPlaybackConnection`，不新增 exe；主界面新增手机音频卡片（状态、自动连接开关、耳机断开时同时断开开关、已配对手机下拉、刷新、立即连接/立即断开），托盘菜单新增手动连接/断开；耳机上线并切到耳机后自动连接已选手机，失败 2 秒间隔最多重试 3 次，耳机关机/断开/接收器不在/暂停/退出时断开并释放连接，耳机恢复后重连；支持「耳机断开时保留连接」。C# 版通过反射调用 WinRT（新增 `System.Runtime.WindowsRuntime.dll` 引用），C++ 版手写 ABI 动态调用 `combase.dll`（不依赖 MinGW 缺少的 `windows.media.audio.h`）。所有手机音频调用都在独立后台线程串行执行，不阻塞 100 ms HID 探针与断连判定。
 - **v1.0.17** — 两版电量托盘图标文字优化：字体从 Segoe UI 换成更清晰的 **Bahnschrift**（缺失时自动退回 Segoe UI），数字整体放大（两位数约 0.66×图标尺寸，三位数 0.53×，单字符 0.76×），改用 `AntiAliasGridFit` 渲染并用点对齐居中，解决小尺寸下数字发虚、偏小的问题。
 - **v1.0.16** — 两版加入 **V9 PRO 电量显示（辅助功能）**：主界面「运行状态」卡片显示电量百分比、状态（使用中/充电中/已充满/休眠）和更新时间；「启动与运行」新增自定义 **电量间隔**（分钟，默认 15，0=关闭自动查询）、「立即获取」按钮、两个开关「托盘显示电量图标」「低电量提醒（20%/10%）」；新增第二个电量托盘图标（数字按 >40% 绿 / 21~40% 橙 / ≤20% 红变色，`--` 无数据，`?` 接收器未检测）；低电量 20% 与 10% 各提醒一次，充电/回到 25% 以上后重新触发；耳机重连/启动时立即查询一次；底部新增「复制日志」；新增 `--probe-battery` 诊断命令。电量查询与 `55 11` 探针串行共用同一 HID 通道、单次超时 300 ms，读取探针应答时顺带解析 `55 65` 电量报告但绝不用它替代断连判据；只对 `PID_385D` 发送电量命令，旧固件无应答时页面显示提示、不影响原有自动切换。C++ 版同时把自绘步进器从全局状态改为每个控件独立状态，窗口主界面加高以容纳电量设置。
 - **v1.0.15** — 两版状态显示细化：主界面「运行状态」卡片新增独立的 **接收器状态**（接收器：已连接 / 未检测到 / 检测中），不再和耳机状态混在一起；接收器被拔掉或未插入时，托盘圆点显示灰色、提示文字为「MCHOSE 接收器：未检测到」，耳机断开仍是红色「MCHOSE 耳机：已断开」。同时修正接收器在耳机已离线时被拔掉不触发状态更新的问题；日志会在首次打开探针通道时写明「探针通道已打开（接收器已连接）」，接收器重新插上时界面立即恢复。

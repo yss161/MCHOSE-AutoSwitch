@@ -50,7 +50,7 @@ static const COLORREF C_BTN_HOVER = RGB(0xF4, 0xF8, 0xFC);
 static const COLORREF C_BTN_DOWN = RGB(0xE9, 0xF0, 0xF6);
 static const COLORREF C_BTN_TEXT = RGB(0x33, 0x40, 0x4F);
 
-static const wchar_t* APP_VERSION = L"v1.0.17";
+static const wchar_t* APP_VERSION = L"v1.1.0";
 static const wchar_t* RELEASE_URL = L"https://github.com/yss161/MCHOSE-AutoSwitch/releases/latest";
 
 // ---------------- 全局 ----------------
@@ -125,8 +125,14 @@ struct PrefsT
     int BatteryPollMin;
     bool ShowBatteryTray;
     bool LowBatteryNotify;
+    // 手机蓝牙音频（A2DP Sink）辅助功能
+    bool PhoneAudioAuto;
+    std::wstring PhoneAudioDeviceId;
+    std::wstring PhoneAudioDeviceName;
+    bool PhoneAudioDisconnectOffline;
 
-    PrefsT() : PollMs(100), Pause(false), BatteryPollMin(15), ShowBatteryTray(true), LowBatteryNotify(true) {}
+    PrefsT() : PollMs(100), Pause(false), BatteryPollMin(15), ShowBatteryTray(true), LowBatteryNotify(true),
+        PhoneAudioAuto(false), PhoneAudioDisconnectOffline(true) {}
 };
 
 static PrefsT g_pref;
@@ -163,6 +169,12 @@ static void PrefsInit()
     if (sb.size() > 0) g_pref.ShowBatteryTray = (sb == L"1");
     std::wstring lb = rd(L"LowBatteryNotify");
     if (lb.size() > 0) g_pref.LowBatteryNotify = (lb == L"1");
+    g_pref.PhoneAudioDeviceId = rd(L"PhoneAudioDeviceId");
+    g_pref.PhoneAudioDeviceName = rd(L"PhoneAudioDeviceName");
+    std::wstring pa = rd(L"PhoneAudioAuto");
+    if (pa.size() > 0) g_pref.PhoneAudioAuto = (pa == L"1");
+    std::wstring pd = rd(L"PhoneAudioDisconnectOffline");
+    if (pd.size() > 0) g_pref.PhoneAudioDisconnectOffline = (pd == L"1");
     if (g_pref.PollMs < 60) g_pref.PollMs = 100;
     if (g_pref.BatteryPollMin < 0) g_pref.BatteryPollMin = 15;
     if (g_pref.BatteryPollMin > 1440) g_pref.BatteryPollMin = 1440;
@@ -179,6 +191,10 @@ static void PrefsSave()
     WritePrivateProfileStringW(L"cfg", L"BatteryPollMin", Fmt(L"%d", g_pref.BatteryPollMin).c_str(), g_pref.IniPath.c_str());
     WritePrivateProfileStringW(L"cfg", L"ShowBatteryTray", g_pref.ShowBatteryTray ? L"1" : L"0", g_pref.IniPath.c_str());
     WritePrivateProfileStringW(L"cfg", L"LowBatteryNotify", g_pref.LowBatteryNotify ? L"1" : L"0", g_pref.IniPath.c_str());
+    WritePrivateProfileStringW(L"cfg", L"PhoneAudioAuto", g_pref.PhoneAudioAuto ? L"1" : L"0", g_pref.IniPath.c_str());
+    WritePrivateProfileStringW(L"cfg", L"PhoneAudioDeviceId", g_pref.PhoneAudioDeviceId.c_str(), g_pref.IniPath.c_str());
+    WritePrivateProfileStringW(L"cfg", L"PhoneAudioDeviceName", g_pref.PhoneAudioDeviceName.c_str(), g_pref.IniPath.c_str());
+    WritePrivateProfileStringW(L"cfg", L"PhoneAudioDisconnectOffline", g_pref.PhoneAudioDisconnectOffline ? L"1" : L"0", g_pref.IniPath.c_str());
     LeaveCriticalSection(&g_cfgLock);
 }
 
@@ -644,6 +660,743 @@ struct Probe
     }
 };
 
+static void NotifyState();
+
+// ============================================================
+//  手机蓝牙音频（Windows.Media.Audio.AudioPlaybackConnection）
+//  辅助功能：耳机就绪后自动把已配对手机的蓝牙音频接到电脑。
+//  直接使用 WinRT 的 ABI（combase.dll 动态取函数），不依赖 MinGW
+//  的 windows.media.audio.h，也不引入任何额外 exe。
+// ============================================================
+typedef void* HSTRING;
+
+static const IID IID_APCStaticsX = { 0xe60963a2, 0x69e6, 0x5ffc, { 0x9e, 0x13, 0x82, 0x4a, 0x85, 0x21, 0x3d, 0xaf } };
+static const IID IID_ClosableX = { 0x30d5a829, 0x7fa4, 0x4026, { 0x83, 0xbb, 0xd7, 0x5b, 0xae, 0x4e, 0xa9, 0x9e } };
+static const IID IID_DeviceInfoStaticsX = { 0xc17f100e, 0x3a46, 0x4a78, { 0x80, 0x13, 0x76, 0x9d, 0xc9, 0xb9, 0x73, 0x90 } };
+static const IID IID_AsyncInfoX = { 0x00000036, 0x0000, 0x0000, { 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
+
+struct IUnknownAbiX
+{
+    virtual HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) = 0;
+    virtual ULONG STDMETHODCALLTYPE AddRef() = 0;
+    virtual ULONG STDMETHODCALLTYPE Release() = 0;
+};
+
+struct IInspectableAbiX : public IUnknownAbiX
+{
+    virtual HRESULT STDMETHODCALLTYPE GetIids(ULONG* count, IID** iids) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetRuntimeClassName(HSTRING* name) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetTrustLevel(int* level) = 0;
+};
+
+struct IAsyncInfoAbiX : public IInspectableAbiX
+{
+    virtual HRESULT STDMETHODCALLTYPE get_Id(UINT32* id) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_Status(int* status) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_ErrorCode(HRESULT* err) = 0;
+    virtual HRESULT STDMETHODCALLTYPE Cancel() = 0;
+    virtual HRESULT STDMETHODCALLTYPE Close() = 0;
+};
+
+struct IAsyncOperationAbiX : public IInspectableAbiX
+{
+    // 前两个槽位只占位；这里只调用 GetResults（vtable 第 8 槽）
+    virtual HRESULT STDMETHODCALLTYPE put_Completed(void* handler) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_Completed(void** handler) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetResults(void** result) = 0;
+};
+
+struct IDeviceInformationAbiX : public IInspectableAbiX
+{
+    virtual HRESULT STDMETHODCALLTYPE get_Id(HSTRING* id) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_Name(HSTRING* name) = 0;
+};
+
+struct IDeviceInformationStaticsAbiX : public IInspectableAbiX
+{
+    virtual HRESULT STDMETHODCALLTYPE CreateFromIdAsync(HSTRING id, void** op) = 0;
+    virtual HRESULT STDMETHODCALLTYPE CreateFromIdAsyncAdditionalProperties(HSTRING id, void* props, void** op) = 0;
+    virtual HRESULT STDMETHODCALLTYPE FindAllAsync(void** op) = 0;
+    virtual HRESULT STDMETHODCALLTYPE FindAllAsyncDeviceClass(int cls, void** op) = 0;
+    virtual HRESULT STDMETHODCALLTYPE FindAllAsyncAqsFilter(HSTRING filter, void** op) = 0;
+};
+
+struct IVectorViewAbiX : public IInspectableAbiX
+{
+    virtual HRESULT STDMETHODCALLTYPE GetAt(UINT32 index, IDeviceInformationAbiX** item) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_Size(UINT32* size) = 0;
+};
+
+struct IAudioPlaybackConnectionOpenResultAbiX : public IInspectableAbiX
+{
+    virtual HRESULT STDMETHODCALLTYPE get_Status(int* status) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_ExtendedError(HRESULT* err) = 0;
+};
+
+struct IAudioPlaybackConnectionAbiX : public IInspectableAbiX
+{
+    virtual HRESULT STDMETHODCALLTYPE Start() = 0;
+    virtual HRESULT STDMETHODCALLTYPE StartAsync(void** op) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_DeviceId(HSTRING* id) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_State(int* st) = 0;
+    virtual HRESULT STDMETHODCALLTYPE Open(IAudioPlaybackConnectionOpenResultAbiX** res) = 0;
+    virtual HRESULT STDMETHODCALLTYPE OpenAsync(void** op) = 0;
+};
+
+struct IAudioPlaybackConnectionStaticsAbiX : public IInspectableAbiX
+{
+    virtual HRESULT STDMETHODCALLTYPE GetDeviceSelector(HSTRING* selector) = 0;
+    virtual HRESULT STDMETHODCALLTYPE TryCreateFromId(HSTRING id, IAudioPlaybackConnectionAbiX** conn) = 0;
+};
+
+struct IClosableAbiX : public IInspectableAbiX
+{
+    virtual HRESULT STDMETHODCALLTYPE Close() = 0;
+};
+
+struct WinRtApiX
+{
+    HMODULE mod;
+    HRESULT (WINAPI* RoInitialize)(int mode);
+    void (WINAPI* RoUninitialize)();
+    HRESULT (WINAPI* RoGetActivationFactory)(HSTRING cls, REFIID iid, void** out);
+    HRESULT (WINAPI* WindowsCreateString)(PCWSTR src, UINT32 len, HSTRING* out);
+    HRESULT (WINAPI* WindowsDeleteString)(HSTRING s);
+    PCWSTR (WINAPI* WindowsGetStringRawBuffer)(HSTRING s, UINT32* len);
+    bool ready;
+};
+
+static WinRtApiX g_winrt = { 0 };
+static INIT_ONCE g_winrtOnce = INIT_ONCE_STATIC_INIT;
+
+static BOOL CALLBACK WinRtInitOnce(PINIT_ONCE, PVOID, PVOID*)
+{
+    g_winrt.mod = LoadLibraryW(L"combase.dll");
+    if (!g_winrt.mod) return TRUE;
+    g_winrt.RoInitialize = (HRESULT (WINAPI*)(int))GetProcAddress(g_winrt.mod, "RoInitialize");
+    g_winrt.RoUninitialize = (void (WINAPI*)())GetProcAddress(g_winrt.mod, "RoUninitialize");
+    g_winrt.RoGetActivationFactory = (HRESULT (WINAPI*)(HSTRING, REFIID, void**))GetProcAddress(g_winrt.mod, "RoGetActivationFactory");
+    g_winrt.WindowsCreateString = (HRESULT (WINAPI*)(PCWSTR, UINT32, HSTRING*))GetProcAddress(g_winrt.mod, "WindowsCreateString");
+    g_winrt.WindowsDeleteString = (HRESULT (WINAPI*)(HSTRING))GetProcAddress(g_winrt.mod, "WindowsDeleteString");
+    g_winrt.WindowsGetStringRawBuffer = (PCWSTR (WINAPI*)(HSTRING, UINT32*))GetProcAddress(g_winrt.mod, "WindowsGetStringRawBuffer");
+    g_winrt.ready = g_winrt.RoInitialize && g_winrt.RoUninitialize && g_winrt.RoGetActivationFactory &&
+        g_winrt.WindowsCreateString && g_winrt.WindowsDeleteString && g_winrt.WindowsGetStringRawBuffer;
+    return TRUE;
+}
+
+static bool WinRtReady()
+{
+    InitOnceExecuteOnce(&g_winrtOnce, WinRtInitOnce, NULL, NULL);
+    return g_winrt.ready;
+}
+
+struct WinRtScopeX
+{
+    bool ok;
+    WinRtScopeX() : ok(false)
+    {
+        if (WinRtReady())
+        {
+            HRESULT hr = g_winrt.RoInitialize(1);   // RO_INIT_MULTITHREADED
+            ok = SUCCEEDED(hr);
+        }
+    }
+    ~WinRtScopeX() { if (ok && g_winrt.RoUninitialize) g_winrt.RoUninitialize(); }
+};
+
+static std::wstring WinRtTakeHString(HSTRING h)
+{
+    std::wstring out;
+    if (!h || !g_winrt.WindowsGetStringRawBuffer) return out;
+    UINT32 len = 0;
+    PCWSTR p = g_winrt.WindowsGetStringRawBuffer(h, &len);
+    if (p && len > 0) out.assign(p, len);
+    if (g_winrt.WindowsDeleteString) g_winrt.WindowsDeleteString(h);
+    return out;
+}
+
+struct WinRtHStrX
+{
+    HSTRING h;
+    WinRtHStrX() : h(NULL) {}
+    explicit WinRtHStrX(const std::wstring& s) : h(NULL)
+    {
+        if (g_winrt.WindowsCreateString) g_winrt.WindowsCreateString(s.c_str(), (UINT32)s.size(), &h);
+    }
+    ~WinRtHStrX() { if (h && g_winrt.WindowsDeleteString) g_winrt.WindowsDeleteString(h); }
+};
+
+static std::wstring HrHex(HRESULT hr)
+{
+    return Fmt(L"0x%08X", (unsigned int)hr);
+}
+
+static bool WinRtPhoneSupportedNow()
+{
+    WinRtScopeX scope;
+    if (!scope.ok) return false;
+    IAudioPlaybackConnectionStaticsAbiX* statics = NULL;
+    WinRtHStrX cls(L"Windows.Media.Audio.AudioPlaybackConnection");
+    HRESULT hr = g_winrt.RoGetActivationFactory(cls.h, IID_APCStaticsX, (void**)&statics);
+    if (FAILED(hr) || !statics) return false;
+    statics->Release();
+    return true;
+}
+
+struct PhoneDeviceX
+{
+    std::wstring Id;
+    std::wstring Name;
+};
+
+// 异步操作等待：轮询 IAsyncInfo::Status，完成后返回结果（失败返回错误码）
+static HRESULT WinRtWaitAsyncOp(IAsyncOperationAbiX* op, void** result, DWORD timeoutMs)
+{
+    if (!op) return E_POINTER;
+    IAsyncInfoAbiX* info = NULL;
+    HRESULT hr = op->QueryInterface(IID_AsyncInfoX, (void**)&info);
+    if (FAILED(hr) || !info) return FAILED(hr) ? hr : E_NOINTERFACE;
+
+    ULONGLONG deadline = GetTickCount64() + timeoutMs;
+    int st = 0;
+    HRESULT err = S_OK;
+    for (;;)
+    {
+        hr = info->get_Status(&st);
+        if (FAILED(hr)) { info->Release(); return hr; }
+        if (st != 0) break;   // 0 = Started
+        if (GetTickCount64() >= deadline)
+        {
+            info->Cancel();
+            info->Release();
+            return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+        }
+        Sleep(10);
+    }
+    if (st == 3) { info->get_ErrorCode(&err); info->Release(); return FAILED(err) ? err : E_FAIL; }
+    info->Release();
+    if (st != 1) return E_ABORT;   // 2 = Canceled
+    return op->GetResults(result);
+}
+
+static std::vector<PhoneDeviceX> WinRtListPhoneDevices(std::wstring* errOut)
+{
+    std::vector<PhoneDeviceX> list;
+    WinRtScopeX scope;
+    if (!scope.ok)
+    {
+        if (errOut) *errOut = L"系统不支持 WinRT";
+        return list;
+    }
+
+    WinRtHStrX clsDev(L"Windows.Devices.Enumeration.DeviceInformation");
+    IDeviceInformationStaticsAbiX* devStatics = NULL;
+    HRESULT hr = g_winrt.RoGetActivationFactory(clsDev.h, IID_DeviceInfoStaticsX, (void**)&devStatics);
+    if (FAILED(hr) || !devStatics)
+    {
+        if (errOut) *errOut = L"无法访问设备枚举接口（" + HrHex(hr) + L"）";
+        return list;
+    }
+
+    WinRtHStrX clsApc(L"Windows.Media.Audio.AudioPlaybackConnection");
+    IAudioPlaybackConnectionStaticsAbiX* apcStatics = NULL;
+    hr = g_winrt.RoGetActivationFactory(clsApc.h, IID_APCStaticsX, (void**)&apcStatics);
+    if (FAILED(hr) || !apcStatics)
+    {
+        devStatics->Release();
+        if (errOut) *errOut = L"当前系统不支持手机音频（" + HrHex(hr) + L"）";
+        return list;
+    }
+
+    HSTRING sel = NULL;
+    hr = apcStatics->GetDeviceSelector(&sel);
+    apcStatics->Release();
+    if (FAILED(hr) || !sel)
+    {
+        devStatics->Release();
+        if (errOut) *errOut = L"获取设备选择器失败（" + HrHex(hr) + L"）";
+        return list;
+    }
+
+    IAsyncOperationAbiX* op = NULL;
+    hr = devStatics->FindAllAsyncAqsFilter(sel, (void**)&op);
+    g_winrt.WindowsDeleteString(sel);
+    devStatics->Release();
+    if (FAILED(hr) || !op)
+    {
+        if (errOut) *errOut = L"查找已配对手机失败（" + HrHex(hr) + L"）";
+        return list;
+    }
+
+    IVectorViewAbiX* vec = NULL;
+    hr = WinRtWaitAsyncOp(op, (void**)&vec, 8000);
+    op->Release();
+    if (FAILED(hr) || !vec)
+    {
+        if (errOut) *errOut = L"查找已配对手机超时或失败（" + HrHex(hr) + L"）";
+        return list;
+    }
+
+    UINT32 count = 0;
+    if (SUCCEEDED(vec->get_Size(&count)))
+    {
+        for (UINT32 i = 0; i < count; i++)
+        {
+            IDeviceInformationAbiX* dev = NULL;
+            if (FAILED(vec->GetAt(i, &dev)) || !dev) continue;
+            PhoneDeviceX pd;
+            HSTRING hid = NULL, hname = NULL;
+            if (SUCCEEDED(dev->get_Id(&hid))) pd.Id = WinRtTakeHString(hid);
+            if (SUCCEEDED(dev->get_Name(&hname))) pd.Name = WinRtTakeHString(hname);
+            dev->Release();
+            if (!pd.Id.empty()) list.push_back(pd);
+        }
+    }
+    vec->Release();
+
+    std::sort(list.begin(), list.end(), [](const PhoneDeviceX& a, const PhoneDeviceX& b) {
+        return _wcsicmp(a.Name.c_str(), b.Name.c_str()) < 0;
+    });
+    return list;
+}
+
+static void WinRtClosePhoneConn(IAudioPlaybackConnectionAbiX* conn)
+{
+    if (!conn) return;
+    IClosableAbiX* cl = NULL;
+    if (SUCCEEDED(conn->QueryInterface(IID_ClosableX, (void**)&cl)) && cl)
+    {
+        cl->Close();
+        cl->Release();
+    }
+    conn->Release();
+}
+
+static int WinRtPhoneConnState(IAudioPlaybackConnectionAbiX* conn)
+{
+    if (!conn) return -1;
+    int st = -1;
+    if (FAILED(conn->get_State(&st))) return -1;
+    return st;   // 0 = Closed, 1 = Opened
+}
+
+static bool WinRtOpenPhoneConn(const std::wstring& devId, IAudioPlaybackConnectionAbiX** outConn, std::wstring* errOut)
+{
+    *outConn = NULL;
+    WinRtScopeX scope;
+    if (!scope.ok)
+    {
+        if (errOut) *errOut = L"系统不支持 WinRT";
+        return false;
+    }
+
+    WinRtHStrX clsApc(L"Windows.Media.Audio.AudioPlaybackConnection");
+    IAudioPlaybackConnectionStaticsAbiX* statics = NULL;
+    HRESULT hr = g_winrt.RoGetActivationFactory(clsApc.h, IID_APCStaticsX, (void**)&statics);
+    if (FAILED(hr) || !statics)
+    {
+        if (errOut) *errOut = L"当前系统不支持手机音频（" + HrHex(hr) + L"）";
+        return false;
+    }
+
+    WinRtHStrX hId(devId);
+    IAudioPlaybackConnectionAbiX* conn = NULL;
+    hr = statics->TryCreateFromId(hId.h, &conn);
+    statics->Release();
+    if (FAILED(hr) || !conn)
+    {
+        if (errOut) *errOut = L"无法创建设备连接（" + HrHex(hr) + L"）";
+        return false;
+    }
+
+    hr = conn->Start();
+    if (FAILED(hr))
+    {
+        if (errOut) *errOut = L"启动 A2DP Sink 失败（" + HrHex(hr) + L"）";
+        WinRtClosePhoneConn(conn);
+        return false;
+    }
+
+    IAudioPlaybackConnectionOpenResultAbiX* res = NULL;
+    hr = conn->Open(&res);
+    if (FAILED(hr) || !res)
+    {
+        if (errOut) *errOut = L"连接请求失败（" + HrHex(hr) + L"）";
+        WinRtClosePhoneConn(conn);
+        return false;
+    }
+
+    int status = 3;
+    res->get_Status(&status);
+    HRESULT ext = S_OK;
+    res->get_ExtendedError(&ext);
+    res->Release();
+
+    if (status != 0)
+    {
+        if (status == 1) *errOut = L"请求超时（手机可能不在附近或蓝牙未开启）";
+        else if (status == 2) *errOut = L"被系统拒绝（请检查蓝牙开关或手机是否已连接其它设备）";
+        else *errOut = L"连接失败（" + HrHex(ext) + L"）";
+        WinRtClosePhoneConn(conn);
+        return false;
+    }
+
+    *outConn = conn;
+    return true;
+}
+
+// ---- 手机音频后台状态机 ----
+enum {
+    PH_OFF = 0,
+    PH_CONNECTING = 1,
+    PH_CONNECTED = 2,
+    PH_ERROR = 3,
+    PH_UNSUPPORTED = 4,
+    PH_PAUSED = 5
+};
+
+static volatile LONG g_phoneHeadsetReady = 0;
+static volatile LONG g_phoneReqConnect = 0;
+static volatile LONG g_phoneReqDisconnect = 0;
+static volatile LONG g_phoneStop = 0;
+static volatile LONG g_phoneState = PH_OFF;
+static HANDLE g_phoneWake = NULL;
+static HANDLE g_phoneThread = NULL;
+static CRITICAL_SECTION g_phoneLock;
+static std::wstring g_phoneDetail;
+static std::wstring g_phoneStateDev;
+static volatile LONG g_phoneSupportChecked = 0;
+static volatile LONG g_phoneSupported = 0;
+
+struct PhoneCfgT
+{
+    bool autoConnect;
+    bool offlineDisconnect;
+    bool paused;
+    std::wstring devId;
+    std::wstring devName;
+    PhoneCfgT() : autoConnect(false), offlineDisconnect(true), paused(false) {}
+};
+static PhoneCfgT g_phoneCfg;
+static volatile LONG g_phoneCfgVer = 0;
+
+static bool PhoneSupported()
+{
+    return InterlockedCompareExchange(&g_phoneSupportChecked, 0, 0) != 0 &&
+        InterlockedCompareExchange(&g_phoneSupported, 0, 0) != 0;
+}
+
+static bool PhoneSupportChecked()
+{
+    return InterlockedCompareExchange(&g_phoneSupportChecked, 0, 0) != 0;
+}
+
+static void PhoneRememberSupport(bool ok)
+{
+    InterlockedExchange(&g_phoneSupported, ok ? 1 : 0);
+    InterlockedExchange(&g_phoneSupportChecked, 1);
+}
+
+static void PhonePublish(int state, const std::wstring& detail, const std::wstring& dev)
+{
+    EnterCriticalSection(&g_phoneLock);
+    InterlockedExchange(&g_phoneState, state);
+    g_phoneDetail = detail;
+    g_phoneStateDev = dev;
+    LeaveCriticalSection(&g_phoneLock);
+    NotifyState();
+}
+
+static void PhoneGetUiState(int* state, std::wstring* detail, std::wstring* dev)
+{
+    EnterCriticalSection(&g_phoneLock);
+    if (state) *state = InterlockedCompareExchange(&g_phoneState, 0, 0);
+    if (detail) *detail = g_phoneDetail;
+    if (dev) *dev = g_phoneStateDev;
+    LeaveCriticalSection(&g_phoneLock);
+}
+
+static void PhoneWake()
+{
+    if (g_phoneWake) SetEvent(g_phoneWake);
+}
+
+static void PhoneWait(int ms)
+{
+    if (g_phoneWake) WaitForSingleObject(g_phoneWake, (DWORD)ms);
+    else Sleep((DWORD)ms);
+}
+
+static void PhoneSyncConfig()
+{
+    PhoneCfgT n;
+    n.autoConnect = g_pref.PhoneAudioAuto;
+    n.offlineDisconnect = g_pref.PhoneAudioDisconnectOffline;
+    n.paused = g_pref.Pause;
+    n.devId = g_pref.PhoneAudioDeviceId;
+    n.devName = g_pref.PhoneAudioDeviceName;
+
+    EnterCriticalSection(&g_phoneLock);
+    bool changed = (n.autoConnect != g_phoneCfg.autoConnect) ||
+        (n.offlineDisconnect != g_phoneCfg.offlineDisconnect) ||
+        (n.paused != g_phoneCfg.paused) ||
+        (n.devId != g_phoneCfg.devId) ||
+        (n.devName != g_phoneCfg.devName);
+    if (changed)
+    {
+        g_phoneCfg = n;
+        InterlockedIncrement(&g_phoneCfgVer);
+    }
+    LeaveCriticalSection(&g_phoneLock);
+    PhoneWake();
+}
+
+static void PhoneGetCfg(PhoneCfgT* out, LONG* verOut)
+{
+    EnterCriticalSection(&g_phoneLock);
+    *out = g_phoneCfg;
+    if (verOut) *verOut = InterlockedCompareExchange(&g_phoneCfgVer, 0, 0);
+    LeaveCriticalSection(&g_phoneLock);
+}
+
+static void PhoneSetHeadsetReady(bool ready)
+{
+    InterlockedExchange(&g_phoneHeadsetReady, ready ? 1 : 0);
+    PhoneWake();
+}
+
+static void PhoneRequestConnect()
+{
+    InterlockedExchange(&g_phoneReqConnect, 1);
+    PhoneWake();
+}
+
+static void PhoneRequestDisconnect()
+{
+    InterlockedExchange(&g_phoneReqDisconnect, 1);
+    PhoneWake();
+}
+
+static DWORD WINAPI PhoneAudioProc(LPVOID)
+{
+    WinRtScopeX workerScope;
+    bool supported = WinRtPhoneSupportedNow();
+    PhoneRememberSupport(supported);
+    if (!supported) NotifyState();
+
+    IAudioPlaybackConnectionAbiX* conn = NULL;
+    LONG seenCfg = -1;
+    bool seenHeadset = false;
+    bool seenPaused = false;
+    int attempts = 0;
+    ULONGLONG nextAt = 0;
+    bool exhausted = false;
+    bool suppressed = false;
+    bool manual = false;
+
+    while (InterlockedCompareExchange(&g_phoneStop, 0, 0) == 0)
+    {
+        PhoneCfgT cfg;
+        LONG ver = 0;
+        PhoneGetCfg(&cfg, &ver);
+
+        // 1) 配置变更：断开旧连接，清空重试/手动状态
+        if (ver != seenCfg)
+        {
+            bool first = (seenCfg < 0);
+            seenCfg = ver;
+            if (!first)
+            {
+                if (conn) { WinRtClosePhoneConn(conn); conn = NULL; Log(L"[手机音频] 设置已变更，已断开手机音频"); }
+                attempts = 0; nextAt = 0; exhausted = false; suppressed = false; manual = false;
+            }
+        }
+
+        // 2) 手动请求
+        if (InterlockedExchange(&g_phoneReqDisconnect, 0) != 0)
+        {
+            if (conn) { WinRtClosePhoneConn(conn); conn = NULL; }
+            manual = false; suppressed = true; exhausted = false; attempts = 0; nextAt = 0;
+            PhonePublish(PH_OFF, L"已手动断开", cfg.devName);
+            Log(L"[手机音频] 已手动断开");
+        }
+        if (InterlockedExchange(&g_phoneReqConnect, 0) != 0)
+        {
+            bool headsetNow = InterlockedCompareExchange(&g_phoneHeadsetReady, 0, 0) != 0;
+            if (!supported) PhonePublish(PH_UNSUPPORTED, L"当前系统不支持（需要 Windows 10 2004 及以上）", cfg.devName);
+            else if (cfg.devId.empty()) PhonePublish(PH_ERROR, L"请先选择手机设备", cfg.devName);
+            else if (!headsetNow) PhonePublish(PH_ERROR, L"请先连接耳机", cfg.devName);
+            else if (!conn)
+            {
+                manual = true; suppressed = false; exhausted = false; attempts = 0; nextAt = 0;
+                Log(L"[手机音频] 手动连接手机音频");
+            }
+        }
+
+        // 3) 耳机状态 / 暂停变化
+        bool headset = InterlockedCompareExchange(&g_phoneHeadsetReady, 0, 0) != 0;
+        bool paused = cfg.paused;
+        if (headset != seenHeadset)
+        {
+            seenHeadset = headset;
+            attempts = 0; nextAt = 0; exhausted = false; suppressed = false; manual = false;
+            if (headset && !conn) Log(L"[手机音频] 耳机已就绪，准备连接手机音频");
+        }
+        if (paused != seenPaused)
+        {
+            seenPaused = paused;
+            attempts = 0; nextAt = 0; exhausted = false;
+        }
+
+        if (!supported)
+        {
+            if (conn) { WinRtClosePhoneConn(conn); conn = NULL; }
+            PhonePublish(PH_UNSUPPORTED, L"当前系统不支持（需要 Windows 10 2004 及以上）", cfg.devName);
+            PhoneWait(200);
+            continue;
+        }
+
+        if (paused)
+        {
+            if (conn) { WinRtClosePhoneConn(conn); conn = NULL; Log(L"[手机音频] 监控已暂停，已断开手机音频"); }
+            PhonePublish(PH_PAUSED, L"监控已暂停", cfg.devName);
+            PhoneWait(150);
+            continue;
+        }
+
+        std::wstring devName = cfg.devName.empty() ? L"已选手机" : cfg.devName;
+
+        // 4) 耳机未就绪：默认断开；关闭“断开时同时断开”时只保留已有连接，不再新连
+        if (!headset)
+        {
+            if (cfg.offlineDisconnect)
+            {
+                if (conn) { WinRtClosePhoneConn(conn); conn = NULL; Log(L"[手机音频] 耳机已断开，已断开手机音频"); }
+                PhonePublish(PH_OFF, L"等待耳机连接", devName);
+                attempts = 0; nextAt = 0; exhausted = false; suppressed = false; manual = false;
+            }
+            else
+            {
+                if (conn)
+                {
+                    int st = WinRtPhoneConnState(conn);
+                    if (st == 1) PhonePublish(PH_CONNECTED, L"已保留连接（耳机未连接）", devName);
+                    else { WinRtClosePhoneConn(conn); conn = NULL; PhonePublish(PH_OFF, L"等待耳机连接", devName); }
+                }
+                else PhonePublish(PH_OFF, L"等待耳机连接", devName);
+            }
+            PhoneWait(200);
+            continue;
+        }
+
+        bool autoWanted = cfg.autoConnect && !cfg.devId.empty() && !suppressed && !exhausted;
+        bool manualWanted = manual && !cfg.devId.empty() && !exhausted;
+        bool should = autoWanted || manualWanted;
+
+        // 5) 不需要连接就断开
+        if (!should)
+        {
+            if (conn) { WinRtClosePhoneConn(conn); conn = NULL; Log(L"[手机音频] 已断开手机音频"); }
+            if (cfg.autoConnect && cfg.devId.empty()) PhonePublish(PH_OFF, L"未选择手机设备", devName);
+            else if (suppressed) PhonePublish(PH_OFF, L"已手动断开", devName);
+            else if (exhausted) { /* 保持上次错误状态 */ }
+            else PhonePublish(PH_OFF, L"未启用（勾选自动连接或点“立即连接”）", devName);
+            PhoneWait(150);
+            continue;
+        }
+
+        // 6) 已有连接：检查是否仍处于打开状态
+        if (conn)
+        {
+            int st = WinRtPhoneConnState(conn);
+            if (st == 1)
+            {
+                PhonePublish(PH_CONNECTED, devName, devName);
+                PhoneWait(120);
+                continue;
+            }
+            WinRtClosePhoneConn(conn); conn = NULL;
+            Log(L"[手机音频] 手机音频连接已断开");
+            attempts = 0; exhausted = false; nextAt = GetTickCount64() + 2000;
+            PhonePublish(PH_OFF, L"连接已断开，2 秒后重连", devName);
+            PhoneWait(120);
+            continue;
+        }
+
+        // 7) 到达重试时间再尝试
+        ULONGLONG now = GetTickCount64();
+        if (now < nextAt)
+        {
+            int remain = (int)((nextAt - now + 999) / 1000);
+            PhonePublish(PH_ERROR, Fmt(L"连接失败，约 %d 秒后重试", remain), devName);
+            PhoneWait(100);
+            continue;
+        }
+
+        attempts++;
+        PhonePublish(PH_CONNECTING, L"正在连接 " + devName, devName);
+        if (attempts == 1) Log(L"[手机音频] 开始连接：" + devName);
+        else Log(Fmt(L"[手机音频] 第 %d 次尝试连接：%s", attempts, devName.c_str()));
+
+        IAudioPlaybackConnectionAbiX* c = NULL;
+        std::wstring err;
+        bool ok = WinRtOpenPhoneConn(cfg.devId, &c, &err);
+
+        if (InterlockedCompareExchange(&g_phoneStop, 0, 0) != 0)
+        {
+            if (c) WinRtClosePhoneConn(c);
+            break;
+        }
+        if (ok)
+        {
+            conn = c; attempts = 0; exhausted = false; nextAt = 0;
+            PhonePublish(PH_CONNECTED, devName, devName);
+            Log(L"[手机音频] 已连接：" + devName);
+        }
+        else
+        {
+            if (c) WinRtClosePhoneConn(c);
+            if (err.empty()) err = L"未知错误";
+            Log(Fmt(L"[手机音频] 连接失败：%s（第 %d/3 次）", err.c_str(), attempts));
+            if (attempts < 3)
+            {
+                nextAt = GetTickCount64() + 2000;
+                PhonePublish(PH_ERROR, err + Fmt(L"，2 秒后重试 (%d/3)", attempts), devName);
+            }
+            else
+            {
+                exhausted = true; manual = false;
+                PhonePublish(PH_ERROR, err + L"（已重试 3 次，停止自动重试）", devName);
+                Log(L"[手机音频] 已重试 3 次仍未成功，停止自动重试；耳机关机重连或点“立即连接”可再次尝试");
+            }
+        }
+        PhoneWait(120);
+    }
+
+    if (conn) { WinRtClosePhoneConn(conn); conn = NULL; }
+    PhonePublish(PH_OFF, L"", L"");
+    return 0;
+}
+
+static void PhoneStart()
+{
+    InterlockedExchange(&g_phoneStop, 0);
+    if (!g_phoneThread)
+        g_phoneThread = CreateThread(NULL, 0, PhoneAudioProc, NULL, 0, NULL);
+}
+
+static void PhoneStop()
+{
+    InterlockedExchange(&g_phoneStop, 1);
+    PhoneWake();
+    if (g_phoneThread)
+    {
+        WaitForSingleObject(g_phoneThread, 2200);
+        CloseHandle(g_phoneThread);
+        g_phoneThread = NULL;
+    }
+}
+
 // ---------------- 监控引擎 ----------------
 enum OnlineState { ST_UNKNOWN = -1, ST_OFFLINE = 0, ST_ONLINE = 1 };
 
@@ -709,6 +1462,7 @@ static void SetRunningMark(const wchar_t* who)
 #define WM_APP_LOG     (WM_APP + 2)
 #define WM_APP_SWITCH  (WM_APP + 3)
 #define WM_APP_UPDATE  (WM_APP + 4)
+#define WM_APP_PHONE_DEVS (WM_APP + 5)
 
 static void LogAndNotify(const std::wstring& msg)
 {
@@ -747,6 +1501,7 @@ static bool SwitchTo(const std::wstring& target, const wchar_t* reason, bool qui
 
 static void ApplyOffline(const wchar_t* reason)
 {
+    PhoneSetHeadsetReady(false);
     if (g_pref.OfflineId.empty()) { LogAndNotify(L"未设置「断开后切换到」，跳过"); return; }
     std::wstring cur = AudioGetDefaultId();
     if (cur == g_pref.OfflineId) { LogAndNotify(L"当前已是目标设备，无需切换"); return; }
@@ -769,15 +1524,19 @@ static bool ApplyOnline(const wchar_t* reason, bool quiet = false)
     if (cur == target)
     {
         if (!quiet) LogAndNotify(L"当前已是耳机，无需切换");
+        PhoneSetHeadsetReady(true);
         return true;
     }
     bool okToTake = cur.empty() || (!g_pref.OfflineId.empty() && cur == g_pref.OfflineId);
     if (!okToTake)
     {
         if (!quiet) LogAndNotify(L"当前默认是别的设备（" + NameOf(cur) + L"），不抢");
+        PhoneSetHeadsetReady(true);
         return true;
     }
-    return SwitchTo(target, reason, quiet);
+    bool ok = SwitchTo(target, reason, quiet);
+    if (ok) PhoneSetHeadsetReady(true);
+    return ok;
 }
 
 // 刚插上接收器时，Windows 的音频端点可能还要过一会儿才注册进注册表。
@@ -1060,12 +1819,15 @@ static DWORD WINAPI EngineProc(LPVOID)
 static void EngineStart()
 {
     InterlockedExchange(&g_stop, 0);
+    PhoneSyncConfig();
+    PhoneStart();
     g_engineThread = CreateThread(NULL, 0, EngineProc, NULL, 0, NULL);
 }
 
 static void EngineStop()
 {
     InterlockedExchange(&g_stop, 1);
+    PhoneStop();
     if (g_engineThread) { WaitForSingleObject(g_engineThread, 2000); CloseHandle(g_engineThread); g_engineThread = NULL; }
 }
 
@@ -1096,12 +1858,19 @@ struct Btn
     bool down;
     int id;
 };
-enum { BTN_SAVE = 1, BTN_TEST, BTN_LOGDIR, BTN_REFRESH, BTN_BATTERY, BTN_COPYLOG };
+enum { BTN_SAVE = 1, BTN_TEST, BTN_LOGDIR, BTN_REFRESH, BTN_BATTERY, BTN_COPYLOG, BTN_PHONE_REFRESH, BTN_PHONE_CONNECT };
 
-static Btn g_btns[8];
+static Btn g_btns[10];
 static int g_btnCount = 0;
 
 static std::vector<Endpoint> g_eps;
+static HWND g_cmbPhone = NULL;
+static HWND g_chkPhoneAuto = NULL, g_chkPhoneOffline = NULL;
+static bool g_uiPhoneAuto = false, g_uiPhoneOffline = true;
+static std::vector<PhoneDeviceX> g_phoneUiDevs;
+static volatile LONG g_phoneUiBusy = 0;
+static volatile LONG g_phoneUiNotify = 0;
+static bool BtnDisabled(const Btn& b);
 static std::wstring g_curDefaultName;
 static std::wstring g_targetText = L"…";
 
@@ -1825,6 +2594,160 @@ static void LoadRecentLog()
     SendMessageW(g_editLog, EM_SCROLLCARET, 0, 0);
 }
 
+// ---------------- 手机音频 UI 辅助 ----------------
+static void TrayUpdateTip();
+struct PhoneEnumJobX
+{
+    bool notify;
+};
+struct PhoneEnumResultX
+{
+    std::vector<PhoneDeviceX> devs;
+    std::wstring err;
+    bool notify;
+};
+
+static DWORD WINAPI PhoneEnumThreadX(LPVOID arg)
+{
+    PhoneEnumJobX* job = (PhoneEnumJobX*)arg;
+    bool notify = job ? job->notify : false;
+    delete job;
+    PhoneEnumResultX* r = new PhoneEnumResultX();
+    r->notify = notify;
+    bool sup = WinRtPhoneSupportedNow();
+    PhoneRememberSupport(sup);
+    if (!sup) r->err = L"当前系统不支持";
+    else r->devs = WinRtListPhoneDevices(&r->err);
+    InterlockedExchange(&g_phoneUiBusy, 0);
+    if (!PostMessageW(g_hWnd, WM_APP_PHONE_DEVS, 0, (LPARAM)r)) delete r;
+    return 0;
+}
+
+static void PhoneRequestEnumX(HWND hwnd, bool notify)
+{
+    (void)hwnd;
+    if (notify) InterlockedExchange(&g_phoneUiNotify, 1);
+    if (InterlockedExchange(&g_phoneUiBusy, 1) != 0) return;
+    PhoneEnumJobX* job = new PhoneEnumJobX();
+    job->notify = false;
+    HANDLE th = CreateThread(NULL, 0, PhoneEnumThreadX, job, 0, NULL);
+    if (th) CloseHandle(th);
+    else { delete job; InterlockedExchange(&g_phoneUiBusy, 0); }
+}
+
+static bool PhoneComboHasDevice()
+{
+    if (!g_cmbPhone) return false;
+    int sel = (int)SendMessageW(g_cmbPhone, CB_GETCURSEL, 0, 0);
+    if (sel < 0 || sel >= (int)g_phoneUiDevs.size()) return false;
+    const PhoneDeviceX& pd = g_phoneUiDevs[sel];
+    if (pd.Id.empty()) return false;
+    if (pd.Name.find(L"不可用") != std::wstring::npos) return false;
+    if (pd.Name.find(L"正在") != std::wstring::npos) return false;
+    return true;
+}
+
+static bool PhoneConnectEnabled()
+{
+    if (!PhoneSupported()) return false;
+    if (!PhoneComboHasDevice()) return false;
+    int pst = PH_OFF;
+    PhoneGetUiState(&pst, NULL, NULL);
+    bool pconn = (pst == PH_CONNECTED || pst == PH_CONNECTING);
+    bool online = (InterlockedCompareExchange(&g_online, 0, 0) == ST_ONLINE) && !g_pause;
+    return pconn || online;
+}
+
+static bool BtnDisabled(const Btn& b)
+{
+    if (b.id == BTN_PHONE_REFRESH) return InterlockedCompareExchange(&g_phoneUiBusy, 0, 0) != 0;
+    if (b.id == BTN_PHONE_CONNECT) return !PhoneConnectEnabled();
+    return false;
+}
+
+static void UpdateLabels(HWND hwnd);
+
+static void ApplyPhoneEnumResultX(HWND hwnd, PhoneEnumResultX* r)
+{
+    if (!r) return;
+    std::vector<PhoneDeviceX> devs = r->devs;
+    std::wstring err = r->err;
+    bool notify = (InterlockedExchange(&g_phoneUiNotify, 0) != 0) || r->notify;
+    delete r;
+    if (!g_cmbPhone) return;
+    if (g_dd.hwnd) DD_Close();
+
+    std::wstring savedId = g_pref.PhoneAudioDeviceId;
+    std::wstring savedName = g_pref.PhoneAudioDeviceName;
+    SendMessageW(g_cmbPhone, CB_RESETCONTENT, 0, 0);
+    g_phoneUiDevs.clear();
+    EnableWindow(g_cmbPhone, TRUE);
+
+    int sel = -1;
+    for (size_t i = 0; i < devs.size(); i++)
+    {
+        g_phoneUiDevs.push_back(devs[i]);
+        SendMessageW(g_cmbPhone, CB_ADDSTRING, 0, (LPARAM)devs[i].Name.c_str());
+        if (!savedId.empty() && devs[i].Id == savedId) sel = (int)i;
+    }
+
+    if (devs.size() > 0)
+    {
+        if (sel < 0 && !savedId.empty())
+        {
+            std::wstring nm = (savedName.empty() ? L"上次选择的手机" : savedName) + L"（当前不可用）";
+            PhoneDeviceX pd; pd.Id = savedId; pd.Name = nm;
+            g_phoneUiDevs.push_back(pd);
+            SendMessageW(g_cmbPhone, CB_ADDSTRING, 0, (LPARAM)nm.c_str());
+            sel = (int)g_phoneUiDevs.size() - 1;
+        }
+        if (sel < 0) sel = 0;
+        SendMessageW(g_cmbPhone, CB_SETCURSEL, (WPARAM)sel, 0);
+    }
+    else
+    {
+        if (!savedId.empty())
+        {
+            std::wstring nm = (savedName.empty() ? L"上次选择的手机" : savedName) + L"（不可用）";
+            PhoneDeviceX pd; pd.Id = savedId; pd.Name = nm;
+            g_phoneUiDevs.push_back(pd);
+            SendMessageW(g_cmbPhone, CB_ADDSTRING, 0, (LPARAM)nm.c_str());
+            SendMessageW(g_cmbPhone, CB_SETCURSEL, 0, 0);
+        }
+        else
+        {
+            std::wstring ph = err.empty() ? L"未找到已配对手机" : (L"查找失败：" + err);
+            PhoneDeviceX pd; pd.Name = ph;
+            g_phoneUiDevs.push_back(pd);
+            SendMessageW(g_cmbPhone, CB_ADDSTRING, 0, (LPARAM)ph.c_str());
+            SendMessageW(g_cmbPhone, CB_SETCURSEL, 0, 0);
+            EnableWindow(g_cmbPhone, FALSE);
+        }
+    }
+
+    if (sel >= 0 && sel < (int)g_phoneUiDevs.size())
+    {
+        const PhoneDeviceX& chosen = g_phoneUiDevs[sel];
+        if (!chosen.Id.empty() && chosen.Name.find(L"不可用") == std::wstring::npos &&
+            (chosen.Id != g_pref.PhoneAudioDeviceId || chosen.Name != g_pref.PhoneAudioDeviceName))
+        {
+            g_pref.PhoneAudioDeviceId = chosen.Id;
+            g_pref.PhoneAudioDeviceName = chosen.Name;
+            PrefsSave();
+            if (notify) Log(L"选择手机音频设备：" + chosen.Name);
+        }
+    }
+    PhoneSyncConfig();
+
+    if (notify)
+    {
+        if (devs.size() > 0) Log(Fmt(L"已找到 %d 台已配对手机", (int)devs.size()));
+        else Log(std::wstring(L"未找到已配对手机") + (err.empty() ? L"" : (L"：" + err)));
+    }
+    UpdateLabels(hwnd);
+    TrayUpdateTip();
+}
+
 // ---------------- 自绘数值步进器（替代老式 EDIT + UpDown） ----------------
 // 原生 EDIT + msctls_updown32 是老式凹陷输入框 + 上下小箭头。
 // 这里换成圆角胶囊：左右 −/+ 按钮（悬停/按下反馈）+ 居中数值，
@@ -2243,7 +3166,14 @@ static void LayoutControls(HWND hwnd)
     MoveWindow(g_chkTrayBattery, S(34), S(466), S(170), S(24), TRUE);
     MoveWindow(g_chkLowBattery, S(212), S(466), S(270), S(24), TRUE);
     MoveWindow(g_stepBattery, S(94), S(434), S(76), S(26), TRUE);
-    MoveWindow(g_editLog, S(16), S(554), S(488), S(90), TRUE);
+
+    // 卡片 4：手机蓝牙音频
+    MoveWindow(g_chkPhoneAuto, S(34), S(566), S(260), S(24), TRUE);
+    MoveWindow(g_chkPhoneOffline, S(282), S(566), S(210), S(24), TRUE);
+    MoveWindow(g_cmbPhone, S(94), S(594), S(306), S(28), TRUE);
+    SendMessageW(g_cmbPhone, CB_SETMINVISIBLE, 10, 0);
+
+    MoveWindow(g_editLog, S(16), S(732), S(488), S(90), TRUE);
 
     g_btnCount = 0;
     Btn b;
@@ -2255,16 +3185,22 @@ static void LayoutControls(HWND hwnd)
     b.rc.left = S(386); b.rc.top = S(432); b.rc.right = S(486); b.rc.bottom = S(460);
     b.text = L"立即获取"; b.primary = false; b.id = BTN_BATTERY; g_btns[g_btnCount++] = b;
 
-    b.rc.left = S(16); b.rc.top = S(506); b.rc.right = S(142); b.rc.bottom = S(544);
+    b.rc.left = S(408); b.rc.top = S(592); b.rc.right = S(488); b.rc.bottom = S(622);
+    b.text = L"刷新"; b.primary = false; b.id = BTN_PHONE_REFRESH; g_btns[g_btnCount++] = b;
+
+    b.rc.left = S(382); b.rc.top = S(628); b.rc.right = S(486); b.rc.bottom = S(658);
+    b.text = L"立即连接"; b.primary = false; b.id = BTN_PHONE_CONNECT; g_btns[g_btnCount++] = b;
+
+    b.rc.left = S(16); b.rc.top = S(684); b.rc.right = S(142); b.rc.bottom = S(722);
     b.text = L"保存并应用"; b.primary = true; b.id = BTN_SAVE; g_btns[g_btnCount++] = b;
 
-    b.rc.left = S(150); b.rc.top = S(506); b.rc.right = S(308); b.rc.bottom = S(544);
+    b.rc.left = S(150); b.rc.top = S(684); b.rc.right = S(308); b.rc.bottom = S(722);
     b.text = L"立即切到所选设备"; b.primary = false; b.id = BTN_TEST; g_btns[g_btnCount++] = b;
 
-    b.rc.left = S(316); b.rc.top = S(506); b.rc.right = S(402); b.rc.bottom = S(544);
+    b.rc.left = S(316); b.rc.top = S(684); b.rc.right = S(402); b.rc.bottom = S(722);
     b.text = L"复制日志"; b.primary = false; b.id = BTN_COPYLOG; g_btns[g_btnCount++] = b;
 
-    b.rc.left = S(410); b.rc.top = S(506); b.rc.right = S(504); b.rc.bottom = S(544);
+    b.rc.left = S(410); b.rc.top = S(684); b.rc.right = S(504); b.rc.bottom = S(722);
     b.text = L"打开数据目录"; b.primary = false; b.id = BTN_LOGDIR; g_btns[g_btnCount++] = b;
 }
 
@@ -2286,6 +3222,12 @@ static void PaintWindow(HWND hwnd, HDC hdcTarget)
     RECT rCard1 = { S(16), S(16), S(504), S(144) };
     RECT rCard2 = { S(16), S(154), S(504), S(330) };
     RECT rCard3 = { S(16), S(340), S(504), S(496) };
+    RECT rCard4 = { S(16), S(506), S(504), S(674) };
+
+    int phoneState = PH_OFF;
+    std::wstring phoneDetail, phoneDev;
+    PhoneGetUiState(&phoneState, &phoneDetail, &phoneDev);
+    bool phoneConn = (phoneState == PH_CONNECTED || phoneState == PH_CONNECTING);
 
     // GDI+ 画卡片与按钮底板
     {
@@ -2294,9 +3236,11 @@ static void PaintWindow(HWND hwnd, HDC hdcTarget)
         DrawRoundRect(g, rCard1, S(10), C_CARD, C_BORDER);
         DrawRoundRect(g, rCard2, S(10), C_CARD, C_BORDER);
         DrawRoundRect(g, rCard3, S(10), C_CARD, C_BORDER);
+        DrawRoundRect(g, rCard4, S(10), C_CARD, C_BORDER);
         for (int i = 0; i < g_btnCount; i++)
         {
             Btn& b = g_btns[i];
+            bool dis = BtnDisabled(b);
             COLORREF fill, border;
             if (b.primary)
             {
@@ -2305,8 +3249,12 @@ static void PaintWindow(HWND hwnd, HDC hdcTarget)
             }
             else
             {
-                fill = b.down ? C_BTN_DOWN : (b.hover ? C_BTN_HOVER : C_CARD);
-                border = C_BTN_BORDER;
+                if (dis) { fill = C_CARD; border = C_BORDER; }
+                else
+                {
+                    fill = b.down ? C_BTN_DOWN : (b.hover ? C_BTN_HOVER : C_CARD);
+                    border = C_BTN_BORDER;
+                }
             }
             DrawRoundRect(g, b.rc, S(8), fill, border);
         }
@@ -2428,12 +3376,73 @@ static void PaintWindow(HWND hwnd, HDC hdcTarget)
     r.left = S(176); r.top = S(438); r.right = S(330); r.bottom = S(456);
     DrawTextGdi(mem, g_fSmall, C_TEXT_MUTED, r, L"分钟（0=关闭自动查询）", DT_LEFT | DT_SINGLELINE | DT_VCENTER);
 
+    // 卡片 4：手机蓝牙音频（A2DP Sink）
+    r.left = S(34); r.top = S(518); r.right = S(480); r.bottom = S(534);
+    DrawTextGdi(mem, g_fCaption, C_TEXT_MUTED, r, L"手机蓝牙音频（A2DP Sink）", DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+
+    {
+        std::wstring ptext = L"手机音频：未启用";
+        COLORREF pcol = C_TEXT_MUTED;
+        if (!PhoneSupportChecked())
+        {
+            ptext = L"手机音频：检测中…";
+        }
+        else if (!PhoneSupported())
+        {
+            ptext = L"手机音频：当前系统不支持（需 Windows 10 2004 及以上）";
+        }
+        else if (phoneState == PH_CONNECTED)
+        {
+            ptext = L"手机音频：已连接";
+            if (!phoneDev.empty()) ptext += L" · " + phoneDev;
+            if (phoneDetail.find(L"保留") != std::wstring::npos) ptext += L"（" + phoneDetail + L"）";
+            pcol = C_PRIMARY;
+        }
+        else if (phoneState == PH_CONNECTING)
+        {
+            ptext = L"手机音频：正在连接";
+            if (!phoneDev.empty()) ptext += L" · " + phoneDev;
+            ptext += L"…";
+            pcol = RGB(0x2E, 0x94, 0x8C);
+        }
+        else if (phoneState == PH_ERROR)
+        {
+            ptext = L"手机音频：" + (phoneDetail.empty() ? std::wstring(L"连接失败") : phoneDetail);
+            pcol = RGB(0xD6, 0x58, 0x58);
+        }
+        else if (phoneState == PH_PAUSED)
+        {
+            ptext = L"手机音频：监控已暂停";
+        }
+        else if (phoneState == PH_UNSUPPORTED)
+        {
+            ptext = L"手机音频：" + (phoneDetail.empty() ? std::wstring(L"当前系统不支持") : phoneDetail);
+        }
+        else if (!phoneDetail.empty())
+        {
+            ptext = L"手机音频：" + phoneDetail;
+            if (phoneDetail.find(L"未选择") != std::wstring::npos || phoneDetail.find(L"未启用") != std::wstring::npos)
+                pcol = RGB(0xC9, 0x7A, 0x16);
+        }
+        r.left = S(34); r.top = S(539); r.right = S(486); r.bottom = S(561);
+        DrawTextGdi(mem, g_fBadge, pcol, r, ptext, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+    }
+
+    r.left = S(34); r.top = S(600); r.right = S(94); r.bottom = S(620);
+    DrawTextGdi(mem, g_fBody, C_TEXT_SUB, r, L"手机设备", DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+
+    r.left = S(34); r.top = S(632); r.right = S(370); r.bottom = S(652);
+    DrawTextGdi(mem, g_fSmall, C_TEXT_MUTED, r, L"需先在系统设置里把手机和电脑蓝牙配对", DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+
     // 按钮文字
     for (int i = 0; i < g_btnCount; i++)
     {
         Btn& b = g_btns[i];
-        COLORREF tc = b.primary ? RGB(255, 255, 255) : C_BTN_TEXT;
-        DrawTextGdi(mem, b.primary ? g_fBtnPrimary : g_fBtn, tc, b.rc, b.text,
+        bool dis = BtnDisabled(b);
+        std::wstring label = b.text;
+        if (b.id == BTN_PHONE_CONNECT) label = phoneConn ? L"立即断开" : L"立即连接";
+        COLORREF tc = dis ? C_TEXT_MUTED : (b.primary ? RGB(255, 255, 255) : C_BTN_TEXT);
+        DrawTextGdi(mem, b.primary ? g_fBtnPrimary : g_fBtn, tc, b.rc, label,
             DT_CENTER | DT_SINGLELINE | DT_VCENTER);
     }
 
@@ -2880,6 +3889,19 @@ static void ShowTrayMenu(HWND hwnd)
     AppendMenuW(m, MF_STRING, 1006, L"立即获取电量");
     AppendMenuW(m, MF_STRING | (g_pref.ShowBatteryTray ? MF_CHECKED : 0), 1007, L"托盘显示电量图标");
     AppendMenuW(m, MF_STRING | (g_pref.LowBatteryNotify ? MF_CHECKED : 0), 1008, L"低电量提醒（20%/10%）");
+
+    {
+        int pst = PH_OFF;
+        std::wstring pdetail, pdev;
+        PhoneGetUiState(&pst, &pdetail, &pdev);
+        bool pconn = (pst == PH_CONNECTED || pst == PH_CONNECTING);
+        std::wstring ptext = pconn ? L"断开手机音频" : L"连接手机音频";
+        if (!g_pref.PhoneAudioDeviceName.empty()) ptext += L"（" + g_pref.PhoneAudioDeviceName + L"）";
+        bool pen = PhoneSupported() && !g_pref.PhoneAudioDeviceId.empty() &&
+            (pconn || (InterlockedCompareExchange(&g_online, 0, 0) == ST_ONLINE && !g_pause));
+        AppendMenuW(m, MF_STRING | (pen ? 0 : (MF_DISABLED | MF_GRAYED)), 1009, ptext.c_str());
+    }
+
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
     AppendMenuW(m, MF_STRING, 1001, L"打开主界面");
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
@@ -2922,10 +3944,24 @@ static void SaveSettingsFromUI(HWND hwnd)
     g_pref.Pause = g_uiPause;
     InterlockedExchange(&g_pause, g_pref.Pause ? 1 : 0);
 
+    g_pref.PhoneAudioAuto = g_uiPhoneAuto;
+    g_pref.PhoneAudioDisconnectOffline = g_uiPhoneOffline;
+    if (PhoneComboHasDevice())
+    {
+        int sp = (int)SendMessageW(g_cmbPhone, CB_GETCURSEL, 0, 0);
+        if (sp >= 0 && sp < (int)g_phoneUiDevs.size())
+        {
+            g_pref.PhoneAudioDeviceId = g_phoneUiDevs[sp].Id;
+            g_pref.PhoneAudioDeviceName = g_phoneUiDevs[sp].Name;
+        }
+    }
+
     PrefsSave();
+    PhoneSyncConfig();
     LogAndNotify(Fmt(L"已保存：断连→%s，间隔 %d ms，电量间隔 %d 分钟",
         g_pref.OfflineName.c_str(), g_pref.PollMs, g_pref.BatteryPollMin));
     UpdateLabels(hwnd);
+    TrayUpdateTip();
 }
 
 // 命中测试自绘按钮
@@ -2933,6 +3969,7 @@ static int HitButton(POINT pt)
 {
     for (int i = 0; i < g_btnCount; i++)
     {
+        if (BtnDisabled(g_btns[i])) continue;
         RECT r = g_btns[i].rc;
         if (pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom) return i;
     }
@@ -2956,6 +3993,20 @@ static void DoButton(int idx, HWND hwnd)
         ShellExecuteW(hwnd, L"open", g_pref.Dir.c_str(), NULL, NULL, SW_SHOWNORMAL);
     }
     else if (id == BTN_REFRESH) { RefreshEndpointList(hwnd, true); UpdateLabels(hwnd); }
+    else if (id == BTN_PHONE_REFRESH)
+    {
+        PhoneRequestEnumX(hwnd, true);
+        UpdateLabels(hwnd);
+    }
+    else if (id == BTN_PHONE_CONNECT)
+    {
+        int pst = PH_OFF;
+        PhoneGetUiState(&pst, NULL, NULL);
+        if (pst == PH_CONNECTED || pst == PH_CONNECTING) PhoneRequestDisconnect();
+        else PhoneRequestConnect();
+        UpdateLabels(hwnd);
+        TrayUpdateTip();
+    }
     else if (id == BTN_BATTERY)
     {
         InterlockedExchange(&g_batteryReq, 1);
@@ -3005,6 +4056,15 @@ static void CreateChildControls(HWND hwnd)
     g_chkLowBattery = CreateWindowExW(0, L"BUTTON", L"低电量提醒（20%/10%）",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, 0, 0, 100, 22, hwnd, (HMENU)2009, g_hInst, NULL);
 
+    // 手机蓝牙音频（A2DP Sink）辅助功能区
+    g_chkPhoneAuto = CreateWindowExW(0, L"BUTTON", L"耳机连上时自动连接手机",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, 0, 0, 100, 22, hwnd, (HMENU)2010, g_hInst, NULL);
+    g_chkPhoneOffline = CreateWindowExW(0, L"BUTTON", L"耳机断开时同时断开",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, 0, 0, 100, 22, hwnd, (HMENU)2011, g_hInst, NULL);
+    g_cmbPhone = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
+        0, 0, 100, 100, hwnd, (HMENU)2012, g_hInst, NULL);
+    SetWindowSubclass(g_cmbPhone, ComboSubclassProc, 1, 0);
+
     g_stepPoll = CreateWindowExW(0, STEP_CLASS, L"",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP, 0, 0, 96, 26, hwnd, (HMENU)2005, g_hInst, NULL);
     Step_Init(g_stepPoll, 60, 3000, 20, g_pref.PollMs);
@@ -3024,6 +4084,9 @@ static void CreateChildControls(HWND hwnd)
     SendMessageW(g_chkPause, WM_SETFONT, (WPARAM)g_fBody, TRUE);
     SendMessageW(g_chkTrayBattery, WM_SETFONT, (WPARAM)g_fBody, TRUE);
     SendMessageW(g_chkLowBattery, WM_SETFONT, (WPARAM)g_fBody, TRUE);
+    SendMessageW(g_chkPhoneAuto, WM_SETFONT, (WPARAM)g_fBody, TRUE);
+    SendMessageW(g_chkPhoneOffline, WM_SETFONT, (WPARAM)g_fBody, TRUE);
+    SendMessageW(g_cmbPhone, WM_SETFONT, (WPARAM)g_fBody, TRUE);
     SendMessageW(g_editLog, WM_SETFONT, (WPARAM)g_fMono, TRUE);
 }
 
@@ -3049,11 +4112,35 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         g_uiPause = g_pref.Pause;
         g_uiTrayBattery = g_pref.ShowBatteryTray;
         g_uiLowBattery = g_pref.LowBatteryNotify;
+        g_uiPhoneAuto = g_pref.PhoneAudioAuto;
+        g_uiPhoneOffline = g_pref.PhoneAudioDisconnectOffline;
         Step_SetValue(g_stepPoll, g_pref.PollMs);
         Step_SetValue(g_stepBattery, g_pref.BatteryPollMin);
 
         LayoutControls(hwnd);
         RefreshEndpointList(hwnd, false);
+
+        // 手机设备下拉：先放占位/上次选择的设备，再在后台线程枚举已配对手机
+        g_phoneUiDevs.clear();
+        SendMessageW(g_cmbPhone, CB_RESETCONTENT, 0, 0);
+        if (!g_pref.PhoneAudioDeviceId.empty())
+        {
+            PhoneDeviceX pd;
+            pd.Id = g_pref.PhoneAudioDeviceId;
+            pd.Name = g_pref.PhoneAudioDeviceName.empty() ? L"已选手机" : g_pref.PhoneAudioDeviceName;
+            g_phoneUiDevs.push_back(pd);
+            SendMessageW(g_cmbPhone, CB_ADDSTRING, 0, (LPARAM)pd.Name.c_str());
+        }
+        else
+        {
+            PhoneDeviceX pd;
+            pd.Name = L"正在查找已配对手机…";
+            g_phoneUiDevs.push_back(pd);
+            SendMessageW(g_cmbPhone, CB_ADDSTRING, 0, (LPARAM)pd.Name.c_str());
+        }
+        SendMessageW(g_cmbPhone, CB_SETCURSEL, 0, 0);
+        PhoneRequestEnumX(hwnd, false);
+
         UpdateLabels(hwnd);
         LoadRecentLog();
         SetTimer(hwnd, 1, 500, NULL);
@@ -3070,6 +4157,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         else if (di && di->CtlID == 2004) DrawCheckOwner(di, g_uiPause, L"暂停监控");
         else if (di && di->CtlID == 2008) DrawCheckOwner(di, g_uiTrayBattery, L"托盘显示电量图标");
         else if (di && di->CtlID == 2009) DrawCheckOwner(di, g_uiLowBattery, L"低电量提醒（20%/10%）");
+        else if (di && di->CtlID == 2010) DrawCheckOwner(di, g_uiPhoneAuto, L"耳机连上时自动连接手机");
+        else if (di && di->CtlID == 2011) DrawCheckOwner(di, g_uiPhoneOffline, L"耳机断开时同时断开");
         return TRUE;
     }
 
@@ -3192,10 +4281,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             g_pref.Pause = !g_pref.Pause;
             InterlockedExchange(&g_pause, g_pref.Pause ? 1 : 0);
             PrefsSave();
+            PhoneSyncConfig();
             g_uiPause = g_pref.Pause;
             InvalidateRect(g_chkPause, NULL, TRUE);
             Log(Fmt(L"暂停监控 = %s", g_pref.Pause ? L"是" : L"否"));
             TrayUpdateTip();
+            UpdateLabels(hwnd);
             InvalidateRect(hwnd, NULL, FALSE);
             return 0;
         }
@@ -3247,6 +4338,16 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             if (g_chkLowBattery) InvalidateRect(g_chkLowBattery, NULL, TRUE);
             return 0;
         }
+        if (id == 1009)
+        {
+            int pst = PH_OFF;
+            PhoneGetUiState(&pst, NULL, NULL);
+            if (pst == PH_CONNECTED || pst == PH_CONNECTING) PhoneRequestDisconnect();
+            else PhoneRequestConnect();
+            UpdateLabels(hwnd);
+            TrayUpdateTip();
+            return 0;
+        }
         if (id == 2003 && code == BN_CLICKED)
         {
             bool on = !g_uiAutoStart;
@@ -3262,9 +4363,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             g_pref.Pause = on;
             InterlockedExchange(&g_pause, on ? 1 : 0);
             PrefsSave();
+            PhoneSyncConfig();
             Log(Fmt(L"暂停监控 = %s", on ? L"是" : L"否"));
             TrayUpdateTip();
             InvalidateRect(g_chkPause, NULL, TRUE);
+            UpdateLabels(hwnd);
             InvalidateRect(hwnd, NULL, FALSE);
         }
         else if (id == 2008 && code == BN_CLICKED)
@@ -3286,6 +4389,49 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             PrefsSave();
             Log(Fmt(L"低电量提醒 = %s", on ? L"开" : L"关"));
             InvalidateRect(g_chkLowBattery, NULL, TRUE);
+        }
+        else if (id == 2010 && code == BN_CLICKED)
+        {
+            bool on = !g_uiPhoneAuto;
+            g_uiPhoneAuto = on;
+            g_pref.PhoneAudioAuto = on;
+            PrefsSave();
+            PhoneSyncConfig();
+            Log(Fmt(L"手机音频自动连接 = %s", on ? L"开" : L"关"));
+            InvalidateRect(g_chkPhoneAuto, NULL, TRUE);
+            UpdateLabels(hwnd);
+            TrayUpdateTip();
+        }
+        else if (id == 2011 && code == BN_CLICKED)
+        {
+            bool on = !g_uiPhoneOffline;
+            g_uiPhoneOffline = on;
+            g_pref.PhoneAudioDisconnectOffline = on;
+            PrefsSave();
+            PhoneSyncConfig();
+            Log(Fmt(L"耳机断开时断开手机音频 = %s", on ? L"开" : L"关"));
+            InvalidateRect(g_chkPhoneOffline, NULL, TRUE);
+            UpdateLabels(hwnd);
+            TrayUpdateTip();
+        }
+        else if (id == 2012 && code == CBN_SELCHANGE)
+        {
+            int sel = (int)SendMessageW(g_cmbPhone, CB_GETCURSEL, 0, 0);
+            if (sel >= 0 && sel < (int)g_phoneUiDevs.size())
+            {
+                const PhoneDeviceX& pd = g_phoneUiDevs[sel];
+                if (!pd.Id.empty() && pd.Name.find(L"不可用") == std::wstring::npos &&
+                    (pd.Id != g_pref.PhoneAudioDeviceId || pd.Name != g_pref.PhoneAudioDeviceName))
+                {
+                    g_pref.PhoneAudioDeviceId = pd.Id;
+                    g_pref.PhoneAudioDeviceName = pd.Name;
+                    PrefsSave();
+                    Log(L"手机音频设备 = " + pd.Name);
+                    PhoneSyncConfig();
+                    UpdateLabels(hwnd);
+                    TrayUpdateTip();
+                }
+            }
         }
         return 0;
     }
@@ -3331,8 +4477,16 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_APP_STATE:
         TrayUpdateTip();
         RefreshTargetText();
+        UpdateLabels(hwnd);
         InvalidateRect(hwnd, NULL, FALSE);
         return 0;
+
+    case WM_APP_PHONE_DEVS:
+    {
+        PhoneEnumResultX* r = (PhoneEnumResultX*)lp;
+        if (r) ApplyPhoneEnumResultX(hwnd, r);
+        return 0;
+    }
 
     case WM_APP_SWITCH:
     {
@@ -3407,6 +4561,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         SendMessageW(g_chkPause, WM_SETFONT, (WPARAM)g_fBody, TRUE);
         SendMessageW(g_chkTrayBattery, WM_SETFONT, (WPARAM)g_fBody, TRUE);
         SendMessageW(g_chkLowBattery, WM_SETFONT, (WPARAM)g_fBody, TRUE);
+        SendMessageW(g_chkPhoneAuto, WM_SETFONT, (WPARAM)g_fBody, TRUE);
+        SendMessageW(g_chkPhoneOffline, WM_SETFONT, (WPARAM)g_fBody, TRUE);
+        SendMessageW(g_cmbPhone, WM_SETFONT, (WPARAM)g_fBody, TRUE);
         SendMessageW(g_editLog, WM_SETFONT, (WPARAM)g_fMono, TRUE);
         LayoutControls(hwnd);
         RECT* pr = (RECT*)lp;
@@ -3457,6 +4614,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int)
 
     InitializeCriticalSection(&g_logLock);
     InitializeCriticalSection(&g_cfgLock);
+    InitializeCriticalSection(&g_phoneLock);
+    g_phoneWake = CreateEventW(NULL, FALSE, FALSE, NULL);
 
     // DPI：manifest 已声明 per-monitor v2，这里取系统 DPI 用于布局换算
     {
@@ -3614,7 +4773,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int)
 
     g_taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
 
-    int w = S(520), h = S(660);
+    int w = S(520), h = S(838);
     RECT rc = { 0, 0, w, h };
     AdjustWindowRectEx(&rc, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, FALSE, 0);
     int ww = rc.right - rc.left, wh = rc.bottom - rc.top;
@@ -3643,6 +4802,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int)
 
     EngineStop();
     DoTrayExit();
+    if (g_phoneWake) { CloseHandle(g_phoneWake); g_phoneWake = NULL; }
     GdiplusShutdown(g_gdiToken);
     CoUninitialize();
     return 0;

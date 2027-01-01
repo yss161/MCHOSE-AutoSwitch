@@ -2312,15 +2312,38 @@ namespace MchoseAutoSwitch
     // 一次性把日志、脱敏配置、系统/音频诊断写入桌面 zip；不联网上传、不录音频内容。
     internal static class Diagnostics
     {
+        private static string RedactPhone(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return s;
+            string pn = Prefs.PhoneAudioDeviceName;
+            string pi = Prefs.PhoneAudioDeviceId;
+            if (pn != null && pn.Length > 0) s = s.Replace(pn, "<已脱敏>");
+            if (pi != null && pi.Length > 0) s = s.Replace(pi, "<已脱敏>");
+            return s;
+        }
+
         public static string Export(Engine engine)
         {
             string tmp = Path.Combine(Path.GetTempPath(), "MCHOSE-Diag-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(tmp);
             try
             {
-                // 日志（含轮转的旧日志）
+                // 日志（含轮转的旧日志）；手机设备名称 / ID 同样做脱敏替换
                 CopyShared(Prefs.LogPath, Path.Combine(tmp, "app.log"));
                 CopyShared(Prefs.LogPath + ".1", Path.Combine(tmp, "app.log.1"));
+                for (int li = 0; li < 2; li++)
+                {
+                    string lf = Path.Combine(tmp, li == 0 ? "app.log" : "app.log.1");
+                    try
+                    {
+                        if (!File.Exists(lf)) continue;
+                        string lt = File.ReadAllText(lf, Encoding.UTF8);
+                        if (Prefs.PhoneAudioDeviceName.Length > 0) lt = lt.Replace(Prefs.PhoneAudioDeviceName, "<已脱敏>");
+                        if (Prefs.PhoneAudioDeviceId.Length > 0) lt = lt.Replace(Prefs.PhoneAudioDeviceId, "<已脱敏>");
+                        File.WriteAllText(lf, lt, new UTF8Encoding(false));
+                    }
+                    catch { }
+                }
 
                 // 脱敏配置：手机设备 ID / 名称不导出
                 StringBuilder cfg = new StringBuilder();
@@ -2360,17 +2383,17 @@ namespace MchoseAutoSwitch
                 string defOut = Audio.GetDefaultId();
                 string defCap = Audio.GetDefaultCaptureId();
                 au.AppendLine("== 默认设备 ==");
-                au.AppendLine("默认播放: " + Audio.NameOf(defOut));
+                au.AppendLine("默认播放: " + RedactPhone(Audio.NameOf(defOut)));
                 au.AppendLine("  端点ID: " + defOut);
-                au.AppendLine("默认录音: " + Audio.NameOfCapture(defCap));
+                au.AppendLine("默认录音: " + RedactPhone(Audio.NameOfCapture(defCap)));
                 au.AppendLine("  端点ID: " + defCap);
                 au.AppendLine("默认播放是 MCHOSE 耳机: " + Audio.IsHeadset(defOut));
                 au.AppendLine("默认录音是 MCHOSE 2.4G 麦克风: " + Audio.IsHeadsetMic(defCap));
                 au.AppendLine("默认录音是任一 MCHOSE 录音端点: " + Audio.IsAnyMchoseCapture(defCap));
                 string hsOut = Audio.FindHeadsetId();
                 string hsMic = Audio.FindHeadsetMicId();
-                au.AppendLine("自动识别耳机输出端点: " + (string.IsNullOrEmpty(hsOut) ? "(未找到)" : Audio.NameOf(hsOut) + "  " + hsOut));
-                au.AppendLine("自动识别耳机麦克风端点: " + (string.IsNullOrEmpty(hsMic) ? "(未找到)" : Audio.NameOfCapture(hsMic) + "  " + hsMic));
+                au.AppendLine("自动识别耳机输出端点: " + (string.IsNullOrEmpty(hsOut) ? "(未找到)" : RedactPhone(Audio.NameOf(hsOut)) + "  " + hsOut));
+                au.AppendLine("自动识别耳机麦克风端点: " + (string.IsNullOrEmpty(hsMic) ? "(未找到)" : RedactPhone(Audio.NameOfCapture(hsMic)) + "  " + hsMic));
                 if (!string.IsNullOrEmpty(defCap))
                 {
                     bool muted;
@@ -2382,11 +2405,11 @@ namespace MchoseAutoSwitch
                 au.AppendLine();
                 au.AppendLine("== 枚举到的播放端点 ==");
                 foreach (Endpoint ep in Audio.ListRender())
-                    au.AppendLine((ep.Active ? "[活动] " : "[停用] ") + ep.Name + "  " + ep.Id);
+                    au.AppendLine((ep.Active ? "[活动] " : "[停用] ") + RedactPhone(ep.Name) + "  " + ep.Id);
                 au.AppendLine();
                 au.AppendLine("== 枚举到的录音端点 ==");
                 foreach (Endpoint ep in Audio.ListCapture())
-                    au.AppendLine((ep.Active ? "[活动] " : "[停用] ") + ep.Name + "  " + ep.Id);
+                    au.AppendLine((ep.Active ? "[活动] " : "[停用] ") + RedactPhone(ep.Name) + "  " + ep.Id);
                 au.AppendLine();
                 au.AppendLine("== 运行状态 ==");
                 au.AppendLine("耳机: " + (engine == null ? "?" : (engine.Online == true ? "已连接" : (engine.Online == false ? "已断开" : "检测中"))));
@@ -2396,7 +2419,7 @@ namespace MchoseAutoSwitch
                 {
                     au.AppendLine("电量: " + (engine.BatteryPercent >= 0 ? engine.BatteryPercent + "% 状态=" + engine.BatteryStatus + " " + Engine.BatteryStatusName(engine.BatteryStatus) : "暂无") +
                         (engine.BatteryError == Engine.BattErrUnsupported ? "（不支持）" : ""));
-                    au.AppendLine("手机音频状态: " + (engine.Phone == null ? "?" : engine.Phone.Status + " " + (engine.Phone.Detail ?? "") + " 设备=" + (Prefs.PhoneAudioDeviceName.Length > 0 ? "<已脱敏>" : "")));
+                    au.AppendLine("手机音频状态: " + (engine.Phone == null ? "?" : engine.Phone.Status + " " + RedactPhone(engine.Phone.Detail ?? "") + " 设备=" + (Prefs.PhoneAudioDeviceName.Length > 0 ? "<已脱敏>" : "")));
                 }
                 au.AppendLine("麦克风联动: " + Prefs.MicAutoSwitch + " / 手机音频自动连接: " + Prefs.PhoneAudioAuto +
                     " / 耳机关机断开手机音频: " + Prefs.PhoneAudioDisconnectOffline + " / 自动更新检查: " + Prefs.AutoUpdateCheck);

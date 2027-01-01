@@ -2687,14 +2687,78 @@ static void MicDrawCard(HDC dc)
 
 static void MicRepaintCard(HWND hwnd)
 {
-    if (!hwnd) return;
+    if (!hwnd || !IsWindowVisible(hwnd)) return;
+    // 不要直接往窗口 DC 上画（会先清空再逐元素绘制，电平刷新时整块闪）。
+    // 交给 WM_PAINT 的整窗内存位图统一 BitBlt，只刷这一块区域。
+    RECT card = MicCardRect();
+    InvalidateRect(hwnd, &card, FALSE);
+}
+
+// 电平变化时只重画电平条和百分比文字：画进很小的内存位图后一次 BitBlt，
+// 不动卡片里的其它控件，既无闪烁也几乎不占 CPU。
+static void MicRepaintLevel(HWND hwnd)
+{
+    if (!hwnd || !IsWindowVisible(hwnd)) return;
+    RECT lb = MicLevelRect();
+    RECT pct = { S(370), S(378), S(410), S(396) };
+    RECT dirty = { lb.left, (lb.top < pct.top ? lb.top : pct.top),
+        (lb.right > pct.right ? lb.right : pct.right), (lb.bottom > pct.bottom ? lb.bottom : pct.bottom) };
+    InflateRect(&dirty, S(2), S(0));
+    RECT card = MicCardRect();
+    if (dirty.left < card.left) dirty.left = card.left;
+    if (dirty.right > card.right) dirty.right = card.right;
+    if (dirty.top < card.top) dirty.top = card.top;
+    if (dirty.bottom > card.bottom) dirty.bottom = card.bottom;
+    int w = dirty.right - dirty.left, h = dirty.bottom - dirty.top;
+    if (w <= 0 || h <= 0) return;
+
     HDC dc = GetDC(hwnd);
     if (!dc) return;
-    RECT card = MicCardRect();
-    int saved = SaveDC(dc);
-    IntersectClipRect(dc, card.left, card.top, card.right, card.bottom);
-    MicDrawCard(dc);
-    RestoreDC(dc, saved);
+    HDC mem = CreateCompatibleDC(dc);
+    HBITMAP bmp = CreateCompatibleBitmap(dc, w, h);
+    HBITMAP oldBmp = (HBITMAP)SelectObject(mem, bmp);
+    RECT bg = { 0, 0, w, h };
+    HBRUSH br = CreateSolidBrush(C_CARD);
+    FillRect(mem, &bg, br);
+    DeleteObject(br);
+
+    int ox = dirty.left, oy = dirty.top;
+    bool ok = g_micTargetOk;
+    RECT lbr = MicLevelRect();
+    OffsetRect(&lbr, -ox, -oy);
+    {
+        Graphics g(mem);
+        g.SetSmoothingMode(SmoothingModeAntiAlias);
+        DrawRoundRect(g, lbr, S(7), RGB(0xE6, 0xEC, 0xF3), RGB(0xE6, 0xEC, 0xF3));
+        if (ok && g_micLevel > 0)
+        {
+            int lw = lbr.right - lbr.left;
+            int fw = (int)lround(lw * (g_micLevel / 100.0));
+            int minW = lbr.bottom - lbr.top;
+            if (fw < minW) fw = minW;
+            if (fw > lw) fw = lw;
+            RECT fr = lbr;
+            fr.right = lbr.left + fw;
+            COLORREF fc = (g_micLevel >= 85) ? RGB(0xD9, 0x8A, 0x1F) : C_PRIMARY;
+            DrawRoundRect(g, fr, S(7), fc, fc);
+        }
+    }
+    std::wstring lpct = L"—";
+    COLORREF lpc = C_TEXT_MUTED;
+    bool levelOk = ok && g_micWave != NULL && g_micLevel >= 0;
+    if (levelOk)
+    {
+        int lv = g_micMuted ? 0 : g_micLevel;
+        lpct = Fmt(L"%d%%", lv);
+        lpc = C_TEXT_MUTED;
+    }
+    RECT r = { S(370) - ox, S(378) - oy, S(410) - ox, S(396) - oy };
+    DrawTextGdi(mem, g_fSmall, lpc, r, lpct, DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
+
+    BitBlt(dc, dirty.left, dirty.top, w, h, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, oldBmp);
+    DeleteObject(bmp);
+    DeleteDC(mem);
     ReleaseDC(hwnd, dc);
 }
 
@@ -2774,7 +2838,7 @@ static void MicTimerTick(HWND hwnd)
         if (nv != g_micLevel)
         {
             g_micLevel = nv;
-            MicRepaintCard(hwnd);
+            MicRepaintLevel(hwnd);
         }
     }
 }
@@ -4556,6 +4620,54 @@ static void DiagCopyFile(const std::wstring& src, const std::wstring& dst)
     CopyFileW(src.c_str(), dst.c_str(), FALSE);
 }
 
+static void DiagReplaceAll(std::wstring& s, const std::wstring& from, const std::wstring& to)
+{
+    if (from.empty()) return;
+    size_t pos = 0;
+    while ((pos = s.find(from, pos)) != std::wstring::npos)
+    {
+        s.replace(pos, from.size(), to);
+        pos += to.size();
+    }
+}
+
+static std::wstring DiagRedact(const std::wstring& s)
+{
+    if (s.empty()) return s;
+    std::wstring out = s;
+    if (!g_pref.PhoneAudioDeviceName.empty()) DiagReplaceAll(out, g_pref.PhoneAudioDeviceName, L"<已脱敏>");
+    if (!g_pref.PhoneAudioDeviceId.empty()) DiagReplaceAll(out, g_pref.PhoneAudioDeviceId, L"<已脱敏>");
+    return out;
+}
+
+static void DiagCopyLogRedacted(const std::wstring& src, const std::wstring& dst)
+{
+    if (GetFileAttributesW(src.c_str()) == INVALID_FILE_ATTRIBUTES) return;
+    HANDLE h = CreateFileW(src.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return;
+    std::string data;
+    char buf[8192];
+    DWORD got = 0;
+    while (ReadFile(h, buf, sizeof(buf), &got, NULL) && got > 0)
+    {
+        data.append(buf, got);
+        if (data.size() > 2 * 1024 * 1024) break;
+    }
+    CloseHandle(h);
+    if (data.size() >= 3 && (BYTE)data[0] == 0xEF && (BYTE)data[1] == 0xBB && (BYTE)data[2] == 0xBF)
+        data.erase(0, 3);
+    std::wstring w;
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, data.data(), (int)data.size(), NULL, 0);
+    if (wlen > 0)
+    {
+        w.resize((size_t)wlen);
+        MultiByteToWideChar(CP_UTF8, 0, data.data(), (int)data.size(), &w[0], wlen);
+    }
+    w = DiagRedact(w);
+    DiagWriteFile(dst, w, false);
+}
+
 static std::wstring RegReadStr(HKEY root, const wchar_t* sub, const wchar_t* name)
 {
     wchar_t buf[512];
@@ -4609,8 +4721,8 @@ static std::wstring ExportDiagnostics(HWND hwnd)
         return L"";
     }
 
-    DiagCopyFile(g_pref.LogPath, dir + L"\\app.log");
-    DiagCopyFile(g_pref.LogPath + L".1", dir + L"\\app.log.1");
+    DiagCopyLogRedacted(g_pref.LogPath, dir + L"\\app.log");
+    DiagCopyLogRedacted(g_pref.LogPath + L".1", dir + L"\\app.log.1");
 
     // 脱敏配置：手机设备 ID / 名称不导出
     {
@@ -4660,15 +4772,15 @@ static std::wstring ExportDiagnostics(HWND hwnd)
         std::wstring defCap = AudioGetDefaultCaptureId();
         std::wstring s;
         s += L"== 默认设备 ==\r\n";
-        s += L"默认播放: " + NameOf(defOut) + L"\r\n  端点ID: " + defOut + L"\r\n";
-        s += L"默认录音: " + NameOfCapture(defCap) + L"\r\n  端点ID: " + defCap + L"\r\n";
+        s += L"默认播放: " + DiagRedact(NameOf(defOut)) + L"\r\n  端点ID: " + defOut + L"\r\n";
+        s += L"默认录音: " + DiagRedact(NameOfCapture(defCap)) + L"\r\n  端点ID: " + defCap + L"\r\n";
         s += Fmt(L"默认播放是 MCHOSE 耳机: %s\r\n", IsHeadset(defOut) ? L"是" : L"否");
         s += Fmt(L"默认录音是 MCHOSE 2.4G 麦克风: %s\r\n", IsHeadsetMic(defCap) ? L"是" : L"否");
         s += Fmt(L"默认录音是任一 MCHOSE 录音端点: %s\r\n", IsAnyMchoseCapture(defCap) ? L"是" : L"否");
         std::wstring hsOut = FindHeadsetId();
         std::wstring hsMic = FindHeadsetMicId();
-        s += L"自动识别耳机输出端点: " + (hsOut.empty() ? std::wstring(L"(未找到)") : NameOf(hsOut) + L"  " + hsOut) + L"\r\n";
-        s += L"自动识别耳机麦克风端点: " + (hsMic.empty() ? std::wstring(L"(未找到)") : NameOfCapture(hsMic) + L"  " + hsMic) + L"\r\n";
+        s += L"自动识别耳机输出端点: " + (hsOut.empty() ? std::wstring(L"(未找到)") : DiagRedact(NameOf(hsOut)) + L"  " + hsOut) + L"\r\n";
+        s += L"自动识别耳机麦克风端点: " + (hsMic.empty() ? std::wstring(L"(未找到)") : DiagRedact(NameOfCapture(hsMic)) + L"  " + hsMic) + L"\r\n";
         if (!defCap.empty())
         {
             bool mu = false;
@@ -4683,11 +4795,11 @@ static std::wstring ExportDiagnostics(HWND hwnd)
         s += L"\r\n== 枚举到的播放端点 ==\r\n";
         std::vector<Endpoint> eps = ListRender();
         for (size_t i = 0; i < eps.size(); i++)
-            s += (eps[i].Active ? L"[活动] " : L"[停用] ") + eps[i].Name + L"  " + eps[i].Id + L"\r\n";
+            s += (eps[i].Active ? L"[活动] " : L"[停用] ") + DiagRedact(eps[i].Name) + L"  " + eps[i].Id + L"\r\n";
         s += L"\r\n== 枚举到的录音端点 ==\r\n";
         eps = ListCapture();
         for (size_t i = 0; i < eps.size(); i++)
-            s += (eps[i].Active ? L"[活动] " : L"[停用] ") + eps[i].Name + L"  " + eps[i].Id + L"\r\n";
+            s += (eps[i].Active ? L"[活动] " : L"[停用] ") + DiagRedact(eps[i].Name) + L"  " + eps[i].Id + L"\r\n";
         s += L"\r\n== 运行状态 ==\r\n";
         LONG on = InterlockedCompareExchange(&g_online, 0, 0);
         LONG rv = InterlockedCompareExchange(&g_receiver, 0, 0);
@@ -4703,7 +4815,7 @@ static std::wstring ExportDiagnostics(HWND hwnd)
         int pst = PH_OFF;
         std::wstring pdet;
         PhoneGetUiState(&pst, &pdet, NULL);
-        s += Fmt(L"手机音频状态: %d %s（设备名称已省略）\r\n", pst, pdet.c_str());
+        s += Fmt(L"手机音频状态: %d %s（设备名称已省略）\r\n", pst, DiagRedact(pdet).c_str());
         s += Fmt(L"麦克风联动: %s / 手机音频自动连接: %s / 耳机关机断开手机音频: %s / 自动更新检查: %s\r\n",
             g_pref.MicAutoSwitch ? L"开" : L"关", g_pref.PhoneAudioAuto ? L"开" : L"关",
             g_pref.PhoneAudioDisconnectOffline ? L"开" : L"关", g_pref.AutoUpdateCheck ? L"开" : L"关");

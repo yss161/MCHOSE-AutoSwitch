@@ -38,22 +38,190 @@
 
 using namespace Gdiplus;
 
-// ---------------- 颜色 ----------------
-static const COLORREF C_BG = RGB(0xF5, 0xF7, 0xFA);
-static const COLORREF C_CARD = RGB(0xFF, 0xFF, 0xFF);
-static const COLORREF C_BORDER = RGB(0xE6, 0xEB, 0xF2);
-static const COLORREF C_TEXT_MAIN = RGB(0x1F, 0x27, 0x33);
-static const COLORREF C_TEXT_SUB = RGB(0x5C, 0x67, 0x75);
-static const COLORREF C_TEXT_MUTED = RGB(0x8A, 0x94, 0xA6);
-static const COLORREF C_PRIMARY = RGB(0x2E, 0x94, 0x8C);
-static const COLORREF C_PRIMARY_HOVER = RGB(0x37, 0xA6, 0x9D);
-static const COLORREF C_PRIMARY_DOWN = RGB(0x20, 0x6E, 0x69);
-static const COLORREF C_BTN_BORDER = RGB(0xDC, 0xE3, 0xEC);
-static const COLORREF C_BTN_HOVER = RGB(0xF4, 0xF8, 0xFC);
-static const COLORREF C_BTN_DOWN = RGB(0xE9, 0xF0, 0xF6);
-static const COLORREF C_BTN_TEXT = RGB(0x33, 0x40, 0x4F);
+// ---------------- 主题调色板 ----------------
+// 旧版自绘界面同样支持浅色 / 深色主题（深色配色与新版 WPF 界面保持一致）。
+static bool g_uiDark = false;
+static COLORREF C_BG = RGB(0xF5, 0xF7, 0xFA);
+static COLORREF C_CARD = RGB(0xFF, 0xFF, 0xFF);
+static COLORREF C_BORDER = RGB(0xE6, 0xEB, 0xF2);
+static COLORREF C_TEXT_MAIN = RGB(0x1F, 0x27, 0x33);
+static COLORREF C_TEXT_SUB = RGB(0x5C, 0x67, 0x75);
+static COLORREF C_TEXT_MUTED = RGB(0x8A, 0x94, 0xA6);
+static COLORREF C_PRIMARY = RGB(0x2E, 0x94, 0x8C);
+static COLORREF C_PRIMARY_HOVER = RGB(0x37, 0xA6, 0x9D);
+static COLORREF C_PRIMARY_DOWN = RGB(0x20, 0x6E, 0x69);
+static COLORREF C_BTN_BORDER = RGB(0xDC, 0xE3, 0xEC);
+static COLORREF C_BTN_HOVER = RGB(0xF4, 0xF8, 0xFC);
+static COLORREF C_BTN_DOWN = RGB(0xE9, 0xF0, 0xF6);
+static COLORREF C_BTN_TEXT = RGB(0x33, 0x40, 0x4F);
+static COLORREF C_INPUT_BG = RGB(0xFF, 0xFF, 0xFF);
+static COLORREF C_INPUT_BORDER = RGB(0xD3, 0xDB, 0xE6);
+static COLORREF C_TRACK = RGB(0xE6, 0xEC, 0xF3);
+static COLORREF C_TRACK_BORDER = RGB(0xE3, 0xE9, 0xF1);
+static COLORREF C_SUCCESS = RGB(0x11, 0x97, 0x6B);
+static COLORREF C_WARN = RGB(0xC9, 0x7A, 0x16);
+static COLORREF C_DANGER = RGB(0xD9, 0x53, 0x4F);
+static COLORREF C_INFO = RGB(0x0E, 0x8F, 0xA3);
+static COLORREF C_ON_PRIMARY = RGB(0xFF, 0xFF, 0xFF);
+static COLORREF C_DD_BORDER = RGB(0xCE, 0xD7, 0xE1);
+static COLORREF C_SCROLL = RGB(0xC5, 0xCE, 0xD9);
+static COLORREF C_SCROLL_ACTIVE = RGB(0x8F, 0x9D, 0xAD);
+static COLORREF C_CHK_BORDER = RGB(0xB9, 0xC0, 0xC8);
+static COLORREF C_STEP_HOVER = RGB(0xEC, 0xF3, 0xF6);
+static COLORREF C_STEP_DOWN = RGB(0xD9, 0xE7, 0xEA);
+static COLORREF C_STEP_ARROW = RGB(0x46, 0x53, 0x63);
+static COLORREF C_STEP_DISABLED = RGB(0xB4, 0xBE, 0xCC);
+static COLORREF C_BTN_DISABLED_BG = RGB(0xF1, 0xF3, 0xF6);
+static COLORREF C_BTN_DISABLED_BORDER = RGB(0xE3, 0xE8, 0xEF);
+static COLORREF C_BTN_DISABLED_TEXT = RGB(0xA4, 0xAC, 0xB8);
+static COLORREF C_DANGER_BG = RGB(0xFD, 0xF0, 0xEE);
+static COLORREF C_DANGER_BG_HOVER = RGB(0xFD, 0xEC, 0xEA);
+static COLORREF C_DANGER_BG_DOWN = RGB(0xF7, 0xD9, 0xD5);
+static COLORREF C_DANGER_BORDER = RGB(0xE8, 0xA0, 0x97);
+static COLORREF C_DANGER_TEXT = RGB(0xC0, 0x39, 0x2B);
+static COLORREF C_LOG_BG = RGB(0xFF, 0xFF, 0xFF);
 
-static const wchar_t* APP_VERSION = L"v1.5.0";
+static void ApplyUiPalette(bool dark)
+{
+    g_uiDark = dark;
+    if (dark)
+    {
+        C_BG = RGB(0x10, 0x14, 0x18);
+        C_CARD = RGB(0x1A, 0x20, 0x28);
+        C_BORDER = RGB(0x2A, 0x32, 0x3E);
+        C_TEXT_MAIN = RGB(0xE8, 0xEE, 0xF6);
+        C_TEXT_SUB = RGB(0xA7, 0xB2, 0xC2);
+        C_TEXT_MUTED = RGB(0x7C, 0x87, 0x98);
+        C_PRIMARY = RGB(0x35, 0xC9, 0x9A);
+        C_PRIMARY_HOVER = RGB(0x48, 0xD9, 0xAC);
+        C_PRIMARY_DOWN = RGB(0x2A, 0xB0, 0x87);
+        C_BTN_BORDER = RGB(0x3A, 0x46, 0x56);
+        C_BTN_HOVER = RGB(0x26, 0x31, 0x3F);
+        C_BTN_DOWN = RGB(0x2D, 0x39, 0x49);
+        C_BTN_TEXT = RGB(0xE8, 0xEE, 0xF6);
+        C_INPUT_BG = RGB(0x12, 0x18, 0x20);
+        C_INPUT_BORDER = RGB(0x3A, 0x46, 0x56);
+        C_TRACK = RGB(0x2B, 0x34, 0x40);
+        C_TRACK_BORDER = RGB(0x2B, 0x34, 0x40);
+        C_SUCCESS = RGB(0x3D, 0xD5, 0x9E);
+        C_WARN = RGB(0xE6, 0xA8, 0x4B);
+        C_DANGER = RGB(0xF0, 0x71, 0x67);
+        C_INFO = RGB(0x4D, 0xD0, 0xE1);
+        C_ON_PRIMARY = RGB(0x07, 0x13, 0x0F);
+        C_DD_BORDER = RGB(0x3A, 0x46, 0x56);
+        C_SCROLL = RGB(0x3B, 0x47, 0x56);
+        C_SCROLL_ACTIVE = RGB(0x6B, 0x7A, 0x8E);
+        C_CHK_BORDER = RGB(0x5A, 0x66, 0x78);
+        C_STEP_HOVER = RGB(0x26, 0x31, 0x3F);
+        C_STEP_DOWN = RGB(0x2D, 0x39, 0x49);
+        C_STEP_ARROW = RGB(0xE8, 0xEE, 0xF6);
+        C_STEP_DISABLED = RGB(0x5A, 0x66, 0x78);
+        C_BTN_DISABLED_BG = RGB(0x1A, 0x20, 0x28);
+        C_BTN_DISABLED_BORDER = RGB(0x2A, 0x32, 0x3E);
+        C_BTN_DISABLED_TEXT = RGB(0x5A, 0x66, 0x78);
+        C_DANGER_BG = RGB(0x2A, 0x1D, 0x20);
+        C_DANGER_BG_HOVER = RGB(0x36, 0x23, 0x26);
+        C_DANGER_BG_DOWN = RGB(0x42, 0x29, 0x2C);
+        C_DANGER_BORDER = RGB(0x8A, 0x4B, 0x49);
+        C_DANGER_TEXT = RGB(0xF0, 0x71, 0x67);
+        C_LOG_BG = RGB(0x0D, 0x11, 0x16);
+    }
+    else
+    {
+        C_BG = RGB(0xF5, 0xF7, 0xFA);
+        C_CARD = RGB(0xFF, 0xFF, 0xFF);
+        C_BORDER = RGB(0xE6, 0xEB, 0xF2);
+        C_TEXT_MAIN = RGB(0x1F, 0x27, 0x33);
+        C_TEXT_SUB = RGB(0x5C, 0x67, 0x75);
+        C_TEXT_MUTED = RGB(0x8A, 0x94, 0xA6);
+        C_PRIMARY = RGB(0x2E, 0x94, 0x8C);
+        C_PRIMARY_HOVER = RGB(0x37, 0xA6, 0x9D);
+        C_PRIMARY_DOWN = RGB(0x20, 0x6E, 0x69);
+        C_BTN_BORDER = RGB(0xDC, 0xE3, 0xEC);
+        C_BTN_HOVER = RGB(0xF4, 0xF8, 0xFC);
+        C_BTN_DOWN = RGB(0xE9, 0xF0, 0xF6);
+        C_BTN_TEXT = RGB(0x33, 0x40, 0x4F);
+        C_INPUT_BG = RGB(0xFF, 0xFF, 0xFF);
+        C_INPUT_BORDER = RGB(0xD3, 0xDB, 0xE6);
+        C_TRACK = RGB(0xE6, 0xEC, 0xF3);
+        C_TRACK_BORDER = RGB(0xE3, 0xE9, 0xF1);
+        C_SUCCESS = RGB(0x11, 0x97, 0x6B);
+        C_WARN = RGB(0xC9, 0x7A, 0x16);
+        C_DANGER = RGB(0xD9, 0x53, 0x4F);
+        C_INFO = RGB(0x0E, 0x8F, 0xA3);
+        C_ON_PRIMARY = RGB(0xFF, 0xFF, 0xFF);
+        C_DD_BORDER = RGB(0xCE, 0xD7, 0xE1);
+        C_SCROLL = RGB(0xC5, 0xCE, 0xD9);
+        C_SCROLL_ACTIVE = RGB(0x8F, 0x9D, 0xAD);
+        C_CHK_BORDER = RGB(0xB9, 0xC0, 0xC8);
+        C_STEP_HOVER = RGB(0xEC, 0xF3, 0xF6);
+        C_STEP_DOWN = RGB(0xD9, 0xE7, 0xEA);
+        C_STEP_ARROW = RGB(0x46, 0x53, 0x63);
+        C_STEP_DISABLED = RGB(0xB4, 0xBE, 0xCC);
+        C_BTN_DISABLED_BG = RGB(0xF1, 0xF3, 0xF6);
+        C_BTN_DISABLED_BORDER = RGB(0xE3, 0xE8, 0xEF);
+        C_BTN_DISABLED_TEXT = RGB(0xA4, 0xAC, 0xB8);
+        C_DANGER_BG = RGB(0xFD, 0xF0, 0xEE);
+        C_DANGER_BG_HOVER = RGB(0xFD, 0xEC, 0xEA);
+        C_DANGER_BG_DOWN = RGB(0xF7, 0xD9, 0xD5);
+        C_DANGER_BORDER = RGB(0xE8, 0xA0, 0x97);
+        C_DANGER_TEXT = RGB(0xC0, 0x39, 0x2B);
+        C_LOG_BG = RGB(0xFF, 0xFF, 0xFF);
+    }
+}
+
+// 子控件背景画刷（随主题重建）
+static HBRUSH UiBrushLog()
+{
+    static HBRUSH br = NULL;
+    static COLORREF col = 0;
+    if (br && col == C_LOG_BG) return br;
+    if (br) DeleteObject(br);
+    br = CreateSolidBrush(C_LOG_BG);
+    col = C_LOG_BG;
+    return br;
+}
+
+static HBRUSH UiBrushInput()
+{
+    static HBRUSH br = NULL;
+    static COLORREF col = 0;
+    if (br && col == C_INPUT_BG) return br;
+    if (br) DeleteObject(br);
+    br = CreateSolidBrush(C_INPUT_BG);
+    col = C_INPUT_BG;
+    return br;
+}
+
+static HBRUSH UiBrushCard()
+{
+    static HBRUSH br = NULL;
+    static COLORREF col = 0;
+    if (br && col == C_CARD) return br;
+    if (br) DeleteObject(br);
+    br = CreateSolidBrush(C_CARD);
+    col = C_CARD;
+    return br;
+}
+
+// Win10 2004+/Win11 暗色标题栏（DwmSetWindowAttribute 19=旧版，20=新版）
+static void SetWindowDarkTitle(HWND hwnd, bool dark)
+{
+    if (!hwnd) return;
+    HMODULE dm = GetModuleHandleW(L"dwmapi.dll");
+    if (!dm) dm = LoadLibraryW(L"dwmapi.dll");
+    if (!dm) return;
+    typedef HRESULT (WINAPI *PFN_DwmSetWindowAttribute)(HWND, DWORD, LPCVOID, DWORD);
+    PFN_DwmSetWindowAttribute fn = (PFN_DwmSetWindowAttribute)GetProcAddress(dm, "DwmSetWindowAttribute");
+    if (!fn) return;
+    BOOL v = dark ? TRUE : FALSE;
+    fn(hwnd, 20, &v, sizeof(v));
+    fn(hwnd, 19, &v, sizeof(v));
+    SetWindowPos(hwnd, NULL, 0, 0, 0, 0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+}
+
+static const wchar_t* APP_VERSION = L"v1.5.1";
 static const wchar_t* RELEASE_URL = L"https://github.com/yss161/MCHOSE-AutoSwitch/releases/latest";
 
 // ---------------- 全局 ----------------
@@ -149,9 +317,11 @@ struct PrefsT
     // 自动更新：启动时每天检查一次（只提示，不自动安装）；记录上次检查日期
     bool AutoUpdateCheck;
     std::wstring LastUpdateCheck;
+    // 旧版自绘界面主题：false=浅色（默认），true=深色
+    bool UiDark;
 
     PrefsT() : PollMs(100), Pause(false), BatteryPollMin(15), ShowBatteryTray(true), LowBatteryNotify(true),
-        PhoneAudioAuto(false), PhoneAudioDisconnectOffline(true), PhoneAudioReconnectOnce(false), MicAutoSwitch(true), AutoUpdateCheck(true) {}
+        PhoneAudioAuto(false), PhoneAudioDisconnectOffline(true), PhoneAudioReconnectOnce(false), MicAutoSwitch(true), AutoUpdateCheck(true), UiDark(false) {}
 };
 
 static PrefsT g_pref;
@@ -208,6 +378,8 @@ static void PrefsInit()
     std::wstring au = rd(L"AutoUpdateCheck");
     if (au.size() > 0) g_pref.AutoUpdateCheck = (au != L"0");
     g_pref.LastUpdateCheck = rd(L"LastUpdateCheck");
+    std::wstring ud = rd(L"UiDark");
+    if (ud.size() > 0) g_pref.UiDark = (ud == L"1");
     if (g_pref.PollMs < 60) g_pref.PollMs = 100;
     if (g_pref.BatteryPollMin < 0) g_pref.BatteryPollMin = 15;
     if (g_pref.BatteryPollMin > 1440) g_pref.BatteryPollMin = 1440;
@@ -236,6 +408,7 @@ static void PrefsSave()
     WritePrivateProfileStringW(L"cfg", L"MicAutoSwitch", g_pref.MicAutoSwitch ? L"1" : L"0", g_pref.IniPath.c_str());
     WritePrivateProfileStringW(L"cfg", L"AutoUpdateCheck", g_pref.AutoUpdateCheck ? L"1" : L"0", g_pref.IniPath.c_str());
     WritePrivateProfileStringW(L"cfg", L"LastUpdateCheck", g_pref.LastUpdateCheck.c_str(), g_pref.IniPath.c_str());
+    WritePrivateProfileStringW(L"cfg", L"UiDark", g_pref.UiDark ? L"1" : L"0", g_pref.IniPath.c_str());
     LeaveCriticalSection(&g_cfgLock);
 }
 
@@ -2599,7 +2772,7 @@ struct Btn
     bool down;
     int id;
 };
-enum { BTN_SAVE = 1, BTN_TEST, BTN_LOGDIR, BTN_REFRESH, BTN_BATTERY, BTN_COPYLOG, BTN_PHONE_REFRESH, BTN_PHONE_CONNECT, BTN_DIAG };
+enum { BTN_SAVE = 1, BTN_TEST, BTN_LOGDIR, BTN_REFRESH, BTN_BATTERY, BTN_COPYLOG, BTN_PHONE_REFRESH, BTN_PHONE_CONNECT, BTN_DIAG, BTN_THEME };
 
 static Btn g_btns[12];
 static int g_btnCount = 0;
@@ -2702,16 +2875,16 @@ static void DrawCheckOwner(const DRAWITEMSTRUCT* di, bool checked, const wchar_t
         {
             SolidBrush fill(Color(255, GetRValue(C_PRIMARY), GetGValue(C_PRIMARY), GetBValue(C_PRIMARY)));
             g.FillPath(&fill, &p);
-            Pen tick(Color(255, 255, 255, 255), (REAL)S(2));
+            Pen tick(Color(255, GetRValue(C_ON_PRIMARY), GetGValue(C_ON_PRIMARY), GetBValue(C_ON_PRIMARY)), (REAL)S(2));
             tick.SetLineCap(LineCapRound, LineCapRound, DashCapFlat);
             g.DrawLine(&tick, (REAL)(bx + S(4)), (REAL)(by + S(8)), (REAL)(bx + S(7)), (REAL)(by + S(11)));
             g.DrawLine(&tick, (REAL)(bx + S(7)), (REAL)(by + S(11)), (REAL)(bx + S(12)), (REAL)(by + S(5)));
         }
         else
         {
-            SolidBrush fill(Color(255, 255, 255, 255));
+            SolidBrush fill(Color(255, GetRValue(C_INPUT_BG), GetGValue(C_INPUT_BG), GetBValue(C_INPUT_BG)));
             g.FillPath(&fill, &p);
-            Pen edge(Color(255, 0xB9, 0xC0, 0xC8), (REAL)S(1));
+            Pen edge(Color(255, GetRValue(C_CHK_BORDER), GetGValue(C_CHK_BORDER), GetBValue(C_CHK_BORDER)), (REAL)S(1));
             g.DrawPath(&edge, &p);
         }
     }
@@ -2818,7 +2991,7 @@ static void MicDrawCard(HDC dc)
     if (ok)
     {
         status = L"当前：" + NameOfCapture(cur);
-        scol = C_PRIMARY;
+        scol = C_SUCCESS;
     }
     else if (cur.empty())
     {
@@ -2827,7 +3000,7 @@ static void MicDrawCard(HDC dc)
     else
     {
         status = L"当前默认不是耳机麦克风：" + NameOfCapture(cur);
-        scol = RGB(0xC9, 0x7A, 0x16);
+        scol = C_WARN;
     }
     r.left = S(144); r.top = S(351); r.right = S(486); r.bottom = S(369);
     DrawTextGdi(dc, g_fSmall, scol, r, status, DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
@@ -2840,7 +3013,7 @@ static void MicDrawCard(HDC dc)
     {
         Graphics g(dc);
         g.SetSmoothingMode(SmoothingModeAntiAlias);
-        DrawRoundRect(g, lb, S(7), RGB(0xE6, 0xEC, 0xF3), RGB(0xE6, 0xEC, 0xF3));
+        DrawRoundRect(g, lb, S(7), C_TRACK, C_TRACK);
         if (ok && g_micLevel > 0)
         {
             int lw = lb.right - lb.left;
@@ -2850,7 +3023,7 @@ static void MicDrawCard(HDC dc)
             if (fw > lw) fw = lw;
             RECT fr = lb;
             fr.right = lb.left + fw;
-            COLORREF fc = (g_micLevel >= 85) ? RGB(0xD9, 0x8A, 0x1F) : C_PRIMARY;
+            COLORREF fc = (g_micLevel >= 85) ? C_WARN : C_PRIMARY;
             DrawRoundRect(g, fr, S(7), fc, fc);
         }
     }
@@ -2879,7 +3052,7 @@ static void MicDrawCard(HDC dc)
         int pad = S(8);
         RECT track = { sr.left + pad, cy - th / 2, sr.right - pad, cy + th / 2 };
         int tw = track.right - track.left;
-        DrawRoundRect(g, track, th / 2, RGB(0xE9, 0xEF, 0xF5), RGB(0xE3, 0xE9, 0xF1));
+        DrawRoundRect(g, track, th / 2, C_TRACK, C_TRACK_BORDER);
         if (ok && g_micVol > 0 && tw > 0)
         {
             int fw = (int)lround(tw * (g_micVol / 100.0));
@@ -2894,9 +3067,9 @@ static void MicDrawCard(HDC dc)
         float rad = (float)S(8);
         SolidBrush sh(Color(26, 0, 0, 0));
         g.FillEllipse(&sh, tx - rad + 1.0f, (float)cy - rad + 1.5f, rad * 2, rad * 2);
-        SolidBrush tb(Color(255, 255, 255, 255));
+        SolidBrush tb(Color(255, GetRValue(C_CARD), GetGValue(C_CARD), GetBValue(C_CARD)));
         g.FillEllipse(&tb, tx - rad, (float)cy - rad, rad * 2, rad * 2);
-        COLORREF ec = !ok ? RGB(0xA8, 0xB2, 0xC0) : (g_micVolDragging ? C_PRIMARY_DOWN : C_PRIMARY);
+        COLORREF ec = !ok ? C_STEP_DISABLED : (g_micVolDragging ? C_PRIMARY_DOWN : C_PRIMARY);
         Pen pen(Color(255, GetRValue(ec), GetGValue(ec), GetBValue(ec)), (REAL)S(2));
         g.DrawEllipse(&pen, tx - rad, (float)cy - rad, rad * 2, rad * 2);
     }
@@ -2912,15 +3085,15 @@ static void MicDrawCard(HDC dc)
         COLORREF fill = C_CARD, border = C_BTN_BORDER, tc = C_BTN_TEXT;
         if (!ok)
         {
-            fill = RGB(0xF1, 0xF3, 0xF6);
-            border = RGB(0xE3, 0xE8, 0xEF);
-            tc = RGB(0xA4, 0xAC, 0xB8);
+            fill = C_BTN_DISABLED_BG;
+            border = C_BTN_DISABLED_BORDER;
+            tc = C_BTN_DISABLED_TEXT;
         }
         else if (g_micMuted)
         {
-            fill = g_micMuteDown ? RGB(0xF7, 0xD9, 0xD5) : (g_micMuteHover ? RGB(0xFD, 0xEC, 0xEA) : RGB(0xFD, 0xF0, 0xEE));
-            border = RGB(0xE8, 0xA0, 0x97);
-            tc = RGB(0xC0, 0x39, 0x2B);
+            fill = g_micMuteDown ? C_DANGER_BG_DOWN : (g_micMuteHover ? C_DANGER_BG_HOVER : C_DANGER_BG);
+            border = C_DANGER_BORDER;
+            tc = C_DANGER_TEXT;
         }
         else
         {
@@ -2976,7 +3149,7 @@ static void MicRepaintLevel(HWND hwnd)
     {
         Graphics g(mem);
         g.SetSmoothingMode(SmoothingModeAntiAlias);
-        DrawRoundRect(g, lbr, S(7), RGB(0xE6, 0xEC, 0xF3), RGB(0xE6, 0xEC, 0xF3));
+        DrawRoundRect(g, lbr, S(7), C_TRACK, C_TRACK);
         if (ok && g_micLevel > 0)
         {
             int lw = lbr.right - lbr.left;
@@ -2986,7 +3159,7 @@ static void MicRepaintLevel(HWND hwnd)
             if (fw > lw) fw = lw;
             RECT fr = lbr;
             fr.right = lbr.left + fw;
-            COLORREF fc = (g_micLevel >= 85) ? RGB(0xD9, 0x8A, 0x1F) : C_PRIMARY;
+            COLORREF fc = (g_micLevel >= 85) ? C_WARN : C_PRIMARY;
             DrawRoundRect(g, fr, S(7), fc, fc);
         }
     }
@@ -3279,6 +3452,7 @@ static void DD_Close()
 {
     HWND hwnd = g_dd.hwnd;
     if (!hwnd) return;
+    HWND combo = g_dd.combo;
     g_dd.hwnd = NULL;
     g_dd.combo = NULL;
     g_dd.animating = false;
@@ -3286,6 +3460,7 @@ static void DD_Close()
     if (GetCapture() == hwnd) ReleaseCapture();
     DestroyWindow(hwnd);
     g_dd.items.clear();
+    if (combo) InvalidateRect(combo, NULL, FALSE);
 }
 
 static void DD_Paint(HWND hwnd, HDC hdcTarget)
@@ -3296,11 +3471,11 @@ static void DD_Paint(HWND hwnd, HDC hdcTarget)
     HBITMAP bmp = CreateCompatibleBitmap(hdcTarget, w, h);
     HBITMAP oldBmp = (HBITMAP)SelectObject(mem, bmp);
 
-    // 白色圆角底板 + 细边框
+    // 圆角底板 + 细边框（随主题）
     {
         Graphics g(mem);
         g.SetSmoothingMode(SmoothingModeAntiAlias);
-        DrawRoundRect(g, rc, S(8), C_CARD, RGB(0xCE, 0xD7, 0xE1));
+        DrawRoundRect(g, rc, S(8), C_CARD, C_DD_BORDER);
     }
 
     int listTop = g_dd.padTop;
@@ -3339,7 +3514,7 @@ static void DD_Paint(HWND hwnd, HDC hdcTarget)
             int y = listTop + (int)floor(i * (double)g_dd.itemH - g_dd.scroll + 0.5);
             if (y >= listBot) break;
             if (y + g_dd.itemH <= listTop) continue;
-            COLORREF tc = (i == g_dd.sel) ? RGB(255, 255, 255) : C_TEXT_MAIN;
+            COLORREF tc = (i == g_dd.sel) ? C_ON_PRIMARY : C_TEXT_MAIN;
             RECT tr = { S(14), y, w - g_dd.sbW - S(6), y + g_dd.itemH };
             DrawTextGdi(mem, g_fBody, tc, tr, g_dd.items[i], DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
         }
@@ -3355,7 +3530,7 @@ static void DD_Paint(HWND hwnd, HDC hdcTarget)
         {
             Graphics g(mem);
             g.SetSmoothingMode(SmoothingModeAntiAlias);
-            COLORREF sc = (g_dd.downMode == 2) ? RGB(0x8F, 0x9D, 0xAD) : RGB(0xC5, 0xCE, 0xD9);
+            COLORREF sc = (g_dd.downMode == 2) ? C_SCROLL_ACTIVE : C_SCROLL;
             DrawRoundRect(g, thumb, S(2), sc, sc);
         }
     }
@@ -3562,6 +3737,7 @@ static void DD_Open(HWND combo)
     g_dd.hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, DD_CLASS, L"", WS_POPUP,
         x, y, w, h, g_hWnd, NULL, g_hInst, NULL);
     if (!g_dd.hwnd) { g_dd.combo = NULL; g_dd.items.clear(); return; }
+    InvalidateRect(combo, NULL, FALSE);
 
     HRGN rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, S(16), S(16));
     if (rgn)
@@ -3583,6 +3759,72 @@ static void DD_Open(HWND combo)
     InvalidateRect(g_dd.hwnd, NULL, FALSE);
 }
 
+// 关闭态 ComboBox 完全自绘：原生控件在深色模式下仍会画出浅色底/箭头，无法跟随主题。
+static void ComboPaintClosed(HWND hwnd)
+{
+    PAINTSTRUCT ps;
+    HDC dc = BeginPaint(hwnd, &ps);
+    RECT rc; GetClientRect(hwnd, &rc);
+    int w = rc.right, h = rc.bottom;
+    if (w <= 0 || h <= 0) { EndPaint(hwnd, &ps); return; }
+
+    HDC mem = CreateCompatibleDC(dc);
+    HBITMAP bmp = CreateCompatibleBitmap(dc, w, h);
+    HBITMAP oldBmp = (HBITMAP)SelectObject(mem, bmp);
+    HBRUSH cardBr = CreateSolidBrush(C_CARD);
+    FillRect(mem, &rc, cardBr);
+    DeleteObject(cardBr);
+
+    bool focused = (GetFocus() == hwnd);
+    bool opened = (g_dd.hwnd != NULL && g_dd.combo == hwnd);
+    bool enabled = IsWindowEnabled(hwnd) != FALSE;
+    COLORREF border = (focused || opened) ? C_PRIMARY : C_INPUT_BORDER;
+
+    {
+        Graphics g(mem);
+        g.SetSmoothingMode(SmoothingModeAntiAlias);
+        DrawRoundRect(g, rc, S(8), C_INPUT_BG, border);
+    }
+
+    // 当前选中项文字
+    std::wstring text;
+    int sel = (int)SendMessageW(hwnd, CB_GETCURSEL, 0, 0);
+    if (sel >= 0)
+    {
+        int len = (int)SendMessageW(hwnd, CB_GETLBTEXTLEN, sel, 0);
+        if (len > 0)
+        {
+            std::vector<wchar_t> buf((size_t)len + 1, 0);
+            SendMessageW(hwnd, CB_GETLBTEXT, sel, (LPARAM)&buf[0]);
+            text = &buf[0];
+        }
+    }
+    RECT tr = { S(12), 0, w - S(30), h };
+    DrawTextGdi(mem, g_fBody, enabled ? C_TEXT_MAIN : C_TEXT_MUTED, tr, text,
+        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+
+    // 右侧下拉箭头
+    {
+        Graphics g(mem);
+        g.SetSmoothingMode(SmoothingModeAntiAlias);
+        REAL cx = (REAL)(w - S(16));
+        REAL cy = (REAL)h / 2.0f;
+        REAL cw = (REAL)S(4);
+        REAL ch = (REAL)S(2.2);
+        COLORREF ac = (focused || opened) ? C_PRIMARY : (enabled ? C_TEXT_SUB : C_TEXT_MUTED);
+        Pen pen(Color(255, GetRValue(ac), GetGValue(ac), GetBValue(ac)), (REAL)(1.5f * g_scale));
+        pen.SetLineCap(LineCapRound, LineCapRound, DashCapFlat);
+        g.DrawLine(&pen, cx - cw, cy - ch, cx, cy + ch);
+        g.DrawLine(&pen, cx, cy + ch, cx + cw, cy - ch);
+    }
+
+    BitBlt(dc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, oldBmp);
+    DeleteObject(bmp);
+    DeleteDC(mem);
+    EndPaint(hwnd, &ps);
+}
+
 // ComboBox 子类化：点击/按键不再弹系统下拉列表，换成自绘弹窗
 static LRESULT CALLBACK ComboSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR)
 {
@@ -3590,6 +3832,21 @@ static LRESULT CALLBACK ComboSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
 
     switch (msg)
     {
+    case WM_ERASEBKGND:
+        return 1;
+
+    case WM_PAINT:
+        ComboPaintClosed(hwnd);
+        return 0;
+
+    case WM_SETFOCUS:
+        InvalidateRect(hwnd, NULL, FALSE);
+        break;
+
+    case WM_ENABLE:
+        InvalidateRect(hwnd, NULL, FALSE);
+        break;
+
     case WM_LBUTTONDOWN:
         SetFocus(hwnd);
         DD_Open(hwnd);
@@ -3638,6 +3895,7 @@ static LRESULT CALLBACK ComboSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
 
     case WM_KILLFOCUS:
         if (mine) DD_Close();
+        InvalidateRect(hwnd, NULL, FALSE);
         break;
 
     case WM_NCDESTROY:
@@ -4079,7 +4337,7 @@ static void Step_Paint(HWND hwnd, HDC target)
         path.AddArc(rf.X, rf.Y + rf.Height - d, d, d, 90, 90);
         path.CloseFigure();
 
-        SolidBrush fill(Color(255, 255, 255, 255));
+        SolidBrush fill(Color(255, GetRValue(C_INPUT_BG), GetGValue(C_INPUT_BG), GetBValue(C_INPUT_BG)));
         g.FillPath(&fill, &path);
 
         // 左右按钮的悬停/按下底色（裁剪在圆角内）
@@ -4092,13 +4350,13 @@ static void Step_Paint(HWND hwnd, HDC target)
             g.SetClip(&path, CombineModeReplace);
             if (minusHi)
             {
-                COLORREF c = (st.down == 1) ? RGB(0xD9, 0xE7, 0xEA) : RGB(0xEC, 0xF3, 0xF6);
+                COLORREF c = (st.down == 1) ? C_STEP_DOWN : C_STEP_HOVER;
                 SolidBrush b(Color(255, GetRValue(c), GetGValue(c), GetBValue(c)));
                 g.FillRectangle(&b, 0, 0, bw, h);
             }
             if (plusHi)
             {
-                COLORREF c = (st.down == 2) ? RGB(0xD9, 0xE7, 0xEA) : RGB(0xEC, 0xF3, 0xF6);
+                COLORREF c = (st.down == 2) ? C_STEP_DOWN : C_STEP_HOVER;
                 SolidBrush b(Color(255, GetRValue(c), GetGValue(c), GetBValue(c)));
                 g.FillRectangle(&b, w - bw, 0, bw, h);
             }
@@ -4119,10 +4377,10 @@ static void Step_Paint(HWND hwnd, HDC target)
         bool atMax = (!st.editing && st.value >= st.maxV);
         COLORREF cm = (st.down == 1) ? C_PRIMARY_DOWN
                      : (st.hover == 1 && !atMin) ? C_PRIMARY
-                     : (atMin ? RGB(0xB4, 0xBE, 0xCC) : RGB(0x46, 0x53, 0x63));
+                     : (atMin ? C_STEP_DISABLED : C_STEP_ARROW);
         COLORREF cp = (st.down == 2) ? C_PRIMARY_DOWN
                      : (st.hover == 2 && !atMax) ? C_PRIMARY
-                     : (atMax ? RGB(0xB4, 0xBE, 0xCC) : RGB(0x46, 0x53, 0x63));
+                     : (atMax ? C_STEP_DISABLED : C_STEP_ARROW);
         {
             Pen p(Color(255, GetRValue(cm), GetGValue(cm), GetBValue(cm)), 1.6f * gs);
             p.SetLineCap(LineCapRound, LineCapRound, DashCapFlat);
@@ -4402,6 +4660,10 @@ static void LayoutControls(HWND hwnd)
 
     b.rc.left = S(410); b.rc.top = S(850); b.rc.right = S(504); b.rc.bottom = S(888);
     b.text = L"打开数据目录"; b.primary = false; b.id = BTN_LOGDIR; g_btns[g_btnCount++] = b;
+
+    // 旧版界面深色/浅色主题切换（放在「启动与运行」卡片标题右侧）
+    b.rc.left = S(386); b.rc.top = S(456); b.rc.right = S(486); b.rc.bottom = S(480);
+    b.text = g_uiDark ? L"浅色模式" : L"深色模式"; b.primary = false; b.id = BTN_THEME; g_btns[g_btnCount++] = b;
 }
 
 static void PaintWindow(HWND hwnd, HDC hdcTarget)
@@ -4423,6 +4685,8 @@ static void PaintWindow(HWND hwnd, HDC hdcTarget)
     RECT rCard2 = { S(16), S(154), S(504), S(330) };
     RECT rCard3 = { S(16), S(450), S(504), S(634) };
     RECT rCard4 = { S(16), S(644), S(504), S(840) };
+    RECT rLogFrame = { S(15), S(897), S(505), S(989) };
+    RECT rVerPill = { S(88), S(27), S(150), S(45) };
 
     int phoneState = PH_OFF;
     std::wstring phoneDetail, phoneDev;
@@ -4437,6 +4701,8 @@ static void PaintWindow(HWND hwnd, HDC hdcTarget)
         DrawRoundRect(g, rCard2, S(10), C_CARD, C_BORDER);
         DrawRoundRect(g, rCard3, S(10), C_CARD, C_BORDER);
         DrawRoundRect(g, rCard4, S(10), C_CARD, C_BORDER);
+        DrawRoundRect(g, rVerPill, S(8), C_TRACK, C_TRACK);
+        DrawRoundRect(g, rLogFrame, S(8), C_LOG_BG, C_INPUT_BORDER);
         for (int i = 0; i < g_btnCount; i++)
         {
             Btn& b = g_btns[i];
@@ -4460,13 +4726,14 @@ static void PaintWindow(HWND hwnd, HDC hdcTarget)
         }
     }
 
-    // GDI 文字（ClearType，比 GDI+ 更锐利）
+    // 运行状态 + 版本号徽标
     RECT r;
-    r.left = S(34); r.top = S(28); r.right = S(480); r.bottom = S(44);
+    r.left = S(34); r.top = S(28); r.right = S(84); r.bottom = S(44);
     DrawTextGdi(mem, g_fCaption, C_TEXT_MUTED, r, L"运行状态", DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+    DrawTextGdi(mem, g_fSmall, C_TEXT_SUB, rVerPill, APP_VERSION, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
 
     // 状态卡片右上角显示监控目标（确认没选错/自动识别到了哪个耳机端点）
-    r.left = S(196); r.top = S(28); r.right = S(486); r.bottom = S(44);
+    r.left = S(158); r.top = S(28); r.right = S(486); r.bottom = S(44);
     DrawTextGdi(mem, g_fSmall, C_TEXT_MUTED, r, L"监控目标：" + g_targetText,
         DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
 
@@ -4474,8 +4741,8 @@ static void PaintWindow(HWND hwnd, HDC hdcTarget)
     std::wstring statusText;
     COLORREF statusColor;
     if (g_pause) { statusText = L"耳机：已暂停监控"; statusColor = C_TEXT_MUTED; }
-    else if (st == ST_ONLINE) { statusText = L"耳机：已连接"; statusColor = C_PRIMARY; }
-    else if (st == ST_OFFLINE) { statusText = L"耳机：已断开"; statusColor = RGB(0xC0, 0x51, 0x2E); }
+    else if (st == ST_ONLINE) { statusText = L"耳机：已连接"; statusColor = C_SUCCESS; }
+    else if (st == ST_OFFLINE) { statusText = L"耳机：已断开"; statusColor = C_DANGER; }
     else { statusText = L"耳机：检测中…"; statusColor = C_TEXT_MUTED; }
 
     r.left = S(34); r.top = S(46); r.right = S(300); r.bottom = S(74);
@@ -4484,16 +4751,27 @@ static void PaintWindow(HWND hwnd, HDC hdcTarget)
     LONG rv = InterlockedCompareExchange(&g_receiver, 0, 0);
     std::wstring recvText;
     COLORREF recvColor;
-    if (rv == ST_ONLINE) { recvText = L"接收器：已连接"; recvColor = C_PRIMARY; }
-    else if (rv == ST_OFFLINE) { recvText = L"接收器：未检测到"; recvColor = RGB(0xC9, 0x7A, 0x16); }
+    if (rv == ST_ONLINE) { recvText = L"接收器：已连接"; recvColor = C_SUCCESS; }
+    else if (rv == ST_OFFLINE) { recvText = L"接收器：未检测到"; recvColor = C_DANGER; }
     else { recvText = L"接收器：检测中…"; recvColor = C_TEXT_MUTED; }
 
     r.left = S(300); r.top = S(49); r.right = S(486); r.bottom = S(69);
     DrawTextGdi(mem, g_fBadge, recvColor, r, recvText, DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
 
-    r.left = S(34); r.top = S(76); r.right = S(490); r.bottom = S(94);
-    DrawTextGdi(mem, g_fBody, C_TEXT_SUB, r, L"当前默认播放：" + (g_curDefaultName.empty() ? L"…" : g_curDefaultName),
-        DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+    // 当前默认播放：带语义着色（MCHOSE 耳机端点高亮）
+    {
+        std::wstring dl = L"当前默认播放：";
+        RECT rl = { S(34), S(76), S(220), S(94) };
+        DrawTextGdi(mem, g_fBody, C_TEXT_SUB, rl, dl, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+        HFONT oldf = (HFONT)SelectObject(mem, g_fBody);
+        SIZE dlsz = { 0, 0 };
+        GetTextExtentPoint32W(mem, dl.c_str(), (int)dl.size(), &dlsz);
+        SelectObject(mem, oldf);
+        std::wstring defName = g_curDefaultName.empty() ? L"…" : g_curDefaultName;
+        COLORREF dcol = Contains(Upper(defName), L"MCHOSE") ? C_PRIMARY : C_TEXT_MAIN;
+        RECT rv2 = { S(34) + dlsz.cx, S(76), S(490), S(94) };
+        DrawTextGdi(mem, g_fBody, dcol, rv2, defName, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+    }
 
     r.left = S(34); r.top = S(94); r.right = S(490); r.bottom = S(110);
     std::wstring mon = g_pause ? L"监控：已暂停" : Fmt(L"监控：运行中 · 每 %d ms 检测一次", g_pref.PollMs);
@@ -4512,7 +4790,7 @@ static void PaintWindow(HWND hwnd, HDC hdcTarget)
         if (g_pause) btxt = L"电量：已暂停";
         else if (rv == ST_OFFLINE) btxt = L"电量：接收器未检测";
         else if (st != ST_ONLINE) btxt = L"电量：等待耳机连接";
-        else if (bq) btxt = L"电量：查询中…";
+        else if (bq) { btxt = L"电量：查询中…"; bcol = C_INFO; }
         else if (berr == BERR_UNSUPPORTED) btxt = L"电量：当前固件不支持";
         else if (pct < 0 && bst == 26) btxt = L"电量：耳机休眠";
         else if (berr == BERR_NO_REPLY && updClock == 0) btxt = L"电量：暂无数据";
@@ -4522,10 +4800,11 @@ static void PaintWindow(HWND hwnd, HDC hdcTarget)
             btxt = Fmt(L"电量：%d%%", (int)pct);
             const wchar_t* sn = BatteryStatusName((int)bst);
             if (sn[0]) btxt += std::wstring(L" · ") + sn;
-            if (bst == 3 || bst == 4) bcol = RGB(0x2E, 0x94, 0x8C);
-            else if (pct <= 20) bcol = RGB(0xD6, 0x58, 0x58);
-            else if (pct <= 40) bcol = RGB(0xC9, 0x7A, 0x16);
-            else bcol = C_PRIMARY;
+            if (bst == 3) bcol = C_INFO;
+            else if (bst == 4) bcol = C_SUCCESS;
+            else if (pct <= 20) bcol = C_DANGER;
+            else if (pct <= 40) bcol = C_WARN;
+            else bcol = C_SUCCESS;
         }
         if (berr == BERR_UNSUPPORTED) bcol = C_TEXT_MUTED;
         r.left = S(34); r.top = S(116); r.right = S(328); r.bottom = S(138);
@@ -4597,7 +4876,7 @@ static void PaintWindow(HWND hwnd, HDC hdcTarget)
             if (!phoneDev.empty()) ptext += L" · " + phoneDev;
             if (phoneDetail.find(L"保留") != std::wstring::npos || phoneDetail.find(L"重连") != std::wstring::npos)
                 ptext += L"（" + phoneDetail + L"）";
-            pcol = C_PRIMARY;
+            pcol = C_SUCCESS;
         }
         else if (phoneState == PH_CONNECTING)
         {
@@ -4608,12 +4887,12 @@ static void PaintWindow(HWND hwnd, HDC hdcTarget)
                 if (!phoneDev.empty()) ptext += L" · " + phoneDev;
                 ptext += L"…";
             }
-            pcol = RGB(0x2E, 0x94, 0x8C);
+            pcol = C_INFO;
         }
         else if (phoneState == PH_ERROR)
         {
             ptext = L"手机音频：" + (phoneDetail.empty() ? std::wstring(L"连接失败") : phoneDetail);
-            pcol = RGB(0xD6, 0x58, 0x58);
+            pcol = C_DANGER;
         }
         else if (phoneState == PH_PAUSED)
         {
@@ -4628,7 +4907,7 @@ static void PaintWindow(HWND hwnd, HDC hdcTarget)
             ptext = L"手机音频：" + phoneDetail;
             if (phoneDetail.find(L"未选择") != std::wstring::npos || phoneDetail.find(L"未启用") != std::wstring::npos ||
                 phoneDetail.find(L"等待手机蓝牙") != std::wstring::npos)
-                pcol = RGB(0xC9, 0x7A, 0x16);
+                pcol = C_WARN;
         }
         r.left = S(34); r.top = S(677); r.right = S(486); r.bottom = S(699);
         DrawTextGdi(mem, g_fBadge, pcol, r, ptext, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
@@ -4650,7 +4929,8 @@ static void PaintWindow(HWND hwnd, HDC hdcTarget)
         bool dis = BtnDisabled(b);
         std::wstring label = b.text;
         if (b.id == BTN_PHONE_CONNECT) label = phoneConn ? L"立即断开" : L"立即连接";
-        COLORREF tc = dis ? C_TEXT_MUTED : (b.primary ? RGB(255, 255, 255) : C_BTN_TEXT);
+        if (b.id == BTN_THEME) label = g_uiDark ? L"浅色模式" : L"深色模式";
+        COLORREF tc = dis ? C_TEXT_MUTED : (b.primary ? C_ON_PRIMARY : C_BTN_TEXT);
         DrawTextGdi(mem, b.primary ? g_fBtnPrimary : g_fBtn, tc, b.rc, label,
             DT_CENTER | DT_SINGLELINE | DT_VCENTER);
     }
@@ -4660,18 +4940,18 @@ static void PaintWindow(HWND hwnd, HDC hdcTarget)
     {
         Graphics gc(mem);
         gc.SetSmoothingMode(SmoothingModeAntiAlias);
-        DrawRoundRect(gc, rCard1, S(10), RGB(0xFD, 0xEC, 0xEA), RGB(0xE8, 0xA0, 0x97));
+        DrawRoundRect(gc, rCard1, S(10), C_DANGER_BG, C_DANGER_BORDER);
 
         RECT rcT = { S(34), S(28), S(492), S(56) };
-        DrawTextGdi(mem, g_fStatus, RGB(0xC0, 0x39, 0x2B), rcT,
+        DrawTextGdi(mem, g_fStatus, C_DANGER_TEXT, rcT,
             L"⚠ 检测到 C# 版同时在运行", DT_LEFT | DT_SINGLELINE | DT_VCENTER);
 
         RECT rcB = { S(34), S(58), S(492), S(76) };
-        DrawTextGdi(mem, g_fBody, RGB(0xC0, 0x39, 0x2B), rcB,
+        DrawTextGdi(mem, g_fBody, C_DANGER_TEXT, rcB,
             L"本程序（C++ 版）的自动切换不会生效。", DT_LEFT | DT_SINGLELINE | DT_VCENTER);
 
         RECT rcC = { S(34), S(76), S(492), S(94) };
-        DrawTextGdi(mem, g_fBody, RGB(0xC0, 0x39, 0x2B), rcC,
+        DrawTextGdi(mem, g_fBody, C_DANGER_TEXT, rcC,
             L"请到托盘退出其中一个版本，只保留一个在运行。", DT_LEFT | DT_SINGLELINE | DT_VCENTER);
     }
 
@@ -5092,7 +5372,8 @@ static std::wstring ExportDiagnostics(HWND hwnd)
             + L"MicRestoreName=" + g_pref.MicRestoreName + L"\r\n"
             + Fmt(L"MicAutoSwitch=%d\r\n", g_pref.MicAutoSwitch ? 1 : 0)
             + Fmt(L"AutoUpdateCheck=%d\r\n", g_pref.AutoUpdateCheck ? 1 : 0)
-            + L"LastUpdateCheck=" + g_pref.LastUpdateCheck + L"\r\n";
+            + L"LastUpdateCheck=" + g_pref.LastUpdateCheck + L"\r\n"
+            + Fmt(L"UiDark=%d\r\n", g_pref.UiDark ? 1 : 0);
         DiagWriteFile(dir + L"\\settings-redacted.ini", cfg, true);
     }
 
@@ -5969,10 +6250,28 @@ static int HitButton(POINT pt)
     return -1;
 }
 
+static void ToggleClassicTheme(HWND hwnd)
+{
+    bool dark = !g_uiDark;
+    g_pref.UiDark = dark;
+    PrefsSave();
+    ApplyUiPalette(dark);
+    SetWindowDarkTitle(hwnd, dark);
+    HWND kids[] = { g_editLog, g_cmbOffline, g_cmbOnline, g_cmbPhone, g_stepPoll, g_stepBattery,
+        g_chkAutoStart, g_chkPause, g_chkTrayBattery, g_chkLowBattery, g_chkMicAuto, g_chkAutoUpdate,
+        g_chkPhoneAuto, g_chkPhoneOffline, g_chkPhoneReconnect };
+    for (size_t i = 0; i < sizeof(kids) / sizeof(kids[0]); i++)
+        if (kids[i]) InvalidateRect(kids[i], NULL, TRUE);
+    RedrawWindow(hwnd, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+    Log(Fmt(L"界面主题 = %s", dark ? L"深色" : L"浅色"));
+    UpdateLabels(hwnd);
+}
+
 static void DoButton(int idx, HWND hwnd)
 {
     if (idx < 0 || idx >= g_btnCount) return;
     int id = g_btns[idx].id;
+    if (id == BTN_THEME) { ToggleClassicTheme(hwnd); return; }
     if (id == BTN_SAVE) SaveSettingsFromUI(hwnd);
     else if (id == BTN_TEST)
     {
@@ -6907,7 +7206,7 @@ static void CreateChildControls(HWND hwnd)
         WS_CHILD | WS_VISIBLE | WS_TABSTOP, 0, 0, 76, 26, hwnd, (HMENU)2006, g_hInst, NULL);
     Step_Init(g_stepBattery, 0, 1440, 1, g_pref.BatteryPollMin);
 
-    g_editLog = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+    g_editLog = CreateWindowExW(0, L"EDIT", L"",
         WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL,
         0, 0, 100, 100, hwnd, (HMENU)2007, g_hInst, NULL);
 
@@ -6942,6 +7241,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_CREATE:
     {
         g_hWnd = hwnd;
+        ApplyUiPalette(g_pref.UiDark);
+        SetWindowDarkTitle(hwnd, g_pref.UiDark);
         BuildFonts();
         CreateChildControls(hwnd);
 
@@ -7025,9 +7326,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (who == g_editLog)      // 只读的多行 Edit 走 STATIC 通知
         {
             SetBkMode(dc, OPAQUE);
-            SetBkColor(dc, RGB(255, 255, 255));
-            SetTextColor(dc, RGB(0x4A, 0x55, 0x63));
-            return (LRESULT)GetStockObject(WHITE_BRUSH);
+            SetBkColor(dc, C_LOG_BG);
+            SetTextColor(dc, C_TEXT_MAIN);
+            return (LRESULT)UiBrushLog();
         }
         SetBkMode(dc, TRANSPARENT);
         SetTextColor(dc, C_TEXT_MAIN);
@@ -7038,9 +7339,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_CTLCOLORLISTBOX:
     {
         HDC dc = (HDC)wp;
-        SetTextColor(dc, RGB(0x4A, 0x55, 0x63));
-        SetBkColor(dc, RGB(255, 255, 255));
-        return (LRESULT)GetStockObject(WHITE_BRUSH);
+        SetTextColor(dc, C_TEXT_MAIN);
+        SetBkColor(dc, C_INPUT_BG);
+        return (LRESULT)UiBrushInput();
     }
 
     case WM_CTLCOLORBTN:
@@ -7048,8 +7349,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         HDC dc = (HDC)wp;
         SetBkMode(dc, TRANSPARENT);
         SetTextColor(dc, C_TEXT_MAIN);
-        static HBRUSH whiteBrush = CreateSolidBrush(C_CARD);
-        return (LRESULT)whiteBrush;
+        return (LRESULT)UiBrushCard();
     }
 
     case WM_MOUSEMOVE:

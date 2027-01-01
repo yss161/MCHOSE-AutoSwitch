@@ -26,7 +26,7 @@ namespace MCHoseUi
 
         // 控件
         private Ellipse _dotConn;
-        private TextBlock _txtConnState, _txtReceiver, _txtBattery, _txtDefault, _txtTarget, _txtPhoneState, _txtPhoneDetail, _txtPhoneHint;
+        private TextBlock _txtConnState, _txtReceiver, _txtBattery, _txtDefault, _txtTarget, _txtPhoneState, _txtPhoneDetail, _txtPhoneHint, _txtVersion;
         private Border _pauseBadge;
         private Button _btnPause, _btnBatteryNow, _btnTestSwitch, _btnRefreshDevices, _btnPhoneRefresh, _btnPhoneToggle;
         private Button _btnMicMute, _btnSave, _btnCopyLog, _btnOpenDir, _btnDiag, _btnClassic, _btnCheckUpdate, _btnLogToggle;
@@ -166,6 +166,7 @@ namespace MCHoseUi
         {
             _dotConn = F<Ellipse>("DotConn");
             _txtConnState = F<TextBlock>("TxtConnState");
+            _txtVersion = F<TextBlock>("TxtVersion");
             _txtReceiver = F<TextBlock>("TxtReceiver");
             _txtBattery = F<TextBlock>("TxtBattery");
             _txtDefault = F<TextBlock>("TxtDefault");
@@ -356,6 +357,7 @@ namespace MCHoseUi
                 p["DangerBrush"] = "#F07167";
                 p["DangerHoverBrush"] = "#F78A81";
                 p["WarnBrush"] = "#E6A84B";
+                p["InfoBrush"] = "#4DD0E1";
                 p["SuccessBrush"] = "#3DD59E";
                 p["TrackBrush"] = "#2B3440";
                 p["BtnBgBrush"] = "#1F2833";
@@ -382,6 +384,7 @@ namespace MCHoseUi
                 p["DangerBrush"] = "#D9534F";
                 p["DangerHoverBrush"] = "#E36460";
                 p["WarnBrush"] = "#D08A1E";
+                p["InfoBrush"] = "#0E8FA3";
                 p["SuccessBrush"] = "#11976B";
                 p["TrackBrush"] = "#E6ECF3";
                 p["BtnBgBrush"] = "#FFFFFF";
@@ -919,6 +922,7 @@ namespace MCHoseUi
                 _btnSave.IsEnabled = true;
                 _dotConn.Fill = Res("TextMutedBrush", "#8B96A7");
                 _txtConnState.Text = "引擎未连接，正在重连…";
+                if (_txtVersion != null) _txtVersion.Text = "—";
                 _pauseBadge.Visibility = Visibility.Collapsed;
                 Toast("与引擎的连接已断开，正在重连…", true);
             }
@@ -966,12 +970,18 @@ namespace MCHoseUi
             _receiver = receiver;
             _paused = paused;
             _conflict = conflict;
+            string ver = J.S(st, "version", "");
+            _txtVersion.Text = ver.Length > 0 ? ver : "—";
 
             // 顶部状态
+            Brush primary = Res("PrimaryBrush", "#2F948C");
+            Brush info = Res("InfoBrush", "#0E8FA3");
             Brush success = Res("SuccessBrush", "#11976B");
             Brush danger = Res("DangerBrush", "#D9534F");
             Brush warn = Res("WarnBrush", "#D08A1E");
             Brush muted = Res("TextMutedBrush", "#8B96A7");
+            Brush textMain = Res("TextPrimaryBrush", "#1E2733");
+            Brush textSub = Res("TextSecondaryBrush", "#586575");
             if (conflict)
             {
                 _dotConn.Fill = warn;
@@ -1005,8 +1015,13 @@ namespace MCHoseUi
             _btnPause.Content = paused ? "恢复监控" : "暂停监控";
 
             _txtReceiver.Text = receiver == 1 ? "已连接" : (receiver == 0 ? "未检测到" : "检测中…");
-            _txtDefault.Text = J.S(st, "defaultName", "(无)");
-            _txtTarget.Text = J.S(st, "targetName", "…");
+            _txtReceiver.Foreground = receiver == 1 ? success : (receiver == 0 ? danger : muted);
+            string defName = J.S(st, "defaultName", "(无)");
+            _txtDefault.Text = defName;
+            _txtDefault.Foreground = defName.IndexOf("MCHOSE", StringComparison.OrdinalIgnoreCase) >= 0 ? primary : textMain;
+            string tgtName = J.S(st, "targetName", "…");
+            _txtTarget.Text = tgtName;
+            _txtTarget.Foreground = tgtName.IndexOf("MCHOSE", StringComparison.OrdinalIgnoreCase) >= 0 ? primary : textSub;
 
             // 电量
             Dictionary<string, object> bat = J.Sub(st, "battery");
@@ -1019,13 +1034,19 @@ namespace MCHoseUi
                 bool bq = J.B(bat, "querying", false);
                 string upd = J.S(bat, "updated", "");
                 string bt;
-                if (bq) bt = "查询中…";
-                else if (bst == 26) bt = "休眠" + (upd.Length > 0 ? " · " + upd : "");
+                Brush bcol = muted;
+                if (bq) { bt = "查询中…"; bcol = info; }
+                else if (bst == 26) { bt = "休眠" + (upd.Length > 0 ? " · " + upd : ""); bcol = muted; }
                 else if (pct >= 0)
                 {
                     bt = pct + "%";
                     if (sname.Length > 0) bt += " · " + sname;
                     if (upd.Length > 0) bt += " · " + upd;
+                    if (bst == 3) bcol = info;
+                    else if (bst == 4) bcol = success;
+                    else if (pct <= 20) bcol = danger;
+                    else if (pct <= 40) bcol = warn;
+                    else bcol = success;
                 }
                 else if (berr == 4) bt = "当前固件不支持";
                 else if (berr == 2) bt = "已暂停";
@@ -1033,6 +1054,7 @@ namespace MCHoseUi
                 else if (berr == 1) bt = "暂无数据（未收到回复）";
                 else bt = "暂无数据";
                 _txtBattery.Text = bt;
+                _txtBattery.Foreground = bcol;
             }
 
             // 手机蓝牙音频
@@ -1305,8 +1327,16 @@ namespace MCHoseUi
             if (_txtMicBadge == null) return;
             if (_micTargetOk)
             {
-                _txtMicBadge.Text = "已启用";
-                _txtMicBadge.Foreground = Res("SuccessBrush", "#11976B");
+                if (_micMuted)
+                {
+                    _txtMicBadge.Text = "已静音";
+                    _txtMicBadge.Foreground = Res("WarnBrush", "#D08A1E");
+                }
+                else
+                {
+                    _txtMicBadge.Text = "已启用";
+                    _txtMicBadge.Foreground = Res("SuccessBrush", "#11976B");
+                }
                 _txtMicName.Text = string.IsNullOrEmpty(_micName) ? "MCHOSE 2.4G 耳机麦克风" : _micName;
             }
             else

@@ -5230,6 +5230,8 @@ struct UpdateResult
     std::wstring err;
     std::wstring exeUrl;
     std::wstring shaUrl;
+    std::wstring uiExeUrl;
+    std::wstring uiShaUrl;
 };
 
 static volatile LONG g_updateChecking = 0;
@@ -5240,6 +5242,9 @@ struct UpdateDownloadJob
     std::wstring tag;
     std::wstring exeUrl;
     std::wstring shaUrl;
+    std::wstring uiExeUrl;
+    std::wstring uiShaUrl;
+    bool restartUi;
 };
 
 struct UpdateDownloadResult
@@ -5248,6 +5253,8 @@ struct UpdateDownloadResult
     std::wstring err;
     std::wstring tempDir;
     std::wstring newFile;
+    std::wstring newFileUi;
+    bool restartUi;
 };
 
 static std::wstring Utf8ToWide(const std::string& s)
@@ -5293,7 +5300,8 @@ static bool JsonValueAfterKey(const std::string& s, size_t keyPos, const char* k
 
 // 解析 GitHub Release JSON：tag 与 assets 里各文件的 browser_download_url
 static void ParseReleaseJson(const std::string& body, std::wstring& tag,
-    std::wstring& cppExeUrl, std::wstring& cppShaUrl)
+    std::wstring& cppExeUrl, std::wstring& cppShaUrl,
+    std::wstring& uiExeUrl, std::wstring& uiShaUrl)
 {
     size_t p = body.find("\"tag_name\"");
     if (p != std::string::npos)
@@ -5314,6 +5322,8 @@ static void ParseReleaseJson(const std::string& body, std::wstring& tag,
         if (!JsonValueAfterKey(body, pu, "\"browser_download_url\"", url)) continue;
         if (nm == "MCHOSE-AutoSwitch-Cpp.exe") cppExeUrl = Utf8ToWide(url);
         else if (nm == "MCHOSE-AutoSwitch-Cpp.exe.sha256") cppShaUrl = Utf8ToWide(url);
+        else if (nm == "MCHOSE-AutoSwitch-UI.exe") uiExeUrl = Utf8ToWide(url);
+        else if (nm == "MCHOSE-AutoSwitch-UI.exe.sha256") uiShaUrl = Utf8ToWide(url);
     }
 }
 
@@ -5492,7 +5502,7 @@ static bool IsNewerVersion(const std::wstring& remote, const std::wstring& cur)
 static DWORD WINAPI UpdateCheckThread(LPVOID param)
 {
     bool silent = param != NULL;
-    std::wstring tag, err, exeUrl, shaUrl;
+    std::wstring tag, err, exeUrl, shaUrl, uiExeUrl, uiShaUrl;
     std::string body;
     if (!HttpGetUrl(L"https://api.github.com/repos/yss161/MCHOSE-AutoSwitch/releases/latest", 500000, body, err))
     {
@@ -5500,7 +5510,7 @@ static DWORD WINAPI UpdateCheckThread(LPVOID param)
     }
     else
     {
-        ParseReleaseJson(body, tag, exeUrl, shaUrl);
+        ParseReleaseJson(body, tag, exeUrl, shaUrl, uiExeUrl, uiShaUrl);
         if (tag.empty()) err = L"返回内容无法解析";
     }
 
@@ -5508,6 +5518,8 @@ static DWORD WINAPI UpdateCheckThread(LPVOID param)
     res->silent = silent;
     res->exeUrl = exeUrl;
     res->shaUrl = shaUrl;
+    res->uiExeUrl = uiExeUrl;
+    res->uiShaUrl = uiShaUrl;
     if (!err.empty()) { res->kind = 2; res->err = err; }
     else
     {
@@ -5555,12 +5567,16 @@ static std::wstring PsQuote(const std::wstring& s)
     return out;
 }
 
-static bool StartUpdateHelperAndExit(const std::wstring& tempDir, const std::wstring& newFile)
+static bool StartUpdateHelperAndExit(const std::wstring& tempDir, const std::wstring& newFile,
+    const std::wstring& newFileUi, bool restartUi)
 {
     std::vector<wchar_t> targetBuf(32768, 0);
     DWORD tn = GetModuleFileNameW(NULL, &targetBuf[0], (DWORD)targetBuf.size());
     if (tn == 0) return false;
     std::wstring target(&targetBuf[0], tn);
+    size_t slash = target.find_last_of(L"\\/");
+    std::wstring dir = (slash == std::wstring::npos) ? L"." : target.substr(0, slash);
+    std::wstring uiTarget = dir + L"\\MCHOSE-AutoSwitch-UI.exe";
     std::wstring script = tempDir + L"\\apply-update.ps1";
     std::wstring failMarker = g_pref.Dir + L"\\update-failed.txt";
     DWORD pid = GetCurrentProcessId();
@@ -5570,39 +5586,76 @@ static bool StartUpdateHelperAndExit(const std::wstring& tempDir, const std::wst
     s += Fmt(L"$pidToWait = %lu\r\n", pid);
     s += L"$newFile = " + PsQuote(newFile) + L"\r\n";
     s += L"$target = " + PsQuote(target) + L"\r\n";
+    s += L"$newUi = " + PsQuote(newFileUi.empty() ? std::wstring(L"") : newFileUi) + L"\r\n";
+    s += L"$uiTarget = " + PsQuote(uiTarget) + L"\r\n";
+    s += L"$restartUi = " + std::wstring(restartUi ? L"'1'" : L"'0'") + L"\r\n";
     s += L"$backup = \"$target.old\"\r\n";
+    s += L"$backupUi = \"$uiTarget.old\"\r\n";
     s += L"$fail = " + PsQuote(failMarker) + L"\r\n";
     s += L"for ($i = 0; $i -lt 120; $i++) {\r\n";
     s += L"  if (-not (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue)) { break }\r\n";
     s += L"  Start-Sleep -Milliseconds 500\r\n";
     s += L"}\r\n";
     s += L"Start-Sleep -Milliseconds 600\r\n";
+    s += L"if ($newUi -ne '') {\r\n";
+    s += L"  for ($j = 0; $j -lt 20; $j++) {\r\n";
+    s += L"    $uiProcs = Get-Process -Name 'MCHOSE-AutoSwitch-UI' -ErrorAction SilentlyContinue\r\n";
+    s += L"    if (-not $uiProcs) { break }\r\n";
+    s += L"    $uiProcs | Stop-Process -Force -ErrorAction SilentlyContinue\r\n";
+    s += L"    Start-Sleep -Milliseconds 300\r\n";
+    s += L"  }\r\n";
+    s += L"  Start-Sleep -Milliseconds 200\r\n";
+    s += L"}\r\n";
+    s += L"$uiExisted = Test-Path -LiteralPath $uiTarget\r\n";
+    s += L"$failed = $false\r\n";
     s += L"try {\r\n";
+    s += L"  if ($newUi -ne '') {\r\n";
+    s += L"    if (Test-Path -LiteralPath $backupUi) { Remove-Item -LiteralPath $backupUi -Force -ErrorAction SilentlyContinue }\r\n";
+    s += L"    if (Test-Path -LiteralPath $uiTarget) { Move-Item -LiteralPath $uiTarget -Destination $backupUi -Force }\r\n";
+    s += L"    Copy-Item -LiteralPath $newUi -Destination $uiTarget -Force\r\n";
+    s += L"  }\r\n";
     s += L"  if (Test-Path -LiteralPath $backup) { Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue }\r\n";
     s += L"  Move-Item -LiteralPath $target -Destination $backup -Force\r\n";
     s += L"  try {\r\n";
     s += L"    Copy-Item -LiteralPath $newFile -Destination $target -Force\r\n";
-    s += L"    Start-Process -FilePath $target\r\n";
-    s += L"    Start-Sleep -Milliseconds 1200\r\n";
     s += L"  } catch {\r\n";
     s += L"    if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Force -ErrorAction SilentlyContinue }\r\n";
-    s += L"    Move-Item -LiteralPath $backup -Destination $target -Force\r\n";
+    s += L"    if (Test-Path -LiteralPath $backup) { Move-Item -LiteralPath $backup -Destination $target -Force }\r\n";
     s += L"    throw\r\n";
     s += L"  }\r\n";
-    s += L"  Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue\r\n";
-    s += L"  Remove-Item -LiteralPath $newFile -Force -ErrorAction SilentlyContinue\r\n";
-    s += L"  $tmpDir = Split-Path -Parent $newFile\r\n";
-    s += L"  Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue\r\n";
+    s += L"  Start-Process -FilePath $target -WorkingDirectory (Split-Path -Parent $target)\r\n";
+    s += L"  Start-Sleep -Milliseconds 700\r\n";
+    s += L"  if ($restartUi -eq '1' -and (Test-Path -LiteralPath $uiTarget)) { Start-Process -FilePath $uiTarget -WorkingDirectory (Split-Path -Parent $uiTarget) }\r\n";
+    s += L"  Start-Sleep -Milliseconds 1200\r\n";
     s += L"} catch {\r\n";
+    s += L"  $failed = $true\r\n";
     s += L"  $err = $_.Exception.Message\r\n";
     s += L"  try {\r\n";
+    s += L"    if ($newUi -ne '') {\r\n";
+    s += L"      if (Test-Path -LiteralPath $backupUi) {\r\n";
+    s += L"        if (Test-Path -LiteralPath $uiTarget) { Remove-Item -LiteralPath $uiTarget -Force -ErrorAction SilentlyContinue }\r\n";
+    s += L"        Move-Item -LiteralPath $backupUi -Destination $uiTarget -Force\r\n";
+    s += L"      } elseif (-not $uiExisted -and (Test-Path -LiteralPath $uiTarget)) {\r\n";
+    s += L"        Remove-Item -LiteralPath $uiTarget -Force -ErrorAction SilentlyContinue\r\n";
+    s += L"      }\r\n";
+    s += L"    }\r\n";
     s += L"    if (Test-Path -LiteralPath $backup) {\r\n";
     s += L"      if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Force -ErrorAction SilentlyContinue }\r\n";
     s += L"      Move-Item -LiteralPath $backup -Destination $target -Force\r\n";
     s += L"    }\r\n";
     s += L"  } catch {}\r\n";
     s += L"  try { Set-Content -LiteralPath $fail -Value $err -Encoding UTF8 } catch {}\r\n";
-    s += L"  if (Test-Path -LiteralPath $target) { Start-Process -FilePath $target }\r\n";
+    s += L"  if (Test-Path -LiteralPath $target) { Start-Process -FilePath $target -WorkingDirectory (Split-Path -Parent $target) }\r\n";
+    s += L"  if ($restartUi -eq '1' -and (Test-Path -LiteralPath $uiTarget)) { Start-Sleep -Milliseconds 600; Start-Process -FilePath $uiTarget -WorkingDirectory (Split-Path -Parent $uiTarget) }\r\n";
+    s += L"} finally {\r\n";
+    s += L"  if (-not $failed) {\r\n";
+    s += L"    Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue\r\n";
+    s += L"    Remove-Item -LiteralPath $backupUi -Force -ErrorAction SilentlyContinue\r\n";
+    s += L"    Remove-Item -LiteralPath $newFile -Force -ErrorAction SilentlyContinue\r\n";
+    s += L"    if ($newUi -ne '') { Remove-Item -LiteralPath $newUi -Force -ErrorAction SilentlyContinue }\r\n";
+    s += L"    $tmpDir = Split-Path -Parent $newFile\r\n";
+    s += L"    if ($tmpDir -and $tmpDir -ne (Split-Path -Parent $target)) { Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue }\r\n";
+    s += L"  }\r\n";
     s += L"}\r\n";
     s += L"try { Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue } catch {}\r\n";
     DiagWriteFile(script, s, true);
@@ -5632,34 +5685,39 @@ static DWORD WINAPI UpdateDownloadThread(LPVOID param)
 {
     UpdateDownloadJob* job = (UpdateDownloadJob*)param;
     std::wstring tag = job->tag, exeUrl = job->exeUrl, shaUrl = job->shaUrl;
+    std::wstring uiExeUrl = job->uiExeUrl, uiShaUrl = job->uiShaUrl;
+    bool restartUi = job->restartUi;
     delete job;
 
-    std::wstring err, tempDir, newFile;
-    std::string exeData, shaData;
-    if (!HttpGetUrl(exeUrl, 20u * 1024 * 1024, exeData, err))
+    std::wstring err, tempDir, newFile, newFileUi;
+    std::string exeData, uiData;
+    auto fetchVerified = [&](const std::wstring& url, const std::wstring& shaUrlIn, const wchar_t* label, std::string& data) -> bool
     {
-        if (err.empty()) err = L"下载更新失败";
-    }
-    else if (!HttpGetUrl(shaUrl, 1024 * 1024, shaData, err))
-    {
-        if (err.empty()) err = L"下载校验文件失败";
-    }
-    else
-    {
-        std::string expected = ExtractShaHex(shaData);
-        if (expected.size() != 64) err = L"校验文件格式无效";
-        else
+        std::wstring e;
+        if (!HttpGetUrl(url, 20u * 1024 * 1024, data, e))
         {
-            std::string actual = Sha256Hex(exeData);
-            if (actual.size() != 64) err = L"SHA-256 计算失败";
-            else
-            {
-                for (size_t i = 0; i < expected.size(); i++)
-                    if (expected[i] >= 'A' && expected[i] <= 'F') expected[i] = (char)(expected[i] - 'A' + 'a');
-                if (expected != actual) err = L"SHA-256 校验不一致，已中止更新";
-            }
+            err = std::wstring(L"下载") + label + L"失败" + (e.empty() ? L"" : (L"：" + e));
+            return false;
         }
-    }
+        std::string shaData;
+        if (!HttpGetUrl(shaUrlIn, 1024 * 1024, shaData, e))
+        {
+            err = std::wstring(L"下载") + label + L"校验文件失败" + (e.empty() ? L"" : (L"：" + e));
+            return false;
+        }
+        std::string expected = ExtractShaHex(shaData);
+        if (expected.size() != 64) { err = std::wstring(label) + L"校验文件格式无效"; return false; }
+        std::string actual = Sha256Hex(data);
+        if (actual.size() != 64) { err = std::wstring(label) + L"SHA-256 计算失败"; return false; }
+        for (size_t i = 0; i < expected.size(); i++)
+            if (expected[i] >= 'A' && expected[i] <= 'F') expected[i] = (char)(expected[i] - 'A' + 'a');
+        if (expected != actual) { err = std::wstring(label) + L"SHA-256 校验不一致，已中止更新"; return false; }
+        return true;
+    };
+
+    bool wantUi = !uiExeUrl.empty() && !uiShaUrl.empty();
+    if (!fetchVerified(exeUrl, shaUrl, L"引擎更新", exeData)) { /* err set */ }
+    else if (wantUi && !fetchVerified(uiExeUrl, uiShaUrl, L"界面更新", uiData)) { /* err set */ }
 
     if (err.empty())
     {
@@ -5685,8 +5743,17 @@ static DWORD WINAPI UpdateDownloadThread(LPVOID param)
             newFile = tempDir + L"\\" + baseName;
             if (!WriteBinaryFile(newFile, exeData))
             {
-                err = Fmt(L"写入更新文件失败 (%lu)", GetLastError());
+                err = Fmt(L"写入引擎更新文件失败 (%lu)", GetLastError());
                 newFile.clear();
+            }
+            else if (wantUi)
+            {
+                newFileUi = tempDir + L"\\MCHOSE-AutoSwitch-UI.exe";
+                if (!WriteBinaryFile(newFileUi, uiData))
+                {
+                    err = Fmt(L"写入界面更新文件失败 (%lu)", GetLastError());
+                    newFileUi.clear();
+                }
             }
         }
     }
@@ -5695,6 +5762,7 @@ static DWORD WINAPI UpdateDownloadThread(LPVOID param)
         DiagDeleteDir(tempDir);
         tempDir.clear();
         newFile.clear();
+        newFileUi.clear();
     }
 
     UpdateDownloadResult* res = new UpdateDownloadResult();
@@ -5702,6 +5770,8 @@ static DWORD WINAPI UpdateDownloadThread(LPVOID param)
     res->err = err;
     res->tempDir = tempDir;
     res->newFile = newFile;
+    res->newFileUi = newFileUi;
+    res->restartUi = restartUi;
     if (g_hWnd)
     {
         if (!PostMessageW(g_hWnd, WM_APP_UPDATE_DL, 0, (LPARAM)res))
@@ -5718,7 +5788,8 @@ static DWORD WINAPI UpdateDownloadThread(LPVOID param)
     return 0;
 }
 
-static void StartUpdateDownload(HWND hwnd, const std::wstring& tag, const std::wstring& exeUrl, const std::wstring& shaUrl)
+static void StartUpdateDownload(HWND hwnd, const std::wstring& tag, const std::wstring& exeUrl, const std::wstring& shaUrl,
+    const std::wstring& uiExeUrl, const std::wstring& uiShaUrl)
 {
     if (InterlockedExchange(&g_updateDownloading, 1) != 0)
     {
@@ -5730,6 +5801,9 @@ static void StartUpdateDownload(HWND hwnd, const std::wstring& tag, const std::w
     job->tag = tag;
     job->exeUrl = exeUrl;
     job->shaUrl = shaUrl;
+    job->uiExeUrl = uiExeUrl;
+    job->uiShaUrl = uiShaUrl;
+    job->restartUi = InterlockedCompareExchange(&g_uiPipeConnected, 0, 0) != 0;
     HANDLE th = CreateThread(NULL, 0, UpdateDownloadThread, job, 0, NULL);
     if (th) CloseHandle(th);
     else
@@ -7361,6 +7435,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 if (res->kind == 1)
                 {
                     std::wstring tag = res->tag, exeUrl = res->exeUrl, shaUrl = res->shaUrl;
+                    std::wstring uiExeUrl = res->uiExeUrl, uiShaUrl = res->uiShaUrl;
                     bool hasAssets = !exeUrl.empty() && !shaUrl.empty();
                     if (!hasAssets)
                     {
@@ -7371,11 +7446,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     }
                     else
                     {
+                        bool hasUiAssets = !uiExeUrl.empty() && !uiShaUrl.empty();
                         std::wstring m = L"发现新版本 " + tag + L"（当前 " + APP_VERSION + L"）。\n\n"
                             L"是否下载并自动安装更新？\n"
                             L"下载后会校验 SHA-256；安装时程序会短暂退出，替换完成后自动重启。";
+                        if (hasUiAssets) m += L"\n新版界面程序也会一并更新。";
                         if (MessageBoxW(hwnd, m.c_str(), L"检查更新", MB_YESNO | MB_ICONINFORMATION) == IDYES)
-                            StartUpdateDownload(hwnd, tag, exeUrl, shaUrl);
+                            StartUpdateDownload(hwnd, tag, exeUrl, shaUrl, uiExeUrl, uiShaUrl);
                     }
                 }
                 else if (!silent)
@@ -7404,7 +7481,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             else
             {
                 Log(L"更新下载完成，SHA-256 校验通过");
-                if (StartUpdateHelperAndExit(res->tempDir, res->newFile))
+                if (StartUpdateHelperAndExit(res->tempDir, res->newFile, res->newFileUi, res->restartUi))
                 {
                     delete res;
                     DestroyWindow(hwnd);

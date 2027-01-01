@@ -29,7 +29,7 @@ namespace MCHoseUi
         private TextBlock _txtConnState, _txtReceiver, _txtBattery, _txtDefault, _txtTarget, _txtPhoneState, _txtPhoneDetail, _txtPhoneHint;
         private Border _pauseBadge;
         private Button _btnPause, _btnBatteryNow, _btnTestSwitch, _btnRefreshDevices, _btnPhoneRefresh, _btnPhoneToggle;
-        private Button _btnMicMute, _btnSave, _btnCopyLog, _btnOpenDir, _btnDiag, _btnClassic, _btnLogToggle;
+        private Button _btnMicMute, _btnSave, _btnCopyLog, _btnOpenDir, _btnDiag, _btnClassic, _btnCheckUpdate, _btnLogToggle;
         private Button _btnPollMinus, _btnPollPlus, _btnBattMinus, _btnBattPlus;
         private TextBox _txtPollValue, _txtBattValue, _txtLog;
         private TextBlock _txtDirty, _txtToast, _txtMicName, _txtMicLevel, _txtMicVolPct, _txtMicBadge;
@@ -61,7 +61,9 @@ namespace MCHoseUi
         private string _phoneSelectedId = "";
         private string _endpointSig = null;
         private string _pendingEndpointSig = null;
-        private string _pendingEndpointJson = null;
+        private List<ComboItem> _offlineItems = new List<ComboItem>();
+        private List<ComboItem> _onlineItems = new List<ComboItem>();
+        private List<ComboItem> _phoneItems = new List<ComboItem>();
         private List<ComboItem> _pendingEndpoints = null;
         private string _phoneSig = "";
         private string _pendingPhoneSig = null;
@@ -205,6 +207,7 @@ namespace MCHoseUi
             _chkLowBattery = F<CheckBox>("ChkLowBattery");
             _chkAutoUpdate = F<CheckBox>("ChkAutoUpdate");
             _btnClassic = F<Button>("BtnClassic");
+            _btnCheckUpdate = F<Button>("BtnCheckUpdate");
             _btnSave = F<Button>("BtnSave");
             _txtDirty = F<TextBlock>("TxtDirty");
             _txtToast = F<TextBlock>("TxtToast");
@@ -554,7 +557,7 @@ namespace MCHoseUi
             };
             _btnTestSwitch.Click += delegate
             {
-                string oid = SelectedComboId(_cmbOffline);
+                string oid = SelectedComboId(_cmbOffline, _offlineItems);
                 if (string.IsNullOrEmpty(oid)) { Toast("请先选择目标扬声器", true); return; }
                 Dictionary<string, object> req = EngineClient.Cmd("test_switch");
                 req["offlineId"] = oid;
@@ -598,14 +601,22 @@ namespace MCHoseUi
                     _client.RequestState();
                 });
             };
-            _chkMicAuto.Click += OnSettingClick;
-            _chkPhoneAuto.Click += OnSettingClick;
-            _chkPhoneOffline.Click += OnSettingClick;
-            _chkPhoneReconnect.Click += OnSettingClick;
-            _chkAutoStart.Click += OnSettingClick;
-            _chkTrayBattery.Click += OnSettingClick;
-            _chkLowBattery.Click += OnSettingClick;
-            _chkAutoUpdate.Click += OnSettingClick;
+            _chkMicAuto.Checked += OnSettingClick;
+            _chkMicAuto.Unchecked += OnSettingClick;
+            _chkPhoneAuto.Checked += OnSettingClick;
+            _chkPhoneAuto.Unchecked += OnSettingClick;
+            _chkPhoneOffline.Checked += OnSettingClick;
+            _chkPhoneOffline.Unchecked += OnSettingClick;
+            _chkPhoneReconnect.Checked += OnSettingClick;
+            _chkPhoneReconnect.Unchecked += OnSettingClick;
+            _chkAutoStart.Checked += OnSettingClick;
+            _chkAutoStart.Unchecked += OnSettingClick;
+            _chkTrayBattery.Checked += OnSettingClick;
+            _chkTrayBattery.Unchecked += OnSettingClick;
+            _chkLowBattery.Checked += OnSettingClick;
+            _chkLowBattery.Unchecked += OnSettingClick;
+            _chkAutoUpdate.Checked += OnSettingClick;
+            _chkAutoUpdate.Unchecked += OnSettingClick;
 
             _btnMicMute.Click += delegate
             {
@@ -688,6 +699,14 @@ namespace MCHoseUi
                     ShowInfoDialog("导出诊断包", msg, isZip);
                 });
             };
+            _btnCheckUpdate.Click += delegate
+            {
+                _client.Request(EngineClient.Cmd("check_update"), delegate(Dictionary<string, object> r)
+                {
+                    if (!J.B(r, "ok", false)) { Toast(J.S(r, "error", "检查更新失败"), true); return; }
+                    Toast("正在检查更新…");
+                });
+            };
             _btnClassic.Click += delegate
             {
                 _client.Request(EngineClient.Cmd("open_classic"), delegate(Dictionary<string, object> r)
@@ -719,7 +738,9 @@ namespace MCHoseUi
         private void OnPhoneSelectionChanged(object sender, SelectionChangedEventArgs e)
         {
             if (_syncing) return;
-            ComboItem ci = _cmbPhone.SelectedItem as ComboItem;
+            int pidx = _cmbPhone.SelectedIndex;
+            if (pidx < 0 || pidx >= _phoneItems.Count) return;
+            ComboItem ci = _phoneItems[pidx];
             if (ci == null || string.IsNullOrEmpty(ci.Id)) return;
             if (ci.Id == _srvPhoneId) { _phoneSelectedId = ci.Id; return; }
             _phoneSelectedId = ci.Id;
@@ -854,19 +875,26 @@ namespace MCHoseUi
             MarkDirty();
         }
 
-        private static string SelectedComboId(ComboBox cb)
+        private static List<string> DisplayList(List<ComboItem> items)
         {
-            ComboItem ci = cb.SelectedItem as ComboItem;
-            return ci == null ? "" : (ci.Id ?? "");
+            List<string> names = new List<string>();
+            for (int i = 0; i < items.Count; i++) names.Add(items[i].Name);
+            return names;
         }
 
-        private static bool SelectComboById(ComboBox cb, string id)
+        private static string SelectedComboId(ComboBox cb, List<ComboItem> items)
+        {
+            int idx = cb.SelectedIndex;
+            if (idx < 0 || idx >= items.Count) return "";
+            return items[idx].Id ?? "";
+        }
+
+        private static bool SelectComboById(ComboBox cb, List<ComboItem> items, string id)
         {
             if (id == null) id = "";
-            for (int i = 0; i < cb.Items.Count; i++)
+            for (int i = 0; i < items.Count; i++)
             {
-                ComboItem ci = cb.Items[i] as ComboItem;
-                if (ci != null && (ci.Id ?? "") == id)
+                if ((items[i].Id ?? "") == id)
                 {
                     cb.SelectedIndex = i;
                     return true;
@@ -992,12 +1020,12 @@ namespace MCHoseUi
                 string upd = J.S(bat, "updated", "");
                 string bt;
                 if (bq) bt = "查询中…";
-                else if (bst == 26) bt = "休眠" + (upd.Length > 0 ? " · 更新于 " + upd : "");
+                else if (bst == 26) bt = "休眠" + (upd.Length > 0 ? " · " + upd : "");
                 else if (pct >= 0)
                 {
                     bt = pct + "%";
                     if (sname.Length > 0) bt += " · " + sname;
-                    if (upd.Length > 0) bt += " · 更新于 " + upd;
+                    if (upd.Length > 0) bt += " · " + upd;
                 }
                 else if (berr == 4) bt = "当前固件不支持";
                 else if (berr == 2) bt = "已暂停";
@@ -1146,19 +1174,33 @@ namespace MCHoseUi
         {
             if (_pendingEndpoints == null) return;
             if (_cmbOffline.IsDropDownOpen || _cmbOnline.IsDropDownOpen) return;
-            string curOff = SelectedComboId(_cmbOffline);
-            string curOn = SelectedComboId(_cmbOnline);
+            string curOff = SelectedComboId(_cmbOffline, _offlineItems);
+            string curOn = SelectedComboId(_cmbOnline, _onlineItems);
             string wantOff = (_dirty && curOff.Length > 0) ? curOff : _srvOfflineId;
             string wantOn = _dirty ? curOn : _srvOnlineId;
 
-            _syncing = true;
-            _cmbOffline.ItemsSource = _pendingEndpoints;
             List<ComboItem> onItems = new List<ComboItem>();
             onItems.Add(new ComboItem("", "自动识别 MCHOSE 耳机"));
             onItems.AddRange(_pendingEndpoints);
-            _cmbOnline.ItemsSource = onItems;
-            SelectComboById(_cmbOffline, wantOff);
-            SelectComboById(_cmbOnline, wantOn ?? "");
+
+            _syncing = true;
+            _offlineItems = _pendingEndpoints;
+            _onlineItems = onItems;
+            _cmbOffline.ItemsSource = DisplayList(_offlineItems);
+            _cmbOnline.ItemsSource = DisplayList(_onlineItems);
+            if (!SelectComboById(_cmbOffline, _offlineItems, wantOff))
+            {
+                int pick = -1;
+                if (string.IsNullOrEmpty(wantOff))
+                {
+                    for (int i = 0; i < _offlineItems.Count; i++)
+                    {
+                        if (_offlineItems[i].Name.IndexOf("MCHOSE", StringComparison.OrdinalIgnoreCase) < 0) { pick = i; break; }
+                    }
+                }
+                _cmbOffline.SelectedIndex = pick;
+            }
+            if (!SelectComboById(_cmbOnline, _onlineItems, wantOn ?? "")) _cmbOnline.SelectedIndex = 0;
             _syncing = false;
 
             _endpointSig = _pendingEndpointSig;
@@ -1170,11 +1212,12 @@ namespace MCHoseUi
         {
             if (_pendingPhoneItems == null) return;
             if (_cmbPhone.IsDropDownOpen) return;
-            string cur = SelectedComboId(_cmbPhone);
+            string cur = SelectedComboId(_cmbPhone, _phoneItems);
             string want = !string.IsNullOrEmpty(_phoneSelectedId) ? _phoneSelectedId : (cur.Length > 0 ? cur : _srvPhoneId);
             _syncing = true;
-            _cmbPhone.ItemsSource = _pendingPhoneItems;
-            if (!SelectComboById(_cmbPhone, want)) _cmbPhone.SelectedIndex = _pendingPhoneItems.Count > 0 ? 0 : -1;
+            _phoneItems = _pendingPhoneItems;
+            _cmbPhone.ItemsSource = DisplayList(_phoneItems);
+            if (!SelectComboById(_cmbPhone, _phoneItems, want)) _cmbPhone.SelectedIndex = _phoneItems.Count > 0 ? 0 : -1;
             _cmbPhone.IsEnabled = _pendingPhoneEnabled;
             _syncing = false;
             _phoneSig = _pendingPhoneSig;
@@ -1185,8 +1228,8 @@ namespace MCHoseUi
         private void ApplySettingsToControls(Dictionary<string, object> se)
         {
             _syncing = true;
-            if (!_cmbOffline.IsDropDownOpen) SelectComboById(_cmbOffline, _srvOfflineId);
-            if (!_cmbOnline.IsDropDownOpen) SelectComboById(_cmbOnline, _srvOnlineId ?? "");
+            if (!_cmbOffline.IsDropDownOpen) SelectComboById(_cmbOffline, _offlineItems, _srvOfflineId);
+            if (!_cmbOnline.IsDropDownOpen) SelectComboById(_cmbOnline, _onlineItems, _srvOnlineId ?? "");
             if (!_txtPollValue.IsKeyboardFocused) _txtPollValue.Text = _srvPollMs.ToString();
             if (!_txtBattValue.IsKeyboardFocused) _txtBattValue.Text = _srvBattMin.ToString();
             _chkAutoStart.IsChecked = J.B(se, "autoStart", false);
@@ -1208,8 +1251,8 @@ namespace MCHoseUi
             int poll = ParseInt(_txtPollValue.Text, _srvPollMs, 60, 3000);
             int batt = ParseInt(_txtBattValue.Text, _srvBattMin, 0, 1440);
             Dictionary<string, object> req = EngineClient.Cmd("save");
-            req["offlineId"] = SelectedComboId(_cmbOffline);
-            req["onlineId"] = SelectedComboId(_cmbOnline);
+            req["offlineId"] = SelectedComboId(_cmbOffline, _offlineItems);
+            req["onlineId"] = SelectedComboId(_cmbOnline, _onlineItems);
             req["pollMs"] = poll;
             req["batteryPollMin"] = batt;
             req["autoStart"] = _chkAutoStart.IsChecked == true;
@@ -1220,7 +1263,8 @@ namespace MCHoseUi
             req["phoneAudioAuto"] = _chkPhoneAuto.IsChecked == true;
             req["phoneAudioDisconnectOffline"] = _chkPhoneOffline.IsChecked == true;
             req["phoneAudioReconnectOnce"] = _chkPhoneReconnect.IsChecked == true;
-            ComboItem pi = _cmbPhone.SelectedItem as ComboItem;
+            int pIdx = _cmbPhone.SelectedIndex;
+            ComboItem pi = (pIdx >= 0 && pIdx < _phoneItems.Count) ? _phoneItems[pIdx] : null;
             if (pi != null && !string.IsNullOrEmpty(pi.Id))
             {
                 req["phoneAudioDeviceId"] = pi.Id;

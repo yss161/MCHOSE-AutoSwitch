@@ -504,18 +504,18 @@
                   <ColumnDefinition Width="*"/>
                   <ColumnDefinition Width="Auto"/>
                 </Grid.ColumnDefinitions>
-                <ComboBox x:Name="CmbOffline" Grid.Column="0" DisplayMemberPath="Name"/>
+                <ComboBox x:Name="CmbOffline" Grid.Column="0"/>
                 <Button x:Name="BtnRefreshDevices" Grid.Column="1" Style="{StaticResource BaseButton}" Content="刷新列表" Margin="8,0,0,0" MinWidth="82"/>
               </Grid>
               <TextBlock Text="耳机连上后切换到" Style="{StaticResource FieldLabel}"/>
-              <ComboBox x:Name="CmbOnline" DisplayMemberPath="Name" Margin="0,0,0,13"/>
+              <ComboBox x:Name="CmbOnline" Margin="0,0,0,11"/>
               <CheckBox x:Name="ChkMicAuto" Content="耳机连上自动切到 2.4G 麦克风并解除静音" Margin="0,0,0,6"/>
               <TextBlock Style="{StaticResource HintText}" Text="断开耳机或退出程序时，会自动恢复连接前的扬声器与麦克风；你手动切到其它设备时不会被抢回。"/>
             </StackPanel>
           </Border>
 
           <!-- 耳机麦克风 -->
-          <Border Style="{StaticResource CardStyle}">
+          <Border Style="{StaticResource CardStyle}" Margin="0">
             <StackPanel>
               <Grid Margin="0,0,0,6">
                 <TextBlock Text="耳机麦克风" Style="{StaticResource CardTitle}"/>
@@ -559,7 +559,7 @@
 
         <StackPanel Grid.Column="1" Margin="6,0,0,0">
           <!-- 手机蓝牙音频 -->
-          <Border Style="{StaticResource CardStyle}">
+          <Border Style="{StaticResource CardStyle}" Padding="16,12,16,12">
             <StackPanel>
               <Grid Margin="0,0,0,4">
                 <TextBlock Text="手机蓝牙音频" Style="{StaticResource CardTitle}"/>
@@ -571,63 +571,67 @@
                   <ColumnDefinition Width="*"/>
                   <ColumnDefinition Width="Auto"/>
                 </Grid.ColumnDefinitions>
-                <ComboBox x:Name="CmbPhone" Grid.Column="0" DisplayMemberPath="Name"/>
+                <ComboBox x:Name="CmbPhone" Grid.Column="0"/>
                 <Button x:Name="BtnPhoneRefresh" Grid.Column="1" Style="{StaticResource BaseButton}" Content="刷新" Margin="8,0,0,0" MinWidth="70"/>
               </Grid>
               <StackPanel Orientation="Horizontal" Margin="0,0,0,12">
                 <Button x:Name="BtnPhoneToggle" Style="{StaticResource PrimaryButton}" Content="立即连接" MinWidth="118"/>
                 <TextBlock x:Name="TxtPhoneHint" Style="{StaticResource HintText}" VerticalAlignment="Center" Margin="10,0,0,0" MaxWidth="240"/>
               </StackPanel>
-              <CheckBox x:Name="ChkPhoneAuto" Content="耳机连上时自动检测并连接手机" Margin="0,0,0,8"/>
-              <CheckBox x:Name="ChkPhoneOffline" Content="耳机断开时同时断开手机音频" Margin="0,0,0,8"/>
-              <CheckBox x:Name="ChkPhoneReconnect" Content="首次连接后自动断开重连一次（修复首次无声）" Margin="0,0,0,8"/>
-              <TextBlock Style="{StaticResource HintText}" Text="自动连接连续失败 3 次后，会等待检测到手机蓝牙连接再自动重试；首次无声通常是 A2DP 协商问题，勾选自动重连可修复。"/>
+              <CheckBox x:Name="ChkPhoneAuto" Content="耳机连上时自动检测并连接手机" ToolTip="自动连接连续失败 3 次后，会等待检测到手机蓝牙连接再自动重试" Margin="0,0,0,6"/>
+              <CheckBox x:Name="ChkPhoneOffline" Content="耳机断开时同时断开手机音频" Margin="0,0,0,6"/>
+              <CheckBox x:Name="ChkPhoneReconnect" Content="首次连接后自动断开重连一次（修复首次无声）" ToolTip="首次无声通常是 A2DP 协商问题，自动断开重连一次即可恢复" Margin="0,0,0,4"/>
             </StackPanel>
           </Border>
 
           <!-- 启动与运行 -->
-          <Border Style="{StaticResource CardStyle}">
+          <Border Style="{StaticResource CardStyle}" Padding="16,12,16,10" Margin="0">
             <StackPanel>
-              <TextBlock Text="启动与运行" Style="{StaticResource CardTitle}" Margin="0,0,0,11"/>
+              <TextBlock Text="启动与运行" Style="{StaticResource CardTitle}" Margin="0,0,0,9"/>
               <Grid Margin="0,0,0,9">
                 <Grid.ColumnDefinitions>
                   <ColumnDefinition Width="*"/>
-                  <ColumnDefinition Width="Auto"/>
-                </Grid.ColumnDefinitions>
-                <StackPanel Grid.Column="0" VerticalAlignment="Center">
-                  <TextBlock Text="检测间隔（ms）" Foreground="{DynamicResource TextPrimaryBrush}" FontSize="13"/>
-                  <TextBlock Text="60–3000，越小断连切换越快" Style="{StaticResource HintText}"/>
-                </StackPanel>
-                <Border Grid.Column="1" Background="{DynamicResource InputBgBrush}" BorderBrush="{DynamicResource InputBorderBrush}" BorderThickness="1" CornerRadius="8">
-                  <StackPanel Orientation="Horizontal">
-                    <Button x:Name="BtnPollMinus" Style="{StaticResource GhostButton}" Content="−" Width="30" Padding="0,4" FontSize="16" BorderThickness="0"/>
-                    <TextBox x:Name="TxtPollValue" Width="52" Text="100" TextAlignment="Center" BorderThickness="0" Background="Transparent" VerticalContentAlignment="Center" Padding="0,5"/>
-                    <Button x:Name="BtnPollPlus" Style="{StaticResource GhostButton}" Content="+" Width="30" Padding="0,4" FontSize="16" BorderThickness="0"/>
-                  </StackPanel>
-                </Border>
-              </Grid>
-              <Grid Margin="0,0,0,12">
-                <Grid.ColumnDefinitions>
                   <ColumnDefinition Width="*"/>
-                  <ColumnDefinition Width="Auto"/>
                 </Grid.ColumnDefinitions>
-                <StackPanel Grid.Column="0" VerticalAlignment="Center">
-                  <TextBlock Text="电量查询间隔（分钟）" Foreground="{DynamicResource TextPrimaryBrush}" FontSize="13"/>
-                  <TextBlock Text="0 = 关闭自动查询，仍可手动获取" Style="{StaticResource HintText}"/>
+                <StackPanel Grid.Column="0" Margin="0,0,6,0">
+                  <TextBlock Text="检测间隔（ms）" Foreground="{DynamicResource TextPrimaryBrush}" FontSize="13" ToolTip="60–3000，越小断连切换越快"/>
+                  <Border Background="{DynamicResource InputBgBrush}" BorderBrush="{DynamicResource InputBorderBrush}" BorderThickness="1" CornerRadius="8" HorizontalAlignment="Left" Margin="0,4,0,0">
+                    <StackPanel Orientation="Horizontal">
+                      <Button x:Name="BtnPollMinus" Style="{StaticResource GhostButton}" Content="−" Width="28" Padding="0,3" FontSize="16" BorderThickness="0"/>
+                      <TextBox x:Name="TxtPollValue" Width="48" Text="100" TextAlignment="Center" BorderThickness="0" Background="Transparent" VerticalContentAlignment="Center" Padding="0,4"/>
+                      <Button x:Name="BtnPollPlus" Style="{StaticResource GhostButton}" Content="+" Width="28" Padding="0,3" FontSize="16" BorderThickness="0"/>
+                    </StackPanel>
+                  </Border>
                 </StackPanel>
-                <Border Grid.Column="1" Background="{DynamicResource InputBgBrush}" BorderBrush="{DynamicResource InputBorderBrush}" BorderThickness="1" CornerRadius="8">
-                  <StackPanel Orientation="Horizontal">
-                    <Button x:Name="BtnBattMinus" Style="{StaticResource GhostButton}" Content="−" Width="30" Padding="0,4" FontSize="16" BorderThickness="0"/>
-                    <TextBox x:Name="TxtBattValue" Width="52" Text="15" TextAlignment="Center" BorderThickness="0" Background="Transparent" VerticalContentAlignment="Center" Padding="0,5"/>
-                    <Button x:Name="BtnBattPlus" Style="{StaticResource GhostButton}" Content="+" Width="30" Padding="0,4" FontSize="16" BorderThickness="0"/>
-                  </StackPanel>
-                </Border>
+                <StackPanel Grid.Column="1" Margin="6,0,0,0">
+                  <TextBlock Text="电量间隔（分钟）" Foreground="{DynamicResource TextPrimaryBrush}" FontSize="13" ToolTip="0–1440，0 = 关闭自动查询，仍可手动获取"/>
+                  <Border Background="{DynamicResource InputBgBrush}" BorderBrush="{DynamicResource InputBorderBrush}" BorderThickness="1" CornerRadius="8" HorizontalAlignment="Left" Margin="0,4,0,0">
+                    <StackPanel Orientation="Horizontal">
+                      <Button x:Name="BtnBattMinus" Style="{StaticResource GhostButton}" Content="−" Width="28" Padding="0,3" FontSize="16" BorderThickness="0"/>
+                      <TextBox x:Name="TxtBattValue" Width="48" Text="15" TextAlignment="Center" BorderThickness="0" Background="Transparent" VerticalContentAlignment="Center" Padding="0,4"/>
+                      <Button x:Name="BtnBattPlus" Style="{StaticResource GhostButton}" Content="+" Width="28" Padding="0,3" FontSize="16" BorderThickness="0"/>
+                    </StackPanel>
+                  </Border>
+                </StackPanel>
               </Grid>
-              <CheckBox x:Name="ChkAutoStart" Content="开机自动启动（登录后在托盘静默运行）" Margin="0,0,0,8"/>
-              <CheckBox x:Name="ChkTrayBattery" Content="托盘显示电量图标" Margin="0,0,0,8"/>
-              <CheckBox x:Name="ChkLowBattery" Content="低电量提醒（20% / 10%）" Margin="0,0,0,8"/>
-              <CheckBox x:Name="ChkAutoUpdate" Content="启动时每天检查一次更新（只提示，不自动安装）" Margin="0,0,0,8"/>
-              <Button x:Name="BtnClassic" Style="{StaticResource GhostButton}" Content="打开旧版界面（备用）" HorizontalAlignment="Left" Padding="0,4" Margin="0,2,0,0"/>
+              <Grid Margin="0,0,0,2">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="1*"/>
+                  <ColumnDefinition Width="1.25*"/>
+                </Grid.ColumnDefinitions>
+                <Grid.RowDefinitions>
+                  <RowDefinition Height="Auto"/>
+                  <RowDefinition Height="Auto"/>
+                </Grid.RowDefinitions>
+                <CheckBox x:Name="ChkAutoStart" Grid.Row="0" Grid.Column="0" Content="开机自动启动" ToolTip="登录 Windows 后在托盘静默运行，不弹窗" Margin="0,0,6,6"/>
+                <CheckBox x:Name="ChkTrayBattery" Grid.Row="0" Grid.Column="1" Content="托盘显示电量图标" Margin="0,0,0,6"/>
+                <CheckBox x:Name="ChkLowBattery" Grid.Row="1" Grid.Column="0" Content="低电量提醒" ToolTip="电量降到 20% / 10% 时弹出气泡提醒" Margin="0,0,6,4"/>
+                <CheckBox x:Name="ChkAutoUpdate" Grid.Row="1" Grid.Column="1" Content="启动时检查更新" ToolTip="每天启动后静默检查一次，只提示，不自动安装" Margin="0,0,0,4"/>
+              </Grid>
+              <StackPanel Orientation="Horizontal">
+                <Button x:Name="BtnCheckUpdate" Style="{StaticResource GhostButton}" Content="检查更新" Padding="0,3" Margin="0,0,14,0"/>
+                <Button x:Name="BtnClassic" Style="{StaticResource GhostButton}" Content="打开旧版界面（备用）" Padding="0,3" Margin="0,0,0,0"/>
+              </StackPanel>
             </StackPanel>
           </Border>
         </StackPanel>

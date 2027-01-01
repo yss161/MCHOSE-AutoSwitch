@@ -24,6 +24,7 @@ jobs:
             /win32icon:"CSharp\app.ico" /win32manifest:"CSharp\app.manifest" `
             /out:"MCHOSE-AutoSwitch.exe" `
             /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.Runtime.WindowsRuntime.dll `
+            /r:System.IO.Compression.dll /r:System.IO.Compression.FileSystem.dll `
             "CSharp\Program.cs" "CSharp\ui.cs"
           if ($LASTEXITCODE -ne 0) { throw "csc 编译失败" }
           Get-Item MCHOSE-AutoSwitch.exe | Select-Object Name, Length
@@ -48,10 +49,20 @@ jobs:
           if (-not $done) { throw '签名失败' }
           Get-AuthenticodeSignature "MCHOSE-AutoSwitch.exe" | Format-List Status, StatusMessage, @{n='Signer';e={$_.SignerCertificate.Subject}}
 
+      - name: 生成 SHA-256 校验文件
+        shell: pwsh
+        run: |
+          $name = 'MCHOSE-AutoSwitch.exe'
+          $hash = (Get-FileHash $name -Algorithm SHA256).Hash.ToLower()
+          [IO.File]::WriteAllText("$name.sha256", "$hash  $name`n", [Text.Encoding]::ASCII)
+          Get-Content "$name.sha256"
+
       - uses: actions/upload-artifact@v4
         with:
           name: MCHOSE-AutoSwitch-CSharp
-          path: MCHOSE-AutoSwitch.exe
+          path: |
+            MCHOSE-AutoSwitch.exe
+            MCHOSE-AutoSwitch.exe.sha256
           if-no-files-found: error
 
   cpp:
@@ -98,10 +109,20 @@ jobs:
           if (-not $done) { throw '签名失败' }
           Get-AuthenticodeSignature "MCHOSE-AutoSwitch-Cpp.exe" | Format-List Status, StatusMessage, @{n='Signer';e={$_.SignerCertificate.Subject}}
 
+      - name: 生成 SHA-256 校验文件
+        shell: pwsh
+        run: |
+          $name = 'MCHOSE-AutoSwitch-Cpp.exe'
+          $hash = (Get-FileHash $name -Algorithm SHA256).Hash.ToLower()
+          [IO.File]::WriteAllText("$name.sha256", "$hash  $name`n", [Text.Encoding]::ASCII)
+          Get-Content "$name.sha256"
+
       - uses: actions/upload-artifact@v4
         with:
           name: MCHOSE-AutoSwitch-Cpp
-          path: MCHOSE-AutoSwitch-Cpp.exe
+          path: |
+            MCHOSE-AutoSwitch-Cpp.exe
+            MCHOSE-AutoSwitch-Cpp.exe.sha256
           if-no-files-found: error
 
   release:
@@ -115,10 +136,12 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: 附加两版 exe
+      - name: 附加两版 exe 与校验文件
         uses: softprops/action-gh-release@v2
         with:
           files: |
             dist/MCHOSE-AutoSwitch.exe
+            dist/MCHOSE-AutoSwitch.exe.sha256
             dist/MCHOSE-AutoSwitch-Cpp.exe
+            dist/MCHOSE-AutoSwitch-Cpp.exe.sha256
           generate_release_notes: true

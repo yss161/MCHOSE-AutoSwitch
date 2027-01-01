@@ -135,8 +135,14 @@ namespace MchoseAutoSwitch
     internal class PillButton : Button
     {
         private readonly bool _primary;
-        private bool _hover, _down;
+        private bool _hover, _down, _alert;
         public int Radius = 8;
+
+        public bool Alert
+        {
+            get { return _alert; }
+            set { if (_alert != value) { _alert = value; Invalidate(); } }
+        }
 
         public PillButton(bool primary)
         {
@@ -188,6 +194,13 @@ namespace MchoseAutoSwitch
                 border = Color.FromArgb(0xE3, 0xE8, 0xEF);
                 text = Color.FromArgb(0xA4, 0xAC, 0xB8);
             }
+            else if (!_primary && _alert)
+            {
+                fill = _down ? Color.FromArgb(0xF7, 0xD9, 0xD5)
+                     : (_hover ? Color.FromArgb(0xFD, 0xEC, 0xEA) : Color.FromArgb(0xFD, 0xF0, 0xEE));
+                border = Color.FromArgb(0xE8, 0xA0, 0x97);
+                text = Color.FromArgb(0xC0, 0x39, 0x2B);
+            }
 
             using (GraphicsPath p = CardPanel.RoundRect(r, Radius))
             {
@@ -196,6 +209,208 @@ namespace MchoseAutoSwitch
             }
             TextRenderer.DrawText(g, Text, Font, r, text,
                 TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+        }
+    }
+
+    // ========================= 麦克风电平条 =========================
+    internal class MicLevelBar : Control
+    {
+        private float _level;
+
+        public MicLevelBar()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint
+                | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            BackColor = Color.White;
+        }
+
+        public void SetLevel(float level01, bool available)
+        {
+            float v = available ? level01 : 0f;
+            if (v < 0f) v = 0f;
+            if (v > 1f) v = 1f;
+            if (Math.Abs(v - _level) < 0.002f) return;
+            _level = v;
+            Invalidate();
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.Clear(BackColor);
+            Rectangle r = new Rectangle(0, 0, Width - 1, Height - 1);
+            if (r.Width <= 0 || r.Height <= 0) return;
+            int radius = Math.Max(1, r.Height / 2);
+            using (GraphicsPath path = CardPanel.RoundRect(r, radius))
+            {
+                using (SolidBrush tb = new SolidBrush(Color.FromArgb(0xE6, 0xEC, 0xF3))) g.FillPath(tb, path);
+                if (Enabled && _level > 0.001f)
+                {
+                    int fw = (int)Math.Round(r.Width * _level);
+                    if (fw < r.Height) fw = r.Height;
+                    if (fw > r.Width) fw = r.Width;
+                    Color fc = _level >= 0.85f
+                        ? Color.FromArgb(0xD9, 0x8A, 0x1F)
+                        : Color.FromArgb(0x2E, 0x94, 0x8C);
+                    GraphicsState st = g.Save();
+                    g.SetClip(path);
+                    using (SolidBrush fb = new SolidBrush(fc)) g.FillRectangle(fb, 0, 0, fw, Height);
+                    g.Restore(st);
+                }
+            }
+        }
+    }
+
+    // ========================= 自绘音量滑条 =========================
+    internal class VolumeSlider : Control
+    {
+        private int _value = 100;
+        private bool _drag, _hover;
+
+        public event EventHandler ValueChanged;
+
+        public VolumeSlider()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint
+                | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw
+                | ControlStyles.Selectable, true);
+            BackColor = Color.White;
+            TabStop = true;
+            Cursor = Cursors.Hand;
+        }
+
+        public int Value { get { return _value; } }
+        public bool Dragging { get { return _drag; } }
+
+        public void SetValueSilent(int v)
+        {
+            if (v < 0) v = 0;
+            if (v > 100) v = 100;
+            if (_value == v) return;
+            _value = v;
+            Invalidate();
+        }
+
+        private int Pad { get { return Dpi.S(8); } }
+
+        private void SetFromX(int x)
+        {
+            int pad = Pad;
+            int w = Width - pad * 2;
+            if (w <= 0) return;
+            int v = (int)Math.Round((x - pad) * 100.0 / w);
+            if (v < 0) v = 0;
+            if (v > 100) v = 100;
+            if (v == _value) return;
+            _value = v;
+            Invalidate();
+            if (ValueChanged != null) ValueChanged(this, EventArgs.Empty);
+        }
+
+        protected override void OnMouseEnter(EventArgs e) { _hover = true; Invalidate(); base.OnMouseEnter(e); }
+        protected override void OnMouseLeave(EventArgs e) { _hover = false; Invalidate(); base.OnMouseLeave(e); }
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            if (e.Button == MouseButtons.Left && Enabled)
+            {
+                Focus();
+                _drag = true;
+                Capture = true;
+                SetFromX(e.X);
+            }
+            base.OnMouseDown(e);
+        }
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            if (_drag) SetFromX(e.X);
+            base.OnMouseMove(e);
+        }
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            if (_drag)
+            {
+                _drag = false;
+                SetFromX(e.X);
+                if (Capture) Capture = false;
+                Invalidate();
+            }
+            base.OnMouseUp(e);
+        }
+        protected override void OnMouseWheel(MouseEventArgs e)
+        {
+            if (Enabled && e.Delta != 0)
+            {
+                int nv = _value + (e.Delta > 0 ? 2 : -2);
+                if (nv < 0) nv = 0;
+                if (nv > 100) nv = 100;
+                if (nv != _value)
+                {
+                    _value = nv;
+                    Invalidate();
+                    if (ValueChanged != null) ValueChanged(this, EventArgs.Empty);
+                }
+            }
+            base.OnMouseWheel(e);
+        }
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            int d = 0;
+            if (e.KeyCode == Keys.Left || e.KeyCode == Keys.Down) d = -2;
+            else if (e.KeyCode == Keys.Right || e.KeyCode == Keys.Up) d = 2;
+            else if (e.KeyCode == Keys.Home) d = -100;
+            else if (e.KeyCode == Keys.End) d = 100;
+            if (Enabled && d != 0)
+            {
+                int nv = _value + d;
+                if (nv < 0) nv = 0;
+                if (nv > 100) nv = 100;
+                if (nv != _value)
+                {
+                    _value = nv;
+                    Invalidate();
+                    if (ValueChanged != null) ValueChanged(this, EventArgs.Empty);
+                }
+                e.Handled = true;
+            }
+            base.OnKeyDown(e);
+        }
+        protected override void OnEnabledChanged(EventArgs e) { Invalidate(); base.OnEnabledChanged(e); }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.Clear(BackColor);
+            int pad = Pad;
+            int cy = Height / 2;
+            int th = Dpi.S(6);
+            int tw = Width - pad * 2;
+            if (tw <= 0) return;
+            Rectangle track = new Rectangle(pad, cy - th / 2, tw, th);
+            using (GraphicsPath path = CardPanel.RoundRect(track, Math.Max(1, th / 2)))
+            {
+                using (SolidBrush tb = new SolidBrush(Color.FromArgb(0xE3, 0xE9, 0xF1))) g.FillPath(tb, path);
+                int fw = (int)Math.Round(track.Width * _value / 100.0);
+                if (fw > 0)
+                {
+                    if (fw < th) fw = th;
+                    Color fc = Enabled ? Color.FromArgb(0x2E, 0x94, 0x8C) : Color.FromArgb(0xC5, 0xCD, 0xD8);
+                    GraphicsState st = g.Save();
+                    g.SetClip(path);
+                    using (SolidBrush fb = new SolidBrush(fc)) g.FillRectangle(fb, pad, cy - th / 2, fw, th);
+                    g.Restore(st);
+                }
+            }
+            float tx = pad + tw * (_value / 100f);
+            float rad = Dpi.S(8);
+            using (SolidBrush sh = new SolidBrush(Color.FromArgb(22, 0, 0, 0)))
+                g.FillEllipse(sh, tx - rad + 1, cy - rad + 1.5f, rad * 2, rad * 2);
+            using (SolidBrush tb = new SolidBrush(Color.White))
+                g.FillEllipse(tb, tx - rad, cy - rad, rad * 2, rad * 2);
+            Color edge = !Enabled ? Color.FromArgb(0xA8, 0xB2, 0xC0) : (_hover || _drag ? Color.FromArgb(0x20, 0x6E, 0x69) : Color.FromArgb(0x2E, 0x94, 0x8C));
+            using (Pen pen = new Pen(edge, Math.Max(1, Dpi.S(2))))
+                g.DrawEllipse(pen, tx - rad, cy - rad, rad * 2, rad * 2);
         }
     }
 
@@ -1059,6 +1274,24 @@ namespace MchoseAutoSwitch
         private Label _lblConflictTitle;
         private Label _lblConflictBody;
         private System.Windows.Forms.Timer _guardTimer;
+        private System.Windows.Forms.Timer _micTimer;
+        private MicLevelBar _micLevel;
+        private VolumeSlider _micVol;
+        private Label _lblMicStatus;
+        private Label _lblMicLevelPct;
+        private Label _lblMicVolPct;
+        private PillButton _btnMicMute;
+        private MicLevelMonitor _micMon;
+        private string _micId = "";
+        private bool _micTargetOk;
+        private bool _micMuted;
+        private bool _micMonFailed;
+        private int _micNextOpenTry;
+        private int _micTick;
+        private float _micSmooth;
+        private bool _micLogOpenOk, _micLogOpenFail;
+        private CheckBox _chkAutoUpdate;
+        private PillButton _btnDiag;
         private PillButton _btnSave, _btnTest, _btnRefresh, _btnLogDir, _btnBattery, _btnCopyLog;
         private PillButton _btnPhoneRefresh, _btnPhoneConnect;
         private Label _lblPhoneStatus;
@@ -1111,7 +1344,7 @@ namespace MchoseAutoSwitch
             StartPosition = FormStartPosition.CenterScreen;
             Font = F(9f);
             BackColor = BgColor;
-            ClientSize = new Size(Dpi.S(520), Dpi.S(838));
+            ClientSize = new Size(Dpi.S(520), Dpi.S(976));
 
             DoubleBuffered = true;
 
@@ -1245,9 +1478,84 @@ namespace MchoseAutoSwitch
             _btnRefresh.Click += delegate { LoadEndpoints(true); };
             card2.Controls.Add(_btnRefresh);
 
+            // ---------- 耳机麦克风（实时电平 + 音量 + 静音） ----------
+            CardPanel cardMic = new CardPanel();
+            B(cardMic, 16, 340, 488, 100);
+            Controls.Add(cardMic);
+
+            Label capMic = Caption("耳机麦克风");
+            B(capMic, 18, 12, 110, 16);
+            cardMic.Controls.Add(capMic);
+
+            _lblMicStatus = new Label();
+            _lblMicStatus.Font = F(8.5f);
+            _lblMicStatus.ForeColor = TextMuted;
+            _lblMicStatus.BackColor = Color.Transparent;
+            _lblMicStatus.TextAlign = ContentAlignment.MiddleRight;
+            _lblMicStatus.AutoEllipsis = true;
+            _lblMicStatus.Text = "当前：检测中…";
+            B(_lblMicStatus, 128, 11, 342, 18);
+            cardMic.Controls.Add(_lblMicStatus);
+
+            Label lMicLevel = Body("电平", 9f, TextSub);
+            B(lMicLevel, 18, 38, 36, 18);
+            cardMic.Controls.Add(lMicLevel);
+
+            _micLevel = new MicLevelBar();
+            B(_micLevel, 58, 40, 290, 14);
+            _micLevel.Enabled = false;
+            cardMic.Controls.Add(_micLevel);
+
+            _lblMicLevelPct = Body("—", 8.5f, TextMuted);
+            _lblMicLevelPct.TextAlign = ContentAlignment.MiddleRight;
+            B(_lblMicLevelPct, 354, 38, 44, 18);
+            cardMic.Controls.Add(_lblMicLevelPct);
+
+            Label lMicVol = Body("音量", 9f, TextSub);
+            B(lMicVol, 18, 68, 36, 20);
+            cardMic.Controls.Add(lMicVol);
+
+            _micVol = new VolumeSlider();
+            B(_micVol, 58, 66, 274, 24);
+            _micVol.Enabled = false;
+            _micVol.ValueChanged += delegate
+            {
+                _lblMicVolPct.Text = _micVol.Value + "%";
+                if (_micTargetOk && _micId.Length > 0)
+                {
+                    int hr = Audio.SetMicVolumePercent(_micId, _micVol.Value);
+                    if (hr != 0) Prefs.Log("[麦克风] 设置音量失败 0x" + hr.ToString("X8"));
+                }
+            };
+            cardMic.Controls.Add(_micVol);
+
+            _lblMicVolPct = Body("—", 9f, TextSub);
+            _lblMicVolPct.TextAlign = ContentAlignment.MiddleRight;
+            B(_lblMicVolPct, 336, 68, 38, 20);
+            cardMic.Controls.Add(_lblMicVolPct);
+
+            _btnMicMute = new PillButton(false);
+            _btnMicMute.Text = "静音";
+            _btnMicMute.Enabled = false;
+            B(_btnMicMute, 384, 64, 86, 28);
+            _btnMicMute.Click += delegate
+            {
+                if (!_micTargetOk || _micId.Length == 0) return;
+                bool target = !_micMuted;
+                int hr = Audio.SetMicMute(_micId, target);
+                if (hr == 0)
+                {
+                    _micMuted = target;
+                    Prefs.Log("[麦克风] " + (target ? "已手动静音（2.4G 耳机麦克风）" : "已手动取消静音（2.4G 耳机麦克风）"));
+                    RefreshMicCard();
+                }
+                else Prefs.Log("[麦克风] 切换静音失败 0x" + hr.ToString("X8"));
+            };
+            cardMic.Controls.Add(_btnMicMute);
+
             // ---------- 启动与运行 ----------
             CardPanel card3 = new CardPanel();
-            B(card3, 16, 340, 488, 156);
+            B(card3, 16, 450, 488, 184);
             Controls.Add(card3);
 
             Label capRun = Caption("启动与运行");
@@ -1357,11 +1665,46 @@ namespace MchoseAutoSwitch
             };
             B(_chkLowBattery, 206, 126, 260, 22);
             card3.Controls.Add(_chkLowBattery);
+
+            _chkAutoUpdate = new CheckBox();
+            _chkAutoUpdate.Text = "启动时每天检查一次更新（只提示，不自动安装）";
+            _chkAutoUpdate.Font = F(9f);
+            _chkAutoUpdate.ForeColor = TextMain;
+            _chkAutoUpdate.BackColor = Color.Transparent;
+            _chkAutoUpdate.Checked = Prefs.AutoUpdateCheck;
+            _chkAutoUpdate.CheckedChanged += delegate
+            {
+                Prefs.AutoUpdateCheck = _chkAutoUpdate.Checked;
+                Prefs.Save();
+                Prefs.Log("启动时自动检查更新 = " + (Prefs.AutoUpdateCheck ? "开" : "关"));
+            };
+            B(_chkAutoUpdate, 18, 154, 360, 22);
+            card3.Controls.Add(_chkAutoUpdate);
             _syncingToggles = false;
+
+            _btnDiag = new PillButton(false);
+            _btnDiag.Text = "导出诊断包";
+            B(_btnDiag, 274, 92, 90, 28);
+            _btnDiag.Click += delegate
+            {
+                try
+                {
+                    string p = Diagnostics.Export(_engine);
+                    MessageBox.Show(this, "诊断包已导出到：\n" + p + "\n\n只包含日志、脱敏配置和系统/音频诊断信息，不会上传到网络。",
+                        "导出诊断包", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                }
+                catch (Exception ex)
+                {
+                    Prefs.Log("导出诊断包失败: " + ex.Message);
+                    MessageBox.Show(this, "导出诊断包失败：" + ex.Message, "导出诊断包",
+                        MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                }
+            };
+            card3.Controls.Add(_btnDiag);
 
             // ---------- 手机蓝牙音频（A2DP Sink，辅助功能） ----------
             CardPanel card4 = new CardPanel();
-            B(card4, 16, 506, 488, 168);
+            B(card4, 16, 644, 488, 168);
             Controls.Add(card4);
 
             Label capPhone = Caption("手机蓝牙音频（A2DP Sink）");
@@ -1468,13 +1811,13 @@ namespace MchoseAutoSwitch
             // ---------- 按钮 ----------
             _btnSave = new PillButton(true);
             _btnSave.Text = "保存并应用";
-            B(_btnSave, 16, 684, 126, 38);
+            B(_btnSave, 16, 822, 126, 38);
             _btnSave.Click += delegate { SaveSettings(); };
             Controls.Add(_btnSave);
 
             _btnTest = new PillButton(false);
             _btnTest.Text = "立即切到所选设备";
-            B(_btnTest, 150, 684, 158, 38);
+            B(_btnTest, 150, 822, 158, 38);
             _btnTest.Click += delegate
             {
                 Endpoint ep = _cmbOffline.SelectedItem as Endpoint;
@@ -1486,7 +1829,7 @@ namespace MchoseAutoSwitch
 
             _btnCopyLog = new PillButton(false);
             _btnCopyLog.Text = "复制日志";
-            B(_btnCopyLog, 316, 684, 86, 38);
+            B(_btnCopyLog, 316, 822, 86, 38);
             _btnCopyLog.Click += delegate
             {
                 try
@@ -1500,7 +1843,7 @@ namespace MchoseAutoSwitch
 
             _btnLogDir = new PillButton(false);
             _btnLogDir.Text = "打开数据目录";
-            B(_btnLogDir, 410, 684, 94, 38);
+            B(_btnLogDir, 410, 822, 94, 38);
             _btnLogDir.Click += delegate
             {
                 try { System.Diagnostics.Process.Start("explorer.exe", "\"" + Prefs.Dir + "\""); } catch { }
@@ -1517,7 +1860,7 @@ namespace MchoseAutoSwitch
             _txtLog.ForeColor = Color.FromArgb(0x4A, 0x55, 0x63);
             _txtLog.Font = FontCache.Get("Consolas", 8.5f, FontStyle.Regular);
             _txtLog.WordWrap = false;
-            B(_txtLog, 16, 732, 488, 90);
+            B(_txtLog, 16, 870, 488, 90);
             Controls.Add(_txtLog);
 
             _engine.OnLog += OnEngineLog;
@@ -1558,6 +1901,11 @@ namespace MchoseAutoSwitch
             _guardTimer.Interval = 3000;
             _guardTimer.Tick += delegate { UpdateConflict(); };
             _guardTimer.Start();
+
+            _micMon = new MicLevelMonitor();
+            _micTimer = new System.Windows.Forms.Timer();
+            _micTimer.Interval = 50;
+            _micTimer.Tick += delegate { MicTimerTick(); };
         }
 
         protected override void OnShown(EventArgs e)
@@ -1568,6 +1916,40 @@ namespace MchoseAutoSwitch
             Update();
             // 控件真正显示后才能可靠滚动，这里再滚一次到底部
             ScrollLogToEnd();
+            RefreshMicCard();
+            if (_micTimer != null) _micTimer.Start();
+        }
+
+        protected override void OnVisibleChanged(EventArgs e)
+        {
+            base.OnVisibleChanged(e);
+            if (IsDisposed) return;
+            if (Visible && WindowState != FormWindowState.Minimized)
+            {
+                if (_micTimer != null && IsHandleCreated) _micTimer.Start();
+                RefreshMicCard();
+            }
+            else
+            {
+                if (_micTimer != null) _micTimer.Stop();
+                StopMicMonitor();
+            }
+        }
+
+        protected override void OnResize(EventArgs e)
+        {
+            base.OnResize(e);
+            if (IsDisposed) return;
+            if (WindowState == FormWindowState.Minimized)
+            {
+                if (_micTimer != null) _micTimer.Stop();
+                StopMicMonitor();
+            }
+            else if (Visible && IsHandleCreated)
+            {
+                if (_micTimer != null && !_micTimer.Enabled) _micTimer.Start();
+                RefreshMicCard();
+            }
         }
 
         protected override void OnFormClosed(FormClosedEventArgs e)
@@ -1577,6 +1959,8 @@ namespace MchoseAutoSwitch
             {
                 CloseDrop();
                 if (_guardTimer != null) { _guardTimer.Stop(); _guardTimer.Dispose(); _guardTimer = null; }
+                if (_micTimer != null) { _micTimer.Stop(); _micTimer.Dispose(); _micTimer = null; }
+                if (_micMon != null) { _micMon.Dispose(); _micMon = null; }
                 _engine.OnLog -= OnEngineLog;
                 _engine.OnState -= OnEngineState;
                 _engine.OnSwitched -= OnEngineSwitched;
@@ -1788,6 +2172,141 @@ namespace MchoseAutoSwitch
             _lblTarget.Text = "监控目标：" + TargetText();
             UpdateBatteryLabel();
             UpdatePhoneLabel();
+            RefreshMicCard();
+        }
+
+        // ---------- 耳机麦克风卡片 ----------
+        private void StopMicMonitor()
+        {
+            try { if (_micMon != null && _micMon.IsRunning) _micMon.Stop(); } catch { }
+            _micSmooth = 0f;
+            if (_micLevel != null) _micLevel.SetLevel(0f, false);
+            if (_lblMicLevelPct != null) _lblMicLevelPct.Text = "—";
+        }
+
+        private void RefreshMicCard()
+        {
+            if (IsDisposed || _lblMicStatus == null) return;
+            string cur = Audio.GetDefaultCaptureId();
+            bool ok = Audio.IsHeadsetMic(cur);
+            string prevId = _micId;
+            bool wasOk = _micTargetOk;
+            _micId = cur;
+            _micTargetOk = ok;
+
+            if (ok)
+            {
+                bool muted = false;
+                if (Audio.GetMicMute(cur, out muted) == 0) _micMuted = muted;
+                if (!_micVol.Dragging)
+                {
+                    int vol;
+                    if (Audio.GetMicVolumePercent(cur, out vol) == 0) _micVol.SetValueSilent(vol);
+                }
+            }
+            else
+            {
+                _micMuted = false;
+            }
+
+            if (!ok || cur != prevId || ok != wasOk)
+            {
+                try { if (_micMon != null && _micMon.IsRunning) _micMon.Stop(); } catch { }
+                _micSmooth = 0f;
+                _micMonFailed = false;
+                _micNextOpenTry = 0;
+                _micLogOpenOk = false;
+                _micLogOpenFail = false;
+            }
+
+            Color green = Color.FromArgb(0x10, 0x98, 0x6A);
+            Color orange = Color.FromArgb(0xC9, 0x7A, 0x16);
+            if (ok)
+            {
+                _lblMicStatus.Text = "当前：" + Audio.NameOfCapture(cur);
+                _lblMicStatus.ForeColor = green;
+            }
+            else if (string.IsNullOrEmpty(cur))
+            {
+                _lblMicStatus.Text = "未找到默认麦克风";
+                _lblMicStatus.ForeColor = TextMuted;
+            }
+            else
+            {
+                _lblMicStatus.Text = "当前默认不是耳机麦克风：" + Audio.NameOfCapture(cur);
+                _lblMicStatus.ForeColor = orange;
+            }
+
+            _micLevel.Enabled = ok;
+            _micVol.Enabled = ok;
+            _btnMicMute.Enabled = ok;
+            _btnMicMute.Text = _micMuted ? "取消静音" : "静音";
+            _btnMicMute.Alert = ok && _micMuted;
+            _lblMicVolPct.Text = ok ? (_micVol.Value + "%") : "—";
+            if (!ok)
+            {
+                _micLevel.SetLevel(0f, false);
+                _lblMicLevelPct.Text = "—";
+            }
+
+            if (ok && Visible && WindowState != FormWindowState.Minimized && _micTimer != null && !_micTimer.Enabled)
+                _micTimer.Start();
+        }
+
+        private void MicTimerTick()
+        {
+            if (IsDisposed || !Visible || WindowState == FormWindowState.Minimized) return;
+            _micTick++;
+            if (_micTick % 6 == 0) RefreshMicCard();
+            if (!_micTargetOk)
+            {
+                _micSmooth = 0f;
+                if (_micLevel != null) _micLevel.SetLevel(0f, false);
+                if (_lblMicLevelPct != null) _lblMicLevelPct.Text = "—";
+                return;
+            }
+            if (_micMon == null) return;
+            if (!_micMon.IsRunning)
+            {
+                int now = Environment.TickCount;
+                if (!_micMonFailed || unchecked(now - _micNextOpenTry) >= 0)
+                {
+                    if (_micMon.Start())
+                    {
+                        _micMonFailed = false;
+                        if (!_micLogOpenOk) { _micLogOpenOk = true; Prefs.Log("[麦克风] 实时电平采集已启动"); }
+                    }
+                    else
+                    {
+                        _micMonFailed = true;
+                        _micNextOpenTry = unchecked(now + 3000);
+                        if (!_micLogOpenFail) { _micLogOpenFail = true; Prefs.Log("[麦克风] 实时电平采集启动失败（waveIn=" + _micMon.LastError + "），3 秒后重试"); }
+                    }
+                }
+            }
+            if (_micMon.IsRunning)
+            {
+                float norm;
+                bool got = _micMon.Poll(out norm);
+                if (got)
+                {
+                    if (!_micMuted)
+                    {
+                        if (norm > _micSmooth) _micSmooth += (norm - _micSmooth) * 0.55f;
+                        else _micSmooth += (norm - _micSmooth) * 0.18f;
+                        if (_micSmooth < 0.001f) _micSmooth = 0f;
+                    }
+                    else _micSmooth *= 0.5f;
+                }
+                float disp = _micMuted ? 0f : _micSmooth;
+                if (_micLevel != null) _micLevel.SetLevel(disp, true);
+                if (_lblMicLevelPct != null) _lblMicLevelPct.Text = ((int)Math.Round(disp * 100f)) + "%";
+            }
+            else
+            {
+                if (_micLevel != null) _micLevel.SetLevel(0f, false);
+                if (_lblMicLevelPct != null) _lblMicLevelPct.Text = "—";
+            }
         }
 
         private void UpdatePhoneLabel()
@@ -2030,7 +2549,7 @@ namespace MchoseAutoSwitch
         private void ApplyDpiLayout()
         {
             ApplyDpiTo(this);
-            ClientSize = new Size(Dpi.S(520), Dpi.S(838));
+            ClientSize = new Size(Dpi.S(520), Dpi.S(976));
             Invalidate(true);
         }
 
@@ -2130,6 +2649,7 @@ namespace MchoseAutoSwitch
             Prefs.PhoneAudioAuto = _chkPhoneAuto.Checked;
             Prefs.PhoneAudioDisconnectOffline = _chkPhoneOffline.Checked;
             Prefs.MicAutoSwitch = _chkMicAuto.Checked;
+            if (_chkAutoUpdate != null) Prefs.AutoUpdateCheck = _chkAutoUpdate.Checked;
             PhoneDevice psel = _cmbPhone.SelectedItem as PhoneDevice;
             if (psel != null && psel.Id.Length > 0 && psel.Name.IndexOf("不可用") < 0)
             {

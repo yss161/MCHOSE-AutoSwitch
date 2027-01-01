@@ -3,10 +3,12 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Text;
+using System.Globalization;
 using System.IO;
 using System.Net;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -18,7 +20,7 @@ namespace MchoseAutoSwitch
     // ========================= 版本信息 =========================
     internal static class AppInfo
     {
-        public const string Version = "v1.2.0";
+        public const string Version = "v1.3.0";
         public const string ReleaseUrl = "https://github.com/yss161/MCHOSE-AutoSwitch/releases/latest";
         public const string LatestApi = "https://api.github.com/repos/yss161/MCHOSE-AutoSwitch/releases/latest";
 
@@ -82,6 +84,9 @@ namespace MchoseAutoSwitch
         public static string MicRestoreName = "";
         // 辅助功能：耳机连上时自动切换到耳机麦克风并解除静音
         public static bool MicAutoSwitch = true;
+        // 自动更新：启动时每天检查一次（只提示，不自动安装）；记录上次检查日期避免同一天重复
+        public static bool AutoUpdateCheck = true;
+        public static string LastUpdateCheck = "";
 
         public static void Init()
         {
@@ -119,6 +124,8 @@ namespace MchoseAutoSwitch
                     else if (k == "MicRestoreId") MicRestoreId = v;
                     else if (k == "MicRestoreName") MicRestoreName = v;
                     else if (k == "MicAutoSwitch") MicAutoSwitch = (v != "0");
+                    else if (k == "AutoUpdateCheck") AutoUpdateCheck = (v != "0");
+                    else if (k == "LastUpdateCheck") LastUpdateCheck = v;
                 }
             }
             catch { }
@@ -151,6 +158,8 @@ namespace MchoseAutoSwitch
                 sb.AppendLine("MicRestoreId=" + MicRestoreId);
                 sb.AppendLine("MicRestoreName=" + MicRestoreName);
                 sb.AppendLine("MicAutoSwitch=" + (MicAutoSwitch ? "1" : "0"));
+                sb.AppendLine("AutoUpdateCheck=" + (AutoUpdateCheck ? "1" : "0"));
+                sb.AppendLine("LastUpdateCheck=" + LastUpdateCheck);
                 File.WriteAllText(IniPath, sb.ToString(), Encoding.UTF8);
             }
             catch { }
@@ -786,6 +795,288 @@ namespace MchoseAutoSwitch
             int hr = GetMicMuteRaw(id, out muted);
             if (hr != 0) return "未知";
             return muted ? "已静音" : "已开启";
+        }
+
+        // ---------- 耳机麦克风卡片：音量/静音读写（只在点击/拖动时调用） ----------
+        private static int SetMicVolumeRaw(string id, float scalar)
+        {
+            IMMDeviceEnumerator en = null;
+            IMMDevice dev = null;
+            IntPtr pVol = IntPtr.Zero;
+            IAudioEndpointVolume vol = null;
+            try
+            {
+                en = (IMMDeviceEnumerator)new MMDeviceEnumerator();
+                int hr = en.GetDevice(id, out dev);
+                if (hr != 0 || dev == null) return hr != 0 ? hr : -1;
+                Guid iid = typeof(IAudioEndpointVolume).GUID;
+                hr = dev.Activate(ref iid, 23, IntPtr.Zero, out pVol);
+                if (hr != 0 || pVol == IntPtr.Zero) return hr != 0 ? hr : -1;
+                vol = (IAudioEndpointVolume)Marshal.GetObjectForIUnknown(pVol);
+                Guid ctx = Guid.Empty;
+                return vol.SetMasterVolumeLevelScalar(scalar, ref ctx);
+            }
+            catch { return -1; }
+            finally
+            {
+                if (vol != null) Marshal.ReleaseComObject(vol);
+                if (pVol != IntPtr.Zero) Marshal.Release(pVol);
+                if (dev != null) Marshal.ReleaseComObject(dev);
+                if (en != null) Marshal.ReleaseComObject(en);
+            }
+        }
+
+        private static int GetMicVolumeRaw(string id, out float scalar)
+        {
+            scalar = 0f;
+            IMMDeviceEnumerator en = null;
+            IMMDevice dev = null;
+            IntPtr pVol = IntPtr.Zero;
+            IAudioEndpointVolume vol = null;
+            try
+            {
+                en = (IMMDeviceEnumerator)new MMDeviceEnumerator();
+                int hr = en.GetDevice(id, out dev);
+                if (hr != 0 || dev == null) return hr != 0 ? hr : -1;
+                Guid iid = typeof(IAudioEndpointVolume).GUID;
+                hr = dev.Activate(ref iid, 23, IntPtr.Zero, out pVol);
+                if (hr != 0 || pVol == IntPtr.Zero) return hr != 0 ? hr : -1;
+                vol = (IAudioEndpointVolume)Marshal.GetObjectForIUnknown(pVol);
+                return vol.GetMasterVolumeLevelScalar(out scalar);
+            }
+            catch { return -1; }
+            finally
+            {
+                if (vol != null) Marshal.ReleaseComObject(vol);
+                if (pVol != IntPtr.Zero) Marshal.Release(pVol);
+                if (dev != null) Marshal.ReleaseComObject(dev);
+                if (en != null) Marshal.ReleaseComObject(en);
+            }
+        }
+
+        public static int GetMicVolumePercent(string id, out int percent)
+        {
+            percent = 0;
+            float sc;
+            int hr = GetMicVolumeRaw(id, out sc);
+            if (hr != 0) return hr;
+            int p = (int)Math.Round(sc * 100f);
+            if (p < 0) p = 0;
+            if (p > 100) p = 100;
+            percent = p;
+            return 0;
+        }
+
+        public static int SetMicVolumePercent(string id, int percent)
+        {
+            if (percent < 0) percent = 0;
+            if (percent > 100) percent = 100;
+            return SetMicVolumeRaw(id, percent / 100f);
+        }
+
+        public static int GetMicMute(string id, out bool mute)
+        {
+            return GetMicMuteRaw(id, out mute);
+        }
+
+        public static int SetMicMute(string id, bool mute)
+        {
+            return SetMicMuteRaw(id, mute);
+        }
+    }
+
+    // ========================= 耳机麦克风实时电平采集 =========================
+    // 仅在主界面可见且当前默认录音设备是 MCHOSE 2.4G 麦克风时运行；
+    // 用 winmm waveIn 开 16kHz/16bit/单声道小缓冲，轮询 DONE 标志算 RMS，不占独立线程。
+    internal sealed class MicLevelMonitor : IDisposable
+    {
+        [StructLayout(LayoutKind.Sequential)]
+        private struct WAVEFORMATEX
+        {
+            public ushort wFormatTag;
+            public ushort nChannels;
+            public uint nSamplesPerSec;
+            public uint nAvgBytesPerSec;
+            public ushort nBlockAlign;
+            public ushort wBitsPerSample;
+            public ushort cbSize;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct WAVEHDR
+        {
+            public IntPtr lpData;
+            public uint dwBufferLength;
+            public uint dwBytesRecorded;
+            public IntPtr dwUser;
+            public uint dwFlags;
+            public uint dwLoops;
+            public IntPtr lpNext;
+            public IntPtr reserved;
+        }
+
+        [DllImport("winmm.dll")]
+        private static extern int waveInOpen(out IntPtr hwi, UIntPtr deviceId, ref WAVEFORMATEX fmt, IntPtr callback, IntPtr instance, int flags);
+        [DllImport("winmm.dll")]
+        private static extern int waveInPrepareHeader(IntPtr hwi, IntPtr hdr, uint size);
+        [DllImport("winmm.dll")]
+        private static extern int waveInUnprepareHeader(IntPtr hwi, IntPtr hdr, uint size);
+        [DllImport("winmm.dll")]
+        private static extern int waveInAddBuffer(IntPtr hwi, IntPtr hdr, uint size);
+        [DllImport("winmm.dll")]
+        private static extern int waveInStart(IntPtr hwi);
+        [DllImport("winmm.dll")]
+        private static extern int waveInStop(IntPtr hwi);
+        [DllImport("winmm.dll")]
+        private static extern int waveInReset(IntPtr hwi);
+        [DllImport("winmm.dll")]
+        private static extern int waveInClose(IntPtr hwi);
+
+        private const int BufSamples = 800;          // 50ms @ 16kHz mono 16bit
+        private const int BufBytes = BufSamples * 2;
+        private const uint WHDR_DONE = 0x00000001;
+
+        private IntPtr _hwi = IntPtr.Zero;
+        private IntPtr _hdrs = IntPtr.Zero;
+        private readonly IntPtr[] _data = new IntPtr[2];
+        private readonly IntPtr[] _hdrPtr = new IntPtr[2];
+        private readonly bool[] _prepared = new bool[2];
+        private readonly byte[] _readBuf = new byte[BufBytes];
+        private int _hdrSize;
+
+        public bool IsRunning { get { return _hwi != IntPtr.Zero; } }
+        public int LastError = 0;
+
+        public bool Start()
+        {
+            Stop();
+            LastError = 0;
+            try
+            {
+                WAVEFORMATEX fmt = new WAVEFORMATEX();
+                fmt.wFormatTag = 1;
+                fmt.nChannels = 1;
+                fmt.nSamplesPerSec = 16000;
+                fmt.wBitsPerSample = 16;
+                fmt.nBlockAlign = 2;
+                fmt.nAvgBytesPerSec = 32000;
+                IntPtr h;
+                int r = waveInOpen(out h, new UIntPtr(0xFFFFFFFF), ref fmt, IntPtr.Zero, IntPtr.Zero, 0); // WAVE_MAPPER, CALLBACK_NULL
+                if (r != 0 || h == IntPtr.Zero) { LastError = r != 0 ? r : -1; return false; }
+                _hwi = h;
+                _hdrSize = Marshal.SizeOf(typeof(WAVEHDR));
+                _hdrs = Marshal.AllocHGlobal(_hdrSize * 2);
+                for (int i = 0; i < 2; i++)
+                {
+                    _data[i] = Marshal.AllocHGlobal(BufBytes);
+                    _hdrPtr[i] = new IntPtr(_hdrs.ToInt64() + _hdrSize * i);
+                    WAVEHDR hdr = new WAVEHDR();
+                    hdr.lpData = _data[i];
+                    hdr.dwBufferLength = BufBytes;
+                    Marshal.StructureToPtr(hdr, _hdrPtr[i], false);
+                    r = waveInPrepareHeader(_hwi, _hdrPtr[i], (uint)_hdrSize);
+                    if (r != 0) { LastError = r; Stop(); return false; }
+                    _prepared[i] = true;
+                    r = waveInAddBuffer(_hwi, _hdrPtr[i], (uint)_hdrSize);
+                    if (r != 0) { LastError = r; Stop(); return false; }
+                }
+                r = waveInStart(_hwi);
+                if (r != 0) { LastError = r; Stop(); return false; }
+                return true;
+            }
+            catch
+            {
+                LastError = -1;
+                Stop();
+                return false;
+            }
+        }
+
+        public void Stop()
+        {
+            try
+            {
+                if (_hwi != IntPtr.Zero)
+                {
+                    waveInStop(_hwi);
+                    waveInReset(_hwi);
+                    for (int i = 0; i < 2; i++)
+                    {
+                        if (_prepared[i] && _hdrPtr[i] != IntPtr.Zero)
+                            waveInUnprepareHeader(_hwi, _hdrPtr[i], (uint)_hdrSize);
+                        _prepared[i] = false;
+                    }
+                    waveInClose(_hwi);
+                }
+            }
+            catch { }
+            finally
+            {
+                _hwi = IntPtr.Zero;
+                for (int i = 0; i < 2; i++)
+                {
+                    if (_data[i] != IntPtr.Zero) { try { Marshal.FreeHGlobal(_data[i]); } catch { } _data[i] = IntPtr.Zero; }
+                    _hdrPtr[i] = IntPtr.Zero;
+                    _prepared[i] = false;
+                }
+                if (_hdrs != IntPtr.Zero) { try { Marshal.FreeHGlobal(_hdrs); } catch { } _hdrs = IntPtr.Zero; }
+            }
+        }
+
+        // 取走已完成缓冲并重新入队；有数据返回 true，level01 为按 dB 映射并限幅后的 0~1
+        public bool Poll(out float level01)
+        {
+            level01 = 0f;
+            if (_hwi == IntPtr.Zero || _hdrs == IntPtr.Zero) return false;
+            bool got = false;
+            double sumSq = 0;
+            long total = 0;
+            try
+            {
+                for (int i = 0; i < 2; i++)
+                {
+                    if (_hdrPtr[i] == IntPtr.Zero) continue;
+                    WAVEHDR hdr = (WAVEHDR)Marshal.PtrToStructure(_hdrPtr[i], typeof(WAVEHDR));
+                    if ((hdr.dwFlags & WHDR_DONE) == 0) continue;
+                    long n = hdr.dwBytesRecorded / 2;
+                    long max = hdr.dwBufferLength / 2;
+                    if (n > max) n = max;
+                    if (n > BufSamples) n = BufSamples;
+                    if (n > 0)
+                    {
+                        Marshal.Copy(hdr.lpData, _readBuf, 0, (int)(n * 2));
+                        for (long k = 0; k < n; k++)
+                        {
+                            short s = (short)(_readBuf[k * 2] | (_readBuf[k * 2 + 1] << 8));
+                            double v = s / 32768.0;
+                            sumSq += v * v;
+                        }
+                    }
+                    total += n;
+                    hdr.dwFlags &= ~WHDR_DONE;   // 只清除 DONE，保留 WHDR_PREPARED，否则重新入队会报 WAVERR_UNPREPARED
+                    hdr.dwBytesRecorded = 0;
+                    hdr.dwLoops = 0;
+                    Marshal.StructureToPtr(hdr, _hdrPtr[i], false);
+                    int r = waveInAddBuffer(_hwi, _hdrPtr[i], (uint)_hdrSize);
+                    if (r != 0) LastError = r;
+                    got = true;
+                }
+            }
+            catch { return false; }
+            if (!got || total <= 0) return got;
+            double rms = Math.Sqrt(sumSq / total);
+            if (rms <= 0.00001) { level01 = 0f; return true; }
+            double db = 20.0 * Math.Log10(rms);
+            double norm = (db + 60.0) / 60.0;   // -60dBFS ~ 0dBFS 映射到 0~1
+            if (norm < 0) norm = 0;
+            if (norm > 1) norm = 1;
+            level01 = (float)norm;
+            return true;
+        }
+
+        public void Dispose()
+        {
+            Stop();
         }
     }
 
@@ -2017,6 +2308,170 @@ namespace MchoseAutoSwitch
         }
     }
 
+    // ========================= 诊断包导出 =========================
+    // 一次性把日志、脱敏配置、系统/音频诊断写入桌面 zip；不联网上传、不录音频内容。
+    internal static class Diagnostics
+    {
+        public static string Export(Engine engine)
+        {
+            string tmp = Path.Combine(Path.GetTempPath(), "MCHOSE-Diag-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tmp);
+            try
+            {
+                // 日志（含轮转的旧日志）
+                CopyShared(Prefs.LogPath, Path.Combine(tmp, "app.log"));
+                CopyShared(Prefs.LogPath + ".1", Path.Combine(tmp, "app.log.1"));
+
+                // 脱敏配置：手机设备 ID / 名称不导出
+                StringBuilder cfg = new StringBuilder();
+                cfg.AppendLine("# MCHOSE-AutoSwitch 配置（敏感字段已脱敏）");
+                try
+                {
+                    if (File.Exists(Prefs.IniPath))
+                    {
+                        foreach (string raw in File.ReadAllLines(Prefs.IniPath, Encoding.UTF8))
+                        {
+                            string line = raw;
+                            int eq = line.IndexOf('=');
+                            if (eq > 0)
+                            {
+                                string k = line.Substring(0, eq).Trim();
+                                if (k == "PhoneAudioDeviceId" || k == "PhoneAudioDeviceName")
+                                    line = k + "=<已脱敏>";
+                            }
+                            cfg.AppendLine(line);
+                        }
+                    }
+                }
+                catch (Exception ex) { cfg.AppendLine("# 读取配置失败: " + ex.Message); }
+                File.WriteAllText(Path.Combine(tmp, "settings-redacted.ini"), cfg.ToString(), new UTF8Encoding(true));
+
+                // 系统信息
+                StringBuilder sys = new StringBuilder();
+                sys.AppendLine("导出时间: " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+                sys.AppendLine("程序版本: " + AppInfo.Version + " (C# WinForms 版)");
+                sys.AppendLine("系统: " + OsDescription());
+                sys.AppendLine("64位系统: " + Environment.Is64BitOperatingSystem + " / 64位进程: " + Environment.Is64BitProcess);
+                sys.AppendLine("区域: " + System.Globalization.CultureInfo.CurrentCulture.Name);
+                File.WriteAllText(Path.Combine(tmp, "system.txt"), sys.ToString(), new UTF8Encoding(true));
+
+                // 音频与运行状态
+                StringBuilder au = new StringBuilder();
+                string defOut = Audio.GetDefaultId();
+                string defCap = Audio.GetDefaultCaptureId();
+                au.AppendLine("== 默认设备 ==");
+                au.AppendLine("默认播放: " + Audio.NameOf(defOut));
+                au.AppendLine("  端点ID: " + defOut);
+                au.AppendLine("默认录音: " + Audio.NameOfCapture(defCap));
+                au.AppendLine("  端点ID: " + defCap);
+                au.AppendLine("默认播放是 MCHOSE 耳机: " + Audio.IsHeadset(defOut));
+                au.AppendLine("默认录音是 MCHOSE 2.4G 麦克风: " + Audio.IsHeadsetMic(defCap));
+                au.AppendLine("默认录音是任一 MCHOSE 录音端点: " + Audio.IsAnyMchoseCapture(defCap));
+                string hsOut = Audio.FindHeadsetId();
+                string hsMic = Audio.FindHeadsetMicId();
+                au.AppendLine("自动识别耳机输出端点: " + (string.IsNullOrEmpty(hsOut) ? "(未找到)" : Audio.NameOf(hsOut) + "  " + hsOut));
+                au.AppendLine("自动识别耳机麦克风端点: " + (string.IsNullOrEmpty(hsMic) ? "(未找到)" : Audio.NameOfCapture(hsMic) + "  " + hsMic));
+                if (!string.IsNullOrEmpty(defCap))
+                {
+                    bool muted;
+                    int hm = Audio.GetMicMute(defCap, out muted);
+                    int mv; int vhr = Audio.GetMicVolumePercent(defCap, out mv);
+                    au.AppendLine("默认录音静音状态: " + (hm == 0 ? (muted ? "已静音" : "已开启") : "读取失败(0x" + hm.ToString("X8") + ")"));
+                    au.AppendLine("默认录音音量: " + (vhr == 0 ? mv + "%" : "读取失败(0x" + vhr.ToString("X8") + ")"));
+                }
+                au.AppendLine();
+                au.AppendLine("== 枚举到的播放端点 ==");
+                foreach (Endpoint ep in Audio.ListRender())
+                    au.AppendLine((ep.Active ? "[活动] " : "[停用] ") + ep.Name + "  " + ep.Id);
+                au.AppendLine();
+                au.AppendLine("== 枚举到的录音端点 ==");
+                foreach (Endpoint ep in Audio.ListCapture())
+                    au.AppendLine((ep.Active ? "[活动] " : "[停用] ") + ep.Name + "  " + ep.Id);
+                au.AppendLine();
+                au.AppendLine("== 运行状态 ==");
+                au.AppendLine("耳机: " + (engine == null ? "?" : (engine.Online == true ? "已连接" : (engine.Online == false ? "已断开" : "检测中"))));
+                au.AppendLine("接收器: " + (engine == null ? "?" : (engine.ReceiverOnline == true ? "已连接" : (engine.ReceiverOnline == false ? "未检测到" : "检测中"))));
+                au.AppendLine("监控暂停: " + Prefs.PauseMonitor);
+                if (engine != null)
+                {
+                    au.AppendLine("电量: " + (engine.BatteryPercent >= 0 ? engine.BatteryPercent + "% 状态=" + engine.BatteryStatus + " " + Engine.BatteryStatusName(engine.BatteryStatus) : "暂无") +
+                        (engine.BatteryError == Engine.BattErrUnsupported ? "（不支持）" : ""));
+                    au.AppendLine("手机音频状态: " + (engine.Phone == null ? "?" : engine.Phone.Status + " " + (engine.Phone.Detail ?? "") + " 设备=" + (Prefs.PhoneAudioDeviceName.Length > 0 ? "<已脱敏>" : "")));
+                }
+                au.AppendLine("麦克风联动: " + Prefs.MicAutoSwitch + " / 手机音频自动连接: " + Prefs.PhoneAudioAuto +
+                    " / 耳机关机断开手机音频: " + Prefs.PhoneAudioDisconnectOffline + " / 自动更新检查: " + Prefs.AutoUpdateCheck);
+                au.AppendLine("检测间隔: " + Prefs.PollMs + " ms / 电量间隔: " + Prefs.BatteryPollMin + " 分钟");
+                File.WriteAllText(Path.Combine(tmp, "audio.txt"), au.ToString(), new UTF8Encoding(true));
+
+                string desktop = "";
+                try { desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory); } catch { }
+                if (string.IsNullOrEmpty(desktop) || !Directory.Exists(desktop)) desktop = Prefs.Dir;
+                if (!Directory.Exists(desktop)) Directory.CreateDirectory(desktop);
+                string stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss");
+                string zip = Path.Combine(desktop, "MCHOSE-Diag-" + stamp + ".zip");
+                int n = 2;
+                while (File.Exists(zip))
+                {
+                    zip = Path.Combine(desktop, "MCHOSE-Diag-" + stamp + "-" + n + ".zip");
+                    n++;
+                }
+                System.IO.Compression.ZipFile.CreateFromDirectory(tmp, zip);
+                Prefs.Log("诊断包已导出：" + zip);
+                return zip;
+            }
+            finally
+            {
+                try { if (Directory.Exists(tmp)) Directory.Delete(tmp, true); } catch { }
+            }
+        }
+
+        private static string OsDescription()
+        {
+            try
+            {
+                using (RegistryKey k = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion", false))
+                {
+                    if (k != null)
+                    {
+                        object p = k.GetValue("ProductName");
+                        object dv = k.GetValue("DisplayVersion");
+                        object b = k.GetValue("CurrentBuildNumber");
+                        object ubr = k.GetValue("UBR");
+                        return (p == null ? "Windows" : p.ToString())
+                            + (dv == null ? "" : " " + dv)
+                            + (b == null ? "" : " (Build " + b + (ubr == null ? "" : "." + ubr) + ")");
+                    }
+                }
+            }
+            catch { }
+            return Environment.OSVersion.VersionString;
+        }
+
+        private static void CopyShared(string src, string dst)
+        {
+            if (!File.Exists(src)) return;
+            try
+            {
+                using (FileStream fs = new FileStream(src, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                using (FileStream fo = new FileStream(dst, FileMode.Create, FileAccess.Write, FileShare.None))
+                {
+                    byte[] buf = new byte[81920];
+                    int n;
+                    while ((n = fs.Read(buf, 0, buf.Length)) > 0) fo.Write(buf, 0, n);
+                }
+            }
+            catch { }
+        }
+    }
+
+    internal sealed class UpdateInfo
+    {
+        public string Tag = "";
+        public string Error = null;
+        public bool Silent = false;
+        public Dictionary<string, string> Assets = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+    }
+
     // ========================= 托盘 =========================
     internal class TrayApp : ApplicationContext
     {
@@ -2040,6 +2495,8 @@ namespace MchoseAutoSwitch
         private Icon _battIcon;
         private string _battIconKey = "";
         private bool _warned20, _warned10;
+        private int _updateChecking = 0;
+        private int _updateDownloading = 0;
 
         [DllImport("user32.dll")]
         private static extern bool DestroyIcon(IntPtr hIcon);
@@ -2139,18 +2596,7 @@ namespace MchoseAutoSwitch
             miExit.Click += delegate
             {
                 Prefs.Log("用户退出程序");
-                _engine.Stop();
-                _ni.Visible = false;
-                try
-                {
-                    _ni.Icon = null;
-                    if (_niBattery != null) { _niBattery.Visible = false; _niBattery.Dispose(); }
-                    if (_curIcon != null) { _curIcon.Dispose(); _curIcon = null; }
-                    if (_curIconHandle != IntPtr.Zero) { DestroyIcon(_curIconHandle); _curIconHandle = IntPtr.Zero; }
-                    if (_battIcon != null) { _battIcon.Dispose(); _battIcon = null; }
-                }
-                catch { }
-                ExitThread();
+                ExitApplication();
             };
             menu.Items.Add(miExit);
 
@@ -2187,6 +2633,42 @@ namespace MchoseAutoSwitch
             Prefs.Log("程序启动，耳机端点=" + (Audio.FindHeadsetId() == null ? "(未找到)" : Audio.NameOf(Audio.FindHeadsetId())));
             UpdateTip();
             StartShowListener();
+
+            // 启动后延迟 6 秒，每天检查一次更新（只检查并询问，不自动安装）
+            System.Windows.Forms.Timer dailyUpd = new System.Windows.Forms.Timer();
+            dailyUpd.Interval = 6000;
+            dailyUpd.Tick += delegate
+            {
+                dailyUpd.Stop();
+                dailyUpd.Dispose();
+                try
+                {
+                    if (!Prefs.AutoUpdateCheck) return;
+                    string today = DateTime.Now.ToString("yyyy-MM-dd");
+                    if (Prefs.LastUpdateCheck == today) return;
+                    Prefs.LastUpdateCheck = today;
+                    Prefs.Save();
+                    CheckUpdate(true);
+                }
+                catch { }
+            };
+            dailyUpd.Start();
+        }
+
+        private void ExitApplication()
+        {
+            try { _engine.Stop(); } catch { }
+            try
+            {
+                _ni.Visible = false;
+                _ni.Icon = null;
+                if (_niBattery != null) { _niBattery.Visible = false; _niBattery.Dispose(); }
+                if (_curIcon != null) { _curIcon.Dispose(); _curIcon = null; }
+                if (_curIconHandle != IntPtr.Zero) { DestroyIcon(_curIconHandle); _curIconHandle = IntPtr.Zero; }
+                if (_battIcon != null) { _battIcon.Dispose(); _battIcon = null; }
+            }
+            catch { }
+            ExitThread();
         }
 
         private void UpdateTipSafe()
@@ -2397,14 +2879,20 @@ namespace MchoseAutoSwitch
             catch { }
         }
 
-        // 手动检查更新（托盘菜单）
+        // 手动/自动检查更新（GitHub Release）
         private void CheckUpdate()
         {
-            Prefs.Log("检查更新");
+            CheckUpdate(false);
+        }
+
+        private void CheckUpdate(bool silent)
+        {
+            if (Interlocked.CompareExchange(ref _updateChecking, 1, 0) != 0) return;
+            if (!silent) Prefs.Log("检查更新");
             Thread t = new Thread(delegate()
             {
-                string tag = null;
-                string err = null;
+                UpdateInfo info = new UpdateInfo();
+                info.Silent = silent;
                 try
                 {
                     try { ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072; } catch { }
@@ -2417,63 +2905,337 @@ namespace MchoseAutoSwitch
                     using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
                     {
                         string json = sr.ReadToEnd();
-                        string marker = "\"tag_name\"";
-                        int p = json.IndexOf(marker);
-                        if (p >= 0)
-                        {
-                            int c = json.IndexOf(':', p + marker.Length);
-                            if (c >= 0)
-                            {
-                                int q1 = json.IndexOf('"', c + 1);
-                                if (q1 >= 0)
-                                {
-                                    int q2 = json.IndexOf('"', q1 + 1);
-                                    if (q2 > q1) tag = json.Substring(q1 + 1, q2 - q1 - 1);
-                                }
-                            }
-                        }
+                        info.Tag = JsonStringValue(json, "\"tag_name\"");
+                        ParseAssets(json, info.Assets);
                     }
-                    if (string.IsNullOrEmpty(tag)) err = "返回内容无法解析";
+                    if (string.IsNullOrEmpty(info.Tag)) info.Error = "返回内容无法解析";
                 }
-                catch (Exception ex) { err = ex.Message; }
+                catch (Exception ex) { info.Error = ex.Message; }
 
-                Action show = delegate { ShowUpdateResult(tag, err); };
+                Action show = delegate
+                {
+                    Interlocked.Exchange(ref _updateChecking, 0);
+                    ShowUpdateResult(info);
+                };
                 try
                 {
                     if (_ni.ContextMenuStrip != null && _ni.ContextMenuStrip.InvokeRequired)
                         _ni.ContextMenuStrip.BeginInvoke(show);
                     else show();
                 }
-                catch { }
+                catch { Interlocked.Exchange(ref _updateChecking, 0); }
             });
             t.IsBackground = true;
             t.Start();
         }
 
-        private void ShowUpdateResult(string tag, string err)
+        private static string JsonStringValue(string json, string quotedKey)
         {
-            if (err != null || string.IsNullOrEmpty(tag))
+            int p = json.IndexOf(quotedKey);
+            if (p < 0) return null;
+            return JsonStringValueAt(json, p + quotedKey.Length);
+        }
+
+        private static string JsonStringValueAt(string json, int from)
+        {
+            int c = json.IndexOf(':', from);
+            if (c < 0) return null;
+            int q1 = json.IndexOf('"', c + 1);
+            if (q1 < 0) return null;
+            StringBuilder sb = new StringBuilder();
+            for (int i = q1 + 1; i < json.Length; i++)
             {
-                Prefs.Log("检查更新失败: " + err);
-                MessageBox.Show("检查更新失败：" + (err == null ? "未知错误" : err) + "\n请检查网络后重试。",
-                    "检查更新", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                char ch = json[i];
+                if (ch == '\\' && i + 1 < json.Length)
+                {
+                    char n = json[i + 1];
+                    if (n == 'n') sb.Append('\n');
+                    else if (n == 'r') sb.Append('\r');
+                    else if (n == 't') sb.Append('\t');
+                    else if (n == 'u' && i + 5 < json.Length)
+                    {
+                        int code;
+                        if (int.TryParse(json.Substring(i + 2, 4), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out code))
+                        {
+                            sb.Append((char)code);
+                            i += 4;
+                        }
+                    }
+                    else sb.Append(n);
+                    i++;
+                }
+                else if (ch == '"') break;
+                else sb.Append(ch);
+            }
+            return sb.ToString();
+        }
+
+        private static void ParseAssets(string json, Dictionary<string, string> map)
+        {
+            int pos = 0;
+            while (true)
+            {
+                int pu = json.IndexOf("\"browser_download_url\"", pos);
+                if (pu < 0) break;
+                int pn = json.LastIndexOf("\"name\"", pu);
+                if (pn >= 0)
+                {
+                    string nm = JsonStringValueAt(json, pn + 6);
+                    string url = JsonStringValueAt(json, pu + 22);
+                    if (!string.IsNullOrEmpty(nm) && !string.IsNullOrEmpty(url) && !map.ContainsKey(nm))
+                        map[nm] = url;
+                }
+                pos = pu + 22;
+            }
+        }
+
+        private void ShowUpdateResult(UpdateInfo info)
+        {
+            if (info.Error != null || string.IsNullOrEmpty(info.Tag))
+            {
+                string e = info.Error == null ? "返回内容无法解析" : info.Error;
+                Prefs.Log("检查更新失败: " + e);
+                if (!info.Silent)
+                    MessageBox.Show("检查更新失败：" + e + "\n请检查网络后重试。",
+                        "检查更新", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
-            Prefs.Log("最新版本 = " + tag);
-            if (AppInfo.IsNewer(tag, AppInfo.Version))
+            Prefs.Log("最新版本 = " + info.Tag);
+            if (!AppInfo.IsNewer(info.Tag, AppInfo.Version))
             {
-                DialogResult r = MessageBox.Show(
-                    "发现新版本 " + tag + "（当前 " + AppInfo.Version + "）。\n\n是否打开下载页面？",
+                if (!info.Silent)
+                    MessageBox.Show("当前已是最新版本（" + AppInfo.Version + "）。", "检查更新",
+                        MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+
+            string assetName = "MCHOSE-AutoSwitch.exe";
+            string shaName = "MCHOSE-AutoSwitch.exe.sha256";
+            string exeUrl = null;
+            string shaUrl = null;
+            info.Assets.TryGetValue(assetName, out exeUrl);
+            info.Assets.TryGetValue(shaName, out shaUrl);
+            if (string.IsNullOrEmpty(exeUrl) || string.IsNullOrEmpty(shaUrl))
+            {
+                DialogResult rr = MessageBox.Show(
+                    "发现新版本 " + info.Tag + "（当前 " + AppInfo.Version + "）。\n\n"
+                    + "该版本暂未提供在线更新校验文件，是否打开下载页面？",
                     "检查更新", MessageBoxButtons.YesNo, MessageBoxIcon.Information);
-                if (r == DialogResult.Yes)
+                if (rr == DialogResult.Yes)
                 {
                     try { System.Diagnostics.Process.Start(AppInfo.ReleaseUrl); } catch { }
                 }
+                return;
             }
-            else
+
+            DialogResult r = MessageBox.Show(
+                "发现新版本 " + info.Tag + "（当前 " + AppInfo.Version + "）。\n\n"
+                + "是否下载并自动安装更新？\n"
+                + "下载后会校验 SHA-256；安装时程序会短暂退出，替换完成后自动重启。",
+                "检查更新", MessageBoxButtons.YesNo, MessageBoxIcon.Information);
+            if (r != DialogResult.Yes) return;
+            StartDownloadInstall(info, exeUrl, shaUrl);
+        }
+
+        private void StartDownloadInstall(UpdateInfo info, string exeUrl, string shaUrl)
+        {
+            if (Interlocked.Exchange(ref _updateDownloading, 1) != 0) return;
+            Prefs.Log("开始下载更新 " + info.Tag);
+            string tempDir = Path.Combine(Path.GetTempPath(), "MCHOSE-Update-" + System.Diagnostics.Process.GetCurrentProcess().Id);
+            Thread t = new Thread(delegate()
             {
-                MessageBox.Show("当前已是最新版本（" + AppInfo.Version + "）。", "检查更新",
-                    MessageBoxButtons.OK, MessageBoxIcon.Information);
+                string err = null;
+                string newFile = Path.Combine(tempDir, "MCHOSE-AutoSwitch.exe");
+                try
+                {
+                    if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+                    Directory.CreateDirectory(tempDir);
+                    DownloadFile(exeUrl, newFile);
+                    string shaText = DownloadText(shaUrl);
+                    string expected = ExtractSha256(shaText);
+                    if (expected.Length != 64) throw new Exception("校验文件格式无效");
+                    string actual = ComputeSha256(newFile);
+                    if (string.Compare(expected, actual, StringComparison.OrdinalIgnoreCase) != 0)
+                        throw new Exception("SHA-256 校验不一致，已中止更新");
+                    Prefs.Log("更新下载完成，SHA-256 校验通过");
+                }
+                catch (Exception ex) { err = ex.Message; }
+
+                Action done = delegate
+                {
+                    Interlocked.Exchange(ref _updateDownloading, 0);
+                    if (err != null)
+                    {
+                        try { if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true); } catch { }
+                        Prefs.Log("自动更新失败: " + err);
+                        MessageBox.Show("自动更新失败：" + err + "\n\n程序保持当前版本。",
+                            "检查更新", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    }
+                    else StartUpdateHelperAndExit(tempDir, newFile);
+                };
+                try
+                {
+                    if (_ni.ContextMenuStrip != null && _ni.ContextMenuStrip.InvokeRequired)
+                        _ni.ContextMenuStrip.BeginInvoke(done);
+                    else done();
+                }
+                catch { Interlocked.Exchange(ref _updateDownloading, 0); }
+            });
+            t.IsBackground = true;
+            t.Start();
+        }
+
+        private static HttpWebRequest MakeUpdateRequest(string url)
+        {
+            try { ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072; } catch { }
+            HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
+            req.UserAgent = "MCHOSE-AutoSwitch/" + AppInfo.Version;
+            req.Timeout = 20000;
+            req.ReadWriteTimeout = 20000;
+            req.AllowAutoRedirect = true;
+            return req;
+        }
+
+        private static string DownloadText(string url)
+        {
+            HttpWebRequest req = MakeUpdateRequest(url);
+            using (WebResponse resp = req.GetResponse())
+            using (Stream s = resp.GetResponseStream())
+            using (MemoryStream ms = new MemoryStream())
+            {
+                byte[] buf = new byte[8192];
+                int n;
+                while ((n = s.Read(buf, 0, buf.Length)) > 0)
+                {
+                    ms.Write(buf, 0, n);
+                    if (ms.Length > 1024 * 1024) throw new Exception("校验文件过大");
+                }
+                return Encoding.UTF8.GetString(ms.ToArray());
+            }
+        }
+
+        private static void DownloadFile(string url, string dst)
+        {
+            HttpWebRequest req = MakeUpdateRequest(url);
+            string part = dst + ".part";
+            using (WebResponse resp = req.GetResponse())
+            using (Stream s = resp.GetResponseStream())
+            using (FileStream fs = new FileStream(part, FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                byte[] buf = new byte[65536];
+                int n;
+                long total = 0;
+                while ((n = s.Read(buf, 0, buf.Length)) > 0)
+                {
+                    total += n;
+                    if (total > 20 * 1024 * 1024) throw new Exception("更新文件过大");
+                    fs.Write(buf, 0, n);
+                }
+            }
+            if (File.Exists(dst)) File.Delete(dst);
+            File.Move(part, dst);
+        }
+
+        private static string ExtractSha256(string text)
+        {
+            if (text == null) return "";
+            StringBuilder hex = new StringBuilder();
+            for (int i = 0; i < text.Length; i++)
+            {
+                char c = text[i];
+                bool isHex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+                if (isHex)
+                {
+                    hex.Append(c);
+                    if (hex.Length == 64) return hex.ToString();
+                }
+                else if (hex.Length > 0) hex.Length = 0;
+            }
+            return "";
+        }
+
+        private static string ComputeSha256(string path)
+        {
+            using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+            using (SHA256 sha = SHA256.Create())
+            {
+                byte[] h = sha.ComputeHash(fs);
+                StringBuilder sb = new StringBuilder();
+                for (int i = 0; i < h.Length; i++) sb.Append(h[i].ToString("x2"));
+                return sb.ToString();
+            }
+        }
+
+        private static string PsQuote(string s)
+        {
+            return "'" + (s == null ? "" : s.Replace("'", "''")) + "'";
+        }
+
+        private void StartUpdateHelperAndExit(string tempDir, string newFile)
+        {
+            string target = Application.ExecutablePath;
+            string script = Path.Combine(tempDir, "apply-update.ps1");
+            string failMarker = Path.Combine(Prefs.Dir, "update-failed.txt");
+            try
+            {
+                StringBuilder sb = new StringBuilder();
+                sb.AppendLine("$ErrorActionPreference = 'Stop'");
+                sb.AppendLine("$pidToWait = " + System.Diagnostics.Process.GetCurrentProcess().Id);
+                sb.AppendLine("$newFile = " + PsQuote(newFile));
+                sb.AppendLine("$target = " + PsQuote(target));
+                sb.AppendLine("$backup = \"$target.old\"");
+                sb.AppendLine("$fail = " + PsQuote(failMarker));
+                sb.AppendLine("for ($i = 0; $i -lt 120; $i++) {");
+                sb.AppendLine("  if (-not (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue)) { break }");
+                sb.AppendLine("  Start-Sleep -Milliseconds 500");
+                sb.AppendLine("}");
+                sb.AppendLine("Start-Sleep -Milliseconds 600");
+                sb.AppendLine("try {");
+                sb.AppendLine("  if (Test-Path -LiteralPath $backup) { Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue }");
+                sb.AppendLine("  Move-Item -LiteralPath $target -Destination $backup -Force");
+                sb.AppendLine("  try {");
+                sb.AppendLine("    Copy-Item -LiteralPath $newFile -Destination $target -Force");
+                sb.AppendLine("    Start-Process -FilePath $target");
+                sb.AppendLine("    Start-Sleep -Milliseconds 1200");
+                sb.AppendLine("  } catch {");
+                sb.AppendLine("    if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Force -ErrorAction SilentlyContinue }");
+                sb.AppendLine("    Move-Item -LiteralPath $backup -Destination $target -Force");
+                sb.AppendLine("    throw");
+                sb.AppendLine("  }");
+                sb.AppendLine("  Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue");
+                sb.AppendLine("  Remove-Item -LiteralPath $newFile -Force -ErrorAction SilentlyContinue");
+                sb.AppendLine("  $tmpDir = Split-Path -Parent $newFile");
+                sb.AppendLine("  Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue");
+                sb.AppendLine("} catch {");
+                sb.AppendLine("  $err = $_.Exception.Message");
+                sb.AppendLine("  try {");
+                sb.AppendLine("    if (Test-Path -LiteralPath $backup) {");
+                sb.AppendLine("      if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Force -ErrorAction SilentlyContinue }");
+                sb.AppendLine("      Move-Item -LiteralPath $backup -Destination $target -Force");
+                sb.AppendLine("    }");
+                sb.AppendLine("  } catch {}");
+                sb.AppendLine("  try { Set-Content -LiteralPath $fail -Value $err -Encoding UTF8 } catch {}");
+                sb.AppendLine("  if (Test-Path -LiteralPath $target) { Start-Process -FilePath $target }");
+                sb.AppendLine("}");
+                sb.AppendLine("try { Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue } catch {}");
+                File.WriteAllText(script, sb.ToString(), new UTF8Encoding(true));
+
+                System.Diagnostics.ProcessStartInfo psi = new System.Diagnostics.ProcessStartInfo(
+                    "powershell.exe",
+                    "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"" + script + "\"");
+                psi.UseShellExecute = false;
+                psi.CreateNoWindow = true;
+                psi.WindowStyle = System.Diagnostics.ProcessWindowStyle.Hidden;
+                System.Diagnostics.Process.Start(psi);
+                Prefs.Log("更新助手已启动，程序退出以完成替换");
+                ExitApplication();
+            }
+            catch (Exception ex)
+            {
+                try { if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true); } catch { }
+                Prefs.Log("启动更新助手失败: " + ex.Message);
+                MessageBox.Show("启动更新助手失败：" + ex.Message + "\n\n程序保持当前版本。",
+                    "检查更新", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
         }
 
@@ -2701,6 +3463,20 @@ namespace MchoseAutoSwitch
             Guard.SetRunningMark("C#");
 
             Prefs.Init();
+
+            // 若上次自动更新替换失败，旧进程会被助手重新拉起；这里把失败原因提示出来
+            try
+            {
+                string failMarker = Path.Combine(Prefs.Dir, "update-failed.txt");
+                if (File.Exists(failMarker))
+                {
+                    string failMsg = File.ReadAllText(failMarker, Encoding.UTF8).Trim();
+                    try { File.Delete(failMarker); } catch { }
+                    MessageBox.Show("上次自动更新失败，已恢复旧版本：" + (failMsg.Length > 0 ? "\n" + failMsg : ""),
+                        "MCHOSE 自动切换", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                }
+            }
+            catch { }
 
             // 首次运行：自动选一个合理的默认目标扬声器
             if (string.IsNullOrEmpty(Prefs.OfflineId))

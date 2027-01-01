@@ -11,6 +11,7 @@ if not exist "%CSC%" (
   /win32icon:"app.ico" /win32manifest:"app.manifest" ^
   /out:"..\MCHOSE-AutoSwitch.exe" ^
   /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.Runtime.WindowsRuntime.dll ^
+  /r:System.IO.Compression.dll /r:System.IO.Compression.FileSystem.dll ^
   Program.cs ui.cs
 if errorlevel 1 (
   echo [!] 编译失败

@@ -1159,7 +1159,7 @@ namespace MCHoseUi
             _btnPhoneToggle.Content = pconn ? "立即断开" : "立即连接";
             _btnPhoneRefresh.IsEnabled = !penum;
             if (pdetail.Length > 0) _txtPhoneDetail.Text = pdetail;
-            _txtPhoneHint.Text = pconn ? "手机媒体声音正通过电脑播放。" : (hasPhoneDev ? "连接后手机媒体声音会从电脑输出。" : "请先选择已配对手机。");
+            _txtPhoneHint.Text = pconnecting ? "正在连接手机蓝牙音频，请稍候…" : (pconn ? "手机媒体声音正通过电脑播放。" : (hasPhoneDev ? "连接后手机媒体声音会从电脑输出。" : "请先选择已配对手机。"));
             _srvPhoneConnectable = btnPhoneEnable;
 
             // 日志序号

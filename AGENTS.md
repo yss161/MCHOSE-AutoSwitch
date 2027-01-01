@@ -7,7 +7,7 @@
 
 ## 0. 一句话说明这个项目
 
-一个 Windows 托盘小工具：**2.4G 无线耳机断电（关机 / 没电 / 走远）时，自动把系统默认播放设备切回原扬声器；耳机重新开机后，自动切回耳机。v1.2.0 起还会记住连接前的默认扬声器/麦克风，并在连上时自动切到 2.4G 耳机麦克风（静音则解除一次）、断开或退出时恢复。v1.3.0 起加入耳机麦克风实时电平/音量/静音卡片、一键导出脱敏诊断包、带 SHA-256 校验与失败回滚的应用内自动更新。v1.4.0 起手机蓝牙音频可「首次连接后自动断开重连一次（修复首次无声）」，自动连接连续失败 3 次后会等待并检测手机蓝牙连接再自动重连。**
+一个 Windows 托盘小工具：**2.4G 无线耳机断电（关机 / 没电 / 走远）时，自动把系统默认播放设备切回原扬声器；耳机重新开机后，自动切回耳机。v1.2.0 起还会记住连接前的默认扬声器/麦克风，并在连上时自动切到 2.4G 耳机麦克风（静音则解除一次）、断开或退出时恢复。v1.3.0 起加入耳机麦克风实时电平/音量/静音卡片、一键导出脱敏诊断包、带 SHA-256 校验与失败回滚的应用内自动更新。v1.4.0 起手机蓝牙音频可「首次连接后自动断开重连一次（修复首次无声）」，自动连接连续失败 3 次后会等待并检测手机蓝牙连接再自动重连。v1.5.0 起新增独立的新版界面 `MCHOSE-AutoSwitch-UI.exe`（C# WPF，深色/浅色/跟随系统，960×680 横向两栏），与常驻 C++ 引擎通过本地命名管道通信；引擎默认拉起新界面，旧自绘界面保留为 `--classic-ui` 回退，托盘仍由引擎管理。**
 
 它由这几部分能力组成：
 
@@ -28,7 +28,13 @@ CSharp/app.manifest      DPI 感知声明（permonitorv2）—— 缺了它 150%
 CSharp/app.ico           图标（9 档尺寸）
 CSharp/build.bat         本地编译脚本
 
-Cpp/mchose.cpp           单文件 C++ 版，功能与 C# 版等价（Win32 + WinRT ABI 手写调用）
+CSharpUi/Program.cs      新版独立界面入口（WPF Application，单实例互斥量 + 重复启动广播唤出已有窗口）
+CSharpUi/EngineClient.cs 命名管道客户端：后台线程顺序请求/响应、state 500ms 轮询、mic_state 45ms 轮询、断线重连、启动时自动拉起同目录引擎
+CSharpUi/MainWindow.cs   新版界面逻辑：主题/窗口记忆/控件绑定/IPC 动作/日志/自定义弹窗
+CSharpUi/MainWindow.xaml 新版界面布局与全部控件模板（嵌入资源，运行时 XamlReader 加载；不要写事件属性）
+CSharpUi/build.bat       新版界面本地编译脚本（输出到仓库根 ..\MCHOSE-AutoSwitch-UI.exe）
+
+Cpp/mchose.cpp           单文件 C++ 版，功能与 C# 版等价（Win32 + WinRT ABI 手写调用），并包含 v1.5.0 命名管道服务与麦克风桥接
 Cpp/res.rc               图标资源
 Cpp/build.bat            MinGW 编译脚本
 
@@ -84,6 +90,16 @@ Windows 上能观察到的所有「耳机状态」信号，对 2.4G 接收器**�
 **关于电量功能（v1.0.16，仅 V9 PRO 辅助功能）**：电量查询只对路径里带 `PID_385D` 的接收器启用，命令是只读的 `55 65 01`，回复 `55 65 <percent 0~100> <status>`（`2=使用中 / 3=充电中 / 4=已充满 / 26=休眠`）。适配别的型号时，要么把 `batteryOk` 判断改成新型号的 PID 并确认它支持同样命令，要么直接禁用这个辅助功能；**不要给未知型号盲发 `55 65 01`**。电量查询和 `55 11` 探针串行共用同一个 HID 句柄，任何情况下都不能影响断连判定，超时必须压到 300ms 左右。
 
 **关于手机蓝牙音频（v1.1.0，辅助功能，与耳机型号无关）**：两版都直接调用 Windows 10 2004+ 的 `Windows.Media.Audio.AudioPlaybackConnection`（A2DP Sink），把已配对手机的蓝牙音频接到电脑。C# 在 `Program.cs` 的 `WinRtPhone` / `PhoneAudio` 类里通过反射调用 WinRT（避免依赖完整 Windows SDK）；C++ 在 `mchose.cpp` 的手机音频区段里手写 WinRT ABI 结构 + 动态从 `combase.dll` 取 `RoInitialize` / `RoGetActivationFactory` / `WindowsCreateString` 等函数，因为 MinGW 没有 `windows.media.audio.h`。`PhoneAudio` 后台线程（C#）/ `PhoneAudioProc`（C++）是独立状态机，串行处理枚举/连接/断开/重试；`ApplyOnline` 确认耳机就绪后 `PhoneSetHeadsetReady(true)`，`ApplyOffline` 开头 `PhoneSetHeadsetReady(false)`，暂停/退出时 `PhoneSyncConfig()` / `PhoneStop()` 通知线程释放连接。**手机音频线程绝不能阻塞 100ms HID 探针循环，断连判定与切换逻辑不能依赖它。** 新机型适配不需要改手机音频部分（设备由用户在界面选择）。
+
+**关于 v1.5.0 独立新版界面（`CSharpUi/` + C++ 命名管道，与型号无关）**：
+- **进程分工**：`MCHOSE-AutoSwitch-Cpp.exe` 仍是唯一常驻引擎和托盘，负责 HID 探针、切换、手机音频、麦克风、电量、诊断包、自动更新；`MCHOSE-AutoSwitch-UI.exe` 是纯界面进程（.NET Framework 4.x WPF，系统自带 `csc.exe` 编译，无需 SDK）。两者放同目录，双击任一个都能工作：界面启动时若 350~450ms 内连不上管道，会 `Process.Start` 同目录的 `MCHOSE-AutoSwitch-Cpp.exe` 并等待（最长约 3.3s）。关闭界面只销毁 UI 进程，引擎继续托盘；托盘菜单/双击由引擎 `OpenMainUI(hwnd)` 拉起界面，找不到 `MCHOSE-AutoSwitch-UI.exe`、`--classic-ui` 或启动失败时回退 `ShowMainWindow(hwnd)` 旧自绘界面。新界面「打开旧版界面（备用）」发 `open_classic` 直接 `ShowMainWindow`。
+- **管道与线程模型（重要）**：`IPC_PIPE_NAME = \\.\pipe\MCHOSE-AutoSwitch-UI-v1`，UTF-8 JSON 行协议（每行一个请求/响应，请求含 `id`、`cmd`，响应 `{"ok":true,"id":N,...}` 或 `{"ok":false,"id":N,"error":"..."}`）。`IpcConnThread` 是**单连接串行**服务：在引擎主窗口线程上通过 `WM_APP_IPC` 同步执行 `IpcHandleJob`（发送 `PostMessage` 后 `WaitForSingleObject(job->done)` 阻塞等待），因此所有 IPC 处理函数都在主 UI 线程、与探针共享数据但**不能做阻塞操作**（诊断包/导出这类已经这样用，但不要在 handler 里等待手机音频线程或弹长模态框）。管道断开时 `WM_APP_IPC(wp=1)` 会清 `g_uiPipeConnected` 并 `MicBridgeOff(wnd,true)`。`IpcStateObj` 把 `state` 组织成 version/online/receiver/paused/conflict/uiConnected/defaultName/targetName/battery/phone/settings/endpoints/phoneDevices/mic/logSeq；`save` 只接收扁平字段由引擎做 `PrefsSave` 等全部副作用（配置唯一写入者仍是引擎，界面不直接改 `settings.ini`）。新增界面功能要同时加 C++ handler + `EngineClient`/`MainWindow` 绑定。
+- **日志环形缓冲**：`g_logRing` 最多 500 行 + `g_logSeq`；`Log()` 追加；启动时 `LoadRecentLog()` 预填最近日志；`get_log` 返回 `{logSeq,log}`，界面在 `logSeq` 变化时再拉取，日志抽屉默认收起，展开才轮询。
+- **麦克风桥接**：新界面可见且未最小化时发 `mic_monitor {"on":true}`，引擎 `g_bridgeMicOn=true` + `SetTimer(g_hWnd,5,50)`（`MicBridgeTick`，约 50ms 读 `waveIn` 更新 `g_micLevel/g_micVol/g_micMuted/g_micName`），界面每 45ms 发 `mic_state` 取数；最小化/关界面发 `on:false` 立即停采。旧自绘界面可见时（`WM_SHOWWINDOW` 里）会关掉桥接 timer5，由旧界面的 timer3 接管；此时 `mic_monitor on:true` 返回错误拒绝，避免两个采集抢 `waveIn`。`MicBridgeOff` 只在桥接开启时 `MicWaveStop`，绝不能停掉旧界面正在用的采集。
+- **WPF 运行时 XAML 的坑**：`MainWindow.xaml` 作为嵌入资源加载（`XamlReader.Load`），**不支持事件属性**（`Click=` 等会加载失败），所有事件在 `MainWindow.cs` 的 `WireEvents()` 里挂。`Style`/`Setter` 的 `Template` 不能直接当内容属性写，必须包 `<Setter.Value>...</Setter.Value>`。`ComboBox` 默认模板的 `SelectionBoxItem` 在运行时 XAML 下不可靠地显示 `DisplayMemberPath`，所以界面里 ComboBox 一律只放显示字符串列表（`_offlineItems/_onlineItems/_phoneItems` 与 `ComboBox.ItemsSource` 平行维护，用 `SelectedIndex` 映射 ID，`SelectedComboId/SelectComboById` 是带列表参数的重载）。主题通过替换 `Window.Resources` 里的 `SolidColorBrush`（`DynamicResource` 引用）即时切换，DWM 标题栏暗色用属性 20/19/35/36。`MainWindow.xaml` 是 LF 行尾，编辑时注意别破坏 XAML。
+- **界面状态同步**：`state` 500ms 轮询；`_dirty` / `_saving` 时 `ApplySettingsToControls` 不覆盖用户正在改的控件；端点/手机下拉只在签名变化且没有展开重建，避免打断操作；复选框应挂 `Checked`/`Unchecked`（不是只用 `Click`，否则 UIA/程序化 Toggle 不触发脏标记），回调里 `_syncing` 守卫生效；`DoSave` 发 `save` 扁平字段并等响应后清脏标记。`ui.ini` 存 `%APPDATA%\MCHOSE-AutoSwitch-Cpp\ui.ini`（`Theme=system|light|dark`、`LogOpen`、`Width/Height/Left/Top`），默认 960×680，最小 860×600；不要把它和 `settings.ini` 混用。
+- **自动更新（v1.5.0 双文件）**：`ParseReleaseJson` 同时解析 `MCHOSE-AutoSwitch-Cpp.exe` 和 `MCHOSE-AutoSwitch-UI.exe` 及各自 `.sha256`；`StartUpdateDownload` 记录 `g_uiPipeConnected` 作为 `restartUi`；下载线程先把两个 exe 都下载并分别 SHA-256 校验通过再写临时目录，任一失败中止整个更新。PowerShell 助手 `StartUpdateHelperAndExit(tempDir,newFile,newFileUi,restartUi)` 等引擎 PID 退出→若带 UI 更新则按进程名结束 `MCHOSE-AutoSwitch-UI`→备份 `.old`→同时替换两个 exe→启动引擎（`restartUi` 时短暂等待后启动界面）；替换/启动异常必须回滚两个 exe 并写 `update-failed.txt`；成功清理备份/临时目录（`finally` 用 `$failed` 守卫，不要靠 `update-failed.txt` 时间戳判断）。旧 Release 缺 UI 资产时只更新引擎。
+- **CI**：`.github/workflows/build.yml` 有三个 job（`csharp`、`ui`、`cpp`），`release` 的 `needs` 为三者，Release 资产固定为三个 exe + 各自 `.sha256`；打 `v*` tag 才会发 Release。C# 单文件版 `CSharp/Program.cs` 的 `Version` 同步为 `v1.5.0`（它仍是旧版 UI，非新界面）。
 
 **关于 v1.4.0 手机音频增强**：
 - 配置项 `PhoneAudioReconnectOnce`（默认 `0`，界面复选框「首次连接后自动断开重连一次（修复首次无声）」，C++ 控件 ID 2015）：只对**自动连接**首次成功后生效——等待约 900 ms 后主动 `CloseConnection`，再等约 1500 ms 重新 `OpenConnection`，重连成功后不再循环；每个耳机上线周期只做一次（`reconnectDone` 在 `ApplyOffline` / `PhoneSetHeadsetReady(false)` 或耳机状态变化时重置）。手动点「立即连接/立即断开」会清空 stage 并把 `reconnectDone=true`，不触发自动重连；中途关闭该开关（`PhoneSyncConfig` 不递增配置版本、不断开现有连接）会在下一轮循环的 5.1 步取消尚未执行的自动断开。
@@ -262,6 +278,9 @@ CI 两个 job 在编译后各有一个「代码签名」步骤：读 secrets `SI
 | 验证耳机麦克风卡片（v1.3.0） | 连上耳机并让默认录音成为 2.4G 麦克风，打开主界面卡片的电平条应随机房声音/说话起伏、数字与条一致且不卡顿；点静音按钮应写日志「已手动静音」且按钮变红「取消静音」，再点取消；拖音量滑条/滚轮应显示百分比并立即改变系统耳麦音量；关闭主界面后日志应出现「实时电平采集已停止」，重开恢复；默认录音切到别的麦克风后整卡应置灰且不响应点击 |
 | 验证诊断包（v1.3.0） | 点主界面「导出诊断包」或运行 `MCHOSE-AutoSwitch-Cpp.exe --export-diagnostics`，桌面生成 `MCHOSE-Diag-*.zip`，里面应有 `app.log`、`app.log.1`、`settings-redacted.ini`、`system.txt`、`audio.txt`；用文本搜索确认手机名/手机设备 ID 全部是 `<已脱敏>`，且 `audio.txt` 中端点枚举完整 |
 | 验证自动更新（v1.3.0） | 手动「检查更新」应请求 GitHub API 并在有新版本时弹窗询问，点「否」不下载；启动后若 `LastUpdateCheck` 不是今天应看到「自动检查更新（每日一次）」日志；Release 资产应同时有 exe 与 `.sha256`，校验值一致 |
+| 验证新版 WPF 界面（v1.5.0） | 先退出旧引擎/界面；把 `MCHOSE-AutoSwitch-Cpp.exe` 与 `MCHOSE-AutoSwitch-UI.exe` 放同一目录：①单独启动 UI 应在约 1~3s 自动拉起同目录引擎并显示「已连接引擎」；②启动后默认 960×680 深色（跟随系统），标题栏/控件/下拉列表均深色，所有下拉框显示当前选中项；③主题切浅色/深色/跟随系统即时生效并写入 `%APPDATA%\MCHOSE-AutoSwitch-Cpp\ui.ini`；④开关任意一项出现「有未保存的更改」，点「保存并应用」写 `settings.ini` 并提示成功；⑤「运行日志」展开显示最近 500 行并实时追加，复制日志/打开数据目录/导出诊断包可用且弹出自定义深色/浅色结果对话框；⑥麦克风卡片电平随说话起伏，关/最小化界面后日志出现 `实时电平采集已停止`，恢复可见重新启动；⑦「打开旧版界面（备用）」或引擎加 `--classic-ui` 可回退旧自绘界面；⑧托盘双击/菜单唤出新界面，关闭新界面后引擎与托盘继续运行；⑨重复启动 UI 只唤出已有窗口（进程数仍为 1） |
+| 验证 v1.5.0 自动更新双文件 | Release 同时包含三个 exe 与 `.sha256`；`ParseReleaseJson` 能拿到 Cpp 与 UI 的 exe/sha URL；下载校验通过后更新助手同时替换引擎和界面（可以临时用假安装目录 + 真实 exe 文件名模拟 `apply-update.ps1`，验证成功替换、清理临时目录、失败回滚两个 `.old` 并写 `update-failed.txt`）；更新前新界面开着时更新后自动重启界面，没开界面时只重启引擎 |
+| 验证 v1.5.0 管道协议 | 用 `NamedPipeClientStream` 连接 `MCHOSE-AutoSwitch-UI-v1` 发 `{"id":1,"cmd":"state"}\n` 应返回完整 state JSON（注意 UI 连接时管道单连接被占用，需先关界面或让界面断开）；`save` 后 `settings.ini` 更新；`mic_monitor on:true` 后 `mic_state` 的 `level` 随输入变化；`check_update` 走 GitHub latest 比较并弹结果框 |
 | 看运行状态 | `%APPDATA%\<程序名>\app.log`，每约 60 秒一行 `[心跳]` |
 | 抓界面截图（自动化） | 先给 PowerShell 宿主调 `SetProcessDpiAwarenessContext(-4)`，再 `PrintWindow(hwnd, hdc, 0)`；`FindWindowW` 传 class 必须用 `[NullString]::Value`（传 `$null` 会变空串匹配不到） |
 
@@ -315,6 +334,10 @@ CI 两个 job 在编译后各有一个「代码签名」步骤：读 secrets `SI
 44. **首次自动重连只对自动连接生效，且每个耳机上线周期只做一次（v1.4.0）**：`reconnectStage` 1=等待断开、2=等待重连，900 ms / 1500 ms 两段时间要用 `reconnectDone`/`reconnectAt` 守护；手动「立即连接/立即断开」把 `reconnectDone=true` 并清 stage/wait，耳机关联状态变化或暂停时重置；切换 `PhoneAudioReconnectOnce` 不能递增手机配置版本（否则会断开正在播放的连接），但若正处于 stage 1，下一轮循环必须立刻取消。改这个流程时别把 `btWait` 的检测放到 HID 探针线程或 UI 线程。
 45. **蓝牙状态检测用 `bthprops.cpl` 枚举已记住设备**：不要用 `DeviceInterface` 的 AEP 属性（实测为空），也不要主动 inquiry/连接（`fIssueInquiry=FALSE`）；从 `PhoneAudioDeviceId` 的 `&0&<12hex>` 解析经典蓝牙地址，比对 `BLUETOOTH_DEVICE_INFO.Address` 读 `fConnected`。C++ 结构体布局按 x64 校准了 `sizeof(SEARCH)=40`、`sizeof(INFO)=560`；C# 用 `[StructLayout]` 保持同样布局。动态加载失败、地址解析失败或枚举失败一律返回 false，不得抛异常或改变连接状态；只有手机只维持 BLE 连接时可能检测为未连接，属已知限制。
 46. **自动连接失败 3 次后进入等待而不是永久停止（v1.4.0）**：仅在非手动、自动开关开启且未被手动断开时进入 `btWait`；如果失败时手机蓝牙已连接，必须置 `btNeedDrop=true` 等断开后重新连上再试，否则手机会无限重试。手动连接/断开、耳机状态变化、暂停、配置变更、退出都要清 `btWait/btNeedDrop/reconnectStage`；等待状态要用橙色/清晰文字提示，并且仍由手机音频后台线程串行处理（不新增线程）。
+47. **新版界面（v1.5.0）不要改回「把 UI 塞进引擎进程」**：`OpenMainUI` 默认 `ShellExecuteW` 拉起同目录 `MCHOSE-AutoSwitch-UI.exe`，不要直接调 `ShowMainWindow` 代替它（除非 `--classic-ui`、找不到 UI exe 或启动失败）；托盘菜单/双击托盘/`show.request` 都走 `OpenMainUI`，`ShowMainWindow` 只作为回退和 `open_classic` 使用。`g_classicUiMode` 在 `wWinMain` 参数解析时设置，`IpcStart()` 要在窗口创建后尽早调用。
+48. **WPF 界面运行时的 XAML 限制**：不能有事件属性，`Setter` 的 `Template` 必须用 `<Setter.Value>` 包裹；ComboBox 用字符串 `ItemsSource` + 平行 `ComboItem` 列表（`SelectedIndex` 映射 ID），不要依赖 `DisplayMemberPath`/`SelectedItem as ComboItem`（运行时 XAML 下显示空白或类型不对）；`SelectedIndex` 设置必须包在 `_syncing=true` 里防止触发 `SelectionChanged` 把界面标脏。CheckBox 的脏标记挂 `Checked/Unchecked` 而不是只挂 `Click`，`ApplySettingsToControls` 里所有赋值都必须在 `_syncing` 守卫内。
+49. **新界面麦克风桥接（timer 5）不能和旧界面（timer 3）同时跑**：`WM_SHOWWINDOW` 中旧窗口可见时 `MicBridgeOff`；新界面关闭/最小化发 `mic_monitor on:false` 或断管道后 `WM_APP_IPC(wp=1)` 调 `MicBridgeOff`；`MicBridgeOff` 只在 `g_bridgeMicOn` 为真时 `MicWaveStop`，不能停掉旧界面的采集。`MicBridgeTick` 不碰旧界面控件，`g_bridgeMicOn` 为假时直接返回。
+50. **自动更新双文件（v1.5.0）**：`ParseReleaseJson` 要同时解析 `MCHOSE-AutoSwitch-Cpp.exe(.sha256)` 与 `MCHOSE-AutoSwitch-UI.exe(.sha256)`；两个 exe 都校验通过才写临时目录；PowerShell 助手参数是 `(tempDir, newFile, newFileUi, restartUi)`，`newFileUi` 为空表示旧 Release 只更新引擎。助手 `finally` 必须用 `$failed` 变量决定是否清理，不能靠 `update-failed.txt` 的时间戳；替换 UI 前要 `Stop-Process -Name 'MCHOSE-AutoSwitch-UI'`（UI 进程锁着 exe 文件）；回滚要同时恢复引擎和 UI 的 `.old`；`$restartUi` 来自下载开始时的 `g_uiPipeConnected`（用户更新前开着界面才重启界面）。
 
 ---
 
@@ -337,6 +360,8 @@ CI 两个 job 在编译后各有一个「代码签名」步骤：读 secrets `SI
 - [ ] 诊断包（v1.3.0）：两版都能导出桌面 zip，`tar.exe` 正常；zip 内 5 个文本文件完整；搜索手机名/手机 ID 均为 `<已脱敏>`；C++ `--export-diagnostics` 退出码 0/1 正确
 - [ ] 自动更新（v1.3.0）：每日检查只在 `LastUpdateCheck` 不是今天时触发一次并写日志；手动检查能解析最新 tag；Release 资产同时包含两个 exe 与各自 `.sha256`，本地 `sha256sum`/PowerShell `Get-FileHash` 与 `.sha256` 一致；无新版本/网络失败不崩溃不阻塞探针
 - [ ] 手机音频增强（v1.4.0）：两版勾选「首次连接后自动断开重连一次（修复首次无声）」并在自动连接成功后，日志按 900 ms/1500 ms 自动断开重连一次且不循环，`PhoneAudioReconnectOnce=1` 已保存，手动连接不触发；界面新复选框文案完整、不遮挡；连续失败 3 次后进入等待检测手机蓝牙连接状态而非永久停用，等待期间 HID 探针 100 ms 心跳与断连切换延迟（约 300~400 ms）不受影响；诊断包 `settings-redacted.ini` 含 `PhoneAudioReconnectOnce`、`audio.txt` 含对应汇总说明
+- [ ] 新版独立界面（v1.5.0）：两个 exe 同目录时双击 UI 能自动拉起引擎并连接；960×680 两栏布局在默认尺寸下完整显示（无明显截断，小屏可滚动）；下拉框显示当前选中项；深色/浅色/跟随系统切换正常并写入 `ui.ini`；未保存标记、保存应用、暂停/恢复、立即获取电量、刷新列表、测试切换、复制日志、导出诊断包（弹窗可确认）、检查更新可用；麦克风电平可见时随声音变化、关闭/最小化后停止采集；运行日志抽屉实时刷新；重复启动 UI 只保留一个进程并唤出已有窗口；`--classic-ui` 或「打开旧版界面（备用）」能回退旧自绘界面，关闭新界面后引擎和托盘仍在；CI 三个 job 成功、Release 资产包含三个 exe 与各自 `.sha256`
+- [ ] v1.5.0 自动更新：下载并分别校验引擎和 UI 的 exe，更新助手替换两个文件且失败能回滚两个 `.old`，更新前界面开着时更新后自动重启界面
 
 ---
 

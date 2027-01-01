@@ -16,13 +16,24 @@ v1.3.0 起新增**耳机麦克风卡片**（实时电平、音量滑条、静音
 
 v1.4.0 起手机蓝牙音频新增**首次连接后自动断开重连一次**（修复首次连接没声音），并把自动连接增强为**检测手机蓝牙连接后自动重连**：连续 3 次连接失败后不再直接放弃，耳机保持在线时等检测到手机蓝牙连上（或断开后重新连上）会自动再试。
 
+v1.5.0 起新增**独立新版界面**（独立 C# WPF 进程 `MCHOSE-AutoSwitch-UI.exe`，通过本地命名管道与常驻 C++ 引擎通信）：默认打开 960×680 横向两栏宽布局，支持**深色 / 浅色 / 跟随系统**主题、可折叠运行日志、自定义滚动条与圆角控件；托盘和自动切换仍由 C++ 引擎负责，旧版自绘界面保留为 `--classic-ui` / 「打开旧版界面（备用）」回退。
+
 [![build](https://github.com/yss161/MCHOSE-AutoSwitch/actions/workflows/build.yml/badge.svg)](https://github.com/yss161/MCHOSE-AutoSwitch/actions/workflows/build.yml)
 
 </div>
 
-<img src="docs/screenshot.png" width="470" alt="C# 版主界面"> <img src="docs/screenshot-cpp.png" width="470" alt="C++ 版主界面">
+<img src="docs/screenshot-ui.png" width="470" alt="新版界面（深色）"> <img src="docs/screenshot-ui-light.png" width="470" alt="新版界面（浅色）">
 
-*左：C# 版（GDI+） 右：C++ 版（GDI ClearType + 全自绘控件）*
+*新版独立界面（v1.5.0）：横向两栏 960×680，深色 / 浅色 / 跟随系统*
+
+<details>
+<summary>旧版界面截图（C# 单文件版 / C++ 内置自绘界面，仍保留）</summary>
+
+<img src="docs/screenshot.png" width="360" alt="C# 版主界面"> <img src="docs/screenshot-cpp.png" width="360" alt="C++ 版主界面">
+
+*左：C# 版（GDI+） 右：C++ 版旧自绘界面（GDI ClearType + 全自绘控件）*
+
+</details>
 
 > **用的是别的型号耳机？** 功能逻辑与型号无关，只有「探针命令」这一条私有协议需要重新抓。把源码包丢给 AI agent，让它从 [`AGENTS.md`](AGENTS.md) 开始——里面有完整适配流程、要改的四处代码、抓包判据和 10 条踩坑记录。
 
@@ -131,10 +142,28 @@ MCHOSE V9 PRO 这类 2.4G 无线耳机关机后，Windows **不会**自动把默
 
 - 托盘右键「检查更新」可手动检查；界面「启动与运行」新增开关 **「启动时每天检查一次更新（只提示，不自动安装）」**，默认开启，每天最多静默检查一次（记录在 `LastUpdateCheck`）。
 - 通过 GitHub Releases API 获取 `yss161/MCHOSE-AutoSwitch` 的最新版本，按 `vX.Y.Z` 数字比较；发现新版后弹窗询问，点「是」才开始下载，点「否」保持当前版本。
-- 下载当前版本对应的 exe（C# 版 `MCHOSE-AutoSwitch.exe`，C++ 版 `MCHOSE-AutoSwitch-Cpp.exe`）和对应的 `.sha256` 文件到临时目录，用 SHA-256 校验；不一致立即删除并报错，不启动安装。
-- 校验通过后启动一个临时 PowerShell 助手：等待当前进程正常退出（会恢复默认播放/录音设备）→ 把旧 exe 备份为 `.old` → 替换为新 exe → 启动新版；如果替换或启动失败，自动用 `.old` 回滚并在数据目录写入 `update-failed.txt`，下次启动时弹窗提示。已启动的新版不会自动重复安装。
+- 下载当前版本对应的 exe（C# 版 `MCHOSE-AutoSwitch.exe`，C++ 版 `MCHOSE-AutoSwitch-Cpp.exe`，v1.5.0 起新界面模式还会同时下载 `MCHOSE-AutoSwitch-UI.exe`）和对应的 `.sha256` 文件到临时目录，用 SHA-256 校验；不一致立即删除并报错，不启动安装。
+- 校验通过后启动一个临时 PowerShell 助手：等待当前引擎进程正常退出（会恢复默认播放/录音设备）→ 如果更新包里带新版界面，先结束界面进程 → 把旧 exe 备份为 `.old` → 替换为新 exe → 启动新版（更新前界面开着会自动重启界面）；如果替换或启动失败，自动用 `.old` 回滚两个 exe 并在数据目录写入 `update-failed.txt`，下次启动时弹窗提示。已启动的新版不会自动重复安装。
 - 网络不可用、API 限流或缺少对应资产只会提示失败或打开 Release 页面，不影响主功能。Release 从 v1.3.0 起附带 `.sha256`；旧版 v1.2.0 之前没有 `.sha256`，检测到缺校验文件时不会自动更新，会询问是否打开 Release 页面手动下载。
 - 自动更新不修改配置文件和开机自启路径；数据目录和你的记忆设备设置会保留。
+
+## 新版独立界面（v1.5.0）
+
+旧版 C++ 自绘界面把探针、托盘和 UI 挤在同一个进程里，界面偏窄且只有浅色。v1.5.0 起把界面拆成一个独立的 C# WPF 进程，**引擎和托盘不变，界面只负责显示和发指令**：
+
+| 文件 | 职责 |
+|---|---|
+| `MCHOSE-AutoSwitch-Cpp.exe` | 常驻引擎 + 托盘：HID 探针、设备切换/记忆、手机音频、麦克风采集、电量、诊断包、自动更新；默认双击/托盘菜单会拉起同目录的新版界面 |
+| `MCHOSE-AutoSwitch-UI.exe` | 新版界面（C# WPF，.NET Framework 4.x，单文件小 exe）：两栏 960×680 布局、主题切换、日志抽屉、设置保存；关闭窗口只隐藏，引擎继续留在托盘 |
+| `MCHOSE-AutoSwitch.exe` | 旧版 C# 单文件版（保留，功能与旧版一致，不参与新版界面） |
+
+- **放置**：把 `MCHOSE-AutoSwitch-Cpp.exe` 和 `MCHOSE-AutoSwitch-UI.exe` 放在同一个文件夹；双击哪一个都可以——先开界面时如果引擎没运行，界面会自动启动同目录的引擎。只有一个留界面进程（重复启动会唤出已有窗口）。
+- **通信**：本地命名管道 `\\.\pipe\MCHOSE-AutoSwitch-UI-v1`，UTF-8 JSON 行协议（`state` / `mic_state` / `get_log` / `save` / `set_pause` / `battery_now` / `phone_*` / `mic_set_*` / `export_diag` / `copy_log` / `check_update` / `open_classic` 等）。配置仍然只由引擎写入 `settings.ini`，界面自己的主题、窗口位置/大小、日志抽屉状态保存在 `%APPDATA%\MCHOSE-AutoSwitch-Cpp\ui.ini`。
+- **界面特性**：顶部整行状态条（耳机状态 / 暂停 / 接收器 / 电量 / 当前默认播放 / 目标端点 + 暂停监控、立即获取电量、测试切换、主题选择）；左栏「切换规则与兜底设备」「耳机麦克风」；右栏「手机蓝牙音频」「启动与运行」；底部「保存并应用 / 未保存提示 / 复制日志 / 打开数据目录 / 导出诊断包」和可折叠的「运行日志」（最近 500 行，实时追加，不写盘）。支持**深色 / 浅色 / 跟随系统**，切换立即生效并记住；默认 960×680，窗口位置尺寸自动记忆，小屏仍可滚动。
+- **麦克风电平**：界面可见且未最小化时，通过 IPC 让引擎桥接采集 2.4G 麦克风电平（约 45~50 ms 刷新）；关闭/最小化界面后自动停止采集，不占资源；旧版自绘界面打开时由旧界面自己采集，两者不会同时抢 `waveIn`。
+- **回退旧界面**：`MCHOSE-AutoSwitch-Cpp.exe --classic-ui` 直接打开旧自绘界面；或在新界面「启动与运行」点「打开旧版界面（备用）」；如果同目录没有新版 UI exe，引擎也会自动回退旧界面。托盘菜单和双击托盘仍然由引擎管理，默认唤起新版界面。
+- **自动更新**：v1.5.0 起检测到新版时会把 `MCHOSE-AutoSwitch-Cpp.exe` 和 `MCHOSE-AutoSwitch-UI.exe` 及各自 `.sha256` 一起下载、分别校验 SHA-256；更新助手会等待引擎退出并关闭旧界面进程，备份 `.old` 后同时替换两个 exe，失败时两者一起回滚；更新前界面开着的话，更新完成后会自动重启引擎和界面。
+- **构建**：`cd CSharpUi` 后运行 `build.bat`（同样用系统自带 `csc.exe`，运行时 XAML 从嵌入资源加载，依赖 `PresentationCore / PresentationFramework / WindowsBase / System.Xaml / System.Web.Extensions`）。CI 新增 `ui` job 编译、签名并生成 `MCHOSE-AutoSwitch-UI.exe.sha256`。
 
 ## 断连判定有多快
 
@@ -152,7 +181,11 @@ MCHOSE V9 PRO 这类 2.4G 无线耳机关机后，Windows **不会**自动把默
 
 ## 下载
 
-到 [Releases](../../releases) 下载，两个版本任选其一，都是免安装单文件：
+到 [Releases](../../releases) 下载，都是免安装单文件：
+
+- **v1.5.0 推荐（新版独立界面）**：下载 `MCHOSE-AutoSwitch-Cpp.exe` + `MCHOSE-AutoSwitch-UI.exe`（以及各自 `.sha256` 可选校验），放在同一个文件夹，双击任意一个即可；界面现代、深色模式、横向两栏。
+- **旧版 C++ 内置界面**：只下载 `MCHOSE-AutoSwitch-Cpp.exe` 时自动回退旧自绘界面，或加 `--classic-ui` 强制使用。
+- **C# 单文件版**：`MCHOSE-AutoSwitch.exe` 仍然保留，独立运行旧版界面。
 
 | | `MCHOSE-AutoSwitch.exe`（C#） | `MCHOSE-AutoSwitch-Cpp.exe`（C++） |
 |---|---|---|
@@ -218,6 +251,8 @@ C++ 版是手写 Win32 + GDI/GDI+ 混合绘制，上面那些全要自己处理�
 两个版本的实际切换延迟完全一样（296~370 ms），因为瓶颈是 USB 探针往返和 `SetDefaultEndpoint` 调用，跟语言无关。
 
 ## 使用
+
+> v1.5.0 起默认使用新版独立界面：把 `MCHOSE-AutoSwitch-Cpp.exe` 和 `MCHOSE-AutoSwitch-UI.exe` 放在同一目录，双击任意一个；界面右上角可切换深色/浅色/跟随系统，底部「运行日志」可折叠展开。想用旧自绘界面可运行 `MCHOSE-AutoSwitch-Cpp.exe --classic-ui`，或在界面点「打开旧版界面（备用）」。下面以主界面功能为准，新旧界面功能等价。
 
 1. 双击 exe，程序缩到托盘（右下角耳机图标），无窗口。托盘图标右下角有一个带颜色的小圆点表示当前状态：🟢 绿＝耳机在线、🔴 红＝耳机断开、🟠 橙＝暂停监控、⚪ 灰＝接收器未检测到/检测中。打开主界面，「运行状态」卡片会分别显示 **耳机状态**、**接收器状态**以及 **V9 PRO 电量**（百分比 / 状态 / 更新时间）。接收器没插时也会单独标出来。
 2. **双击托盘图标**打开主界面（界面是懒加载的，第一次点才创建窗口）。界面右上角会显示「监控目标」，告诉您现在实际在盯哪个耳机端点。桌面上会有两个托盘图标：耳机图标看连接状态，电量图标（可关）看电量。
@@ -285,9 +320,20 @@ cd Cpp
 build.bat
 ```
 
+### 新版独立界面（WPF）
+
+需要 .NET Framework 4.x（Win10/11 自带），同样用系统自带 `csc.exe` 编译，不需要 SDK：
+
+```bat
+cd CSharpUi
+build.bat
+```
+
+输出到仓库根目录 `..\MCHOSE-AutoSwitch-UI.exe`。`MainWindow.xaml` 作为嵌入资源打包，运行时用 `XamlReader` 加载，因此没有额外的 XAML/BAML 编译步骤。依赖 `System.Xaml.dll`、`WPF\PresentationCore.dll`、`WPF\PresentationFramework.dll`、`WPF\WindowsBase.dll`、`System.Web.Extensions.dll`（均在 `%SystemRoot%\Microsoft.NET\Framework64\v4.0.30319` 下）。
+
 ### 云编译
 
-仓库已配好 GitHub Actions（`.github/workflows/build.yml`），push 到 `main` 或手动 `Run workflow` 就会编译两版并上传 artifact；**打 `v*` 标签会自动发 Release 并附上两个 exe 及对应的 `.sha256` 校验文件**。如果仓库里设置了 `SIGN_PFX_BASE64` 和 `SIGN_PFX_PASSWORD` 两个 secrets，编译完会自动给两个 exe 做自签名（SHA-256 + 时间戳）；没设就跳过签名步骤。
+仓库已配好 GitHub Actions（`.github/workflows/build.yml`），push 到 `main` 或手动 `Run workflow` 就会编译 C# 单文件版、新版 WPF 界面、C++ 引擎三个 job 并上传 artifact；**打 `v*` 标签会自动发 Release 并附上三个 exe 及对应的 `.sha256` 校验文件**。如果仓库里设置了 `SIGN_PFX_BASE64` 和 `SIGN_PFX_PASSWORD` 两个 secrets，编译完会自动给三个 exe 做自签名（SHA-256 + 时间戳）；没设就跳过签名步骤。
 
 ## 已知限制
 
@@ -299,7 +345,7 @@ build.bat
 - 耳机麦克风联动按端点名称识别（含 `MCHOSE`、排除 `Hands-Free`/`免提`）；如果换了其它型号或系统语言导致端点名称不同，需要调整匹配规则。当前无法检测耳机物理麦克风按键的位置，只自动切换默认录音设备并按静音状态解除一次静音。
 - 耳机开机后接收器要几秒才恢复回显，这段时间程序会认为「离线」，属于正常现象。
 - 部分分区的系统自带 Win11 主题差异会导致界面观感略有不同（例如按钮圆角/阴影）；复选框等个别控件仍是原生控件。
-- 自动更新依赖 GitHub Releases API 与 `api.github.com` 可访问；公司代理/离线环境会提示检查失败，不影响自动切换、电量、手机音频等功能。自动更新只替换当前版本的 exe，不会自动覆盖你的配置。
+- 自动更新依赖 GitHub Releases API 与 `api.github.com` 可访问；公司代理/离线环境会提示检查失败，不影响自动切换、电量、手机音频等功能。自动更新只替换程序的 exe（v1.5.0 起同时替换引擎和新版界面），不会自动覆盖你的配置。
 - 诊断包默认导出到桌面（不可写时数据目录）；只导出文本信息，不包含音频录制内容，手机设备名称和 ID 会脱敏为 `<已脱敏>`。
 
 ## 自检
@@ -348,6 +394,7 @@ MCHOSE-AutoSwitch-Cpp.exe --export-diagnostics
 
 ## 更新记录
 
+- **v1.5.0** — 新增**独立新版界面（C# WPF 进程）**：`MCHOSE-AutoSwitch-UI.exe` 与 C++ 引擎同目录运行，通过本地命名管道 JSON 行协议通信；960×680 横向两栏布局（状态条 + 切换规则/耳机麦克风/手机蓝牙音频/启动与运行 + 底部操作栏 + 可折叠日志抽屉），支持**深色 / 浅色 / 跟随系统**主题并记住窗口位置尺寸（`ui.ini`），自定义深色 ScrollBar/ComboBox/CheckBox/按钮/滑块模板，端点下拉显示当前选中项，设置改动有未保存提示，音量滑条防抖，麦克风电平经 IPC 由引擎桥接采集（界面可见时启动、关闭/最小化即停），新增「检查更新」入口。引擎新增命名管道服务、日志环形缓冲（最近 500 行）与 `OpenMainUI`（默认拉起新界面，找不到新界面或 `--classic-ui` 时回退旧自绘界面，托盘菜单/双击仍由引擎管理）。自动更新扩展为同时下载校验并替换引擎和界面 exe（失败一起回滚、界面原本打开时更新后自动重启）。CI 新增 WPF 界面构建/签名/校验 artifact 并加入 Release；C# 单文件版版本号同步为 v1.5.0，旧版界面与功能不变。
 - **v1.4.0** — 两版增强**手机蓝牙音频**：① 新增「**首次连接后自动断开重连一次（修复首次无声）**」开关（默认关闭，配置键 `PhoneAudioReconnectOnce`）：开启后每个耳机上线周期内，自动连接首次成功后约 0.9 秒自动断开、约 1.5 秒后重新连接一次，重连成功不再循环；只对自动连接生效，手动连接不触发，中途关闭开关会取消尚未执行的断开。② 自动连接增强为「**耳机连上时自动检测并连接手机**」：连续 3 次连接失败后不再永久停止，而是进入等待状态，通过 `bthprops.cpl` 蓝牙接口（只枚举已记住设备，不主动扫描/连接）每约 0.8 秒检测所选手机是否已与电脑蓝牙连接——未连接时显示「等待手机蓝牙连接…」，检测到连上就自动重试；如果失败时手机蓝牙本来就已连接，则等断开后重新连接再重试；手动「立即连接」可随时跳出等待。整个检测和重连状态机仍在手机音频后台线程中执行，不阻塞 HID 探针与断连切换，无新增常驻线程或库依赖。更新了 README 说明与 AGENTS 文档。
 - **v1.3.0** — 两版新增：① **「耳机麦克风」卡片**（实时电平 + 音量滑条 + 静音按钮）：仅当前默认录音是 MCHOSE 2.4G 麦克风时启用，否则整卡置灰；`waveIn` 16 kHz/16 bit/单声道约 50 ms 刷新 RMS→dBFS→0~100%，只在主窗口可见且非最小化时采集、隐藏即释放；音量滑条调用 `SetMasterVolumeLevelScalar`（支持滚轮 ±2%），静音按钮 `SetMute` 只响应当前操作且不自动解除手动静音（下次重连仍按原规则解除一次）。② **一键导出诊断包**：桌面生成 `MCHOSE-Diag-*.zip`，含日志、脱敏配置、系统信息、音频/运行状态；手机名称和 ID 在配置、日志和端点枚举中全部替换为 `<已脱敏>`；C++ 版新增 `--export-diagnostics` 命令行入口。③ **应用内自动更新**：托盘「检查更新」+「启动时每天检查一次更新（只提示，不自动安装）」开关（默认开、每日最多一次）；发现新版先询问，下载对应 exe 与 `.sha256` 并校验 SHA-256，通过后由临时 PowerShell 助手等旧进程退出→备份 `.old`→替换→启动新版，失败自动回滚并写入 `update-failed.txt` 下次启动提示；CI 在签名后为两版生成并上传/发布 `.sha256`。④ 修复 C++ 版电平刷新时「耳机麦克风」卡片内组件闪烁：电平变化改为只重画电平条和百分比文字到独立内存位图后一次 `BitBlt`，不再直接往窗口 DC 绘制；状态/交互变化走整窗内存位图。新增配置键 `AutoUpdateCheck`、`LastUpdateCheck`；C# 构建新增 `System.IO.Compression.dll` / `System.IO.Compression.FileSystem.dll` 引用；更新了 README 截图与说明。
 - **v1.2.0** — 两版加入**扬声器/麦克风设备记忆与麦克风联动**：耳机连上时记住当前默认扬声器并切到耳机，同时自动把 Windows 默认录音设备切到 2.4G 耳机麦克风（`Mic (MCHOSE V9 PRO)`，排除蓝牙 Hands-Free），若耳麦静音则解除一次、已开启不动；断开/接收器不在/退出程序时，仅在当前默认仍是 MCHOSE 耳机扬声器或麦克风时恢复连接前记住的原设备，原扬声器不可用回退到配置的「兜底输出设备」再自动挑选内置扬声器，原麦克风不可用回退内置麦克风；暂停监控不恢复、不抢用户手动选择的其它设备。主界面「切换规则」新增「耳机连上自动切麦克风并解除静音」开关（默认开），原「断开后切换到」改名「兜底输出设备（原扬声器不可用时）」；诊断日志新增 `[麦克风]` 切换/静音/恢复记录；新增 `SpeakerRestoreId/Name`、`MicRestoreId/Name`、`MicAutoSwitch` 配置键。HID 探针、断连判定与手机音频调度均不受影响。

@@ -1295,7 +1295,7 @@ namespace MchoseAutoSwitch
         private PillButton _btnSave, _btnTest, _btnRefresh, _btnLogDir, _btnBattery, _btnCopyLog;
         private PillButton _btnPhoneRefresh, _btnPhoneConnect;
         private Label _lblPhoneStatus;
-        private CheckBox _chkPhoneAuto, _chkPhoneOffline;
+        private CheckBox _chkPhoneAuto, _chkPhoneOffline, _chkPhoneReconnect;
         private ComboBox _cmbPhone;
         private SmoothDropPopup _drop;
         private ComboHook _hookOffline, _hookOnline, _hookPhone;
@@ -1344,7 +1344,7 @@ namespace MchoseAutoSwitch
             StartPosition = FormStartPosition.CenterScreen;
             Font = F(9f);
             BackColor = BgColor;
-            ClientSize = new Size(Dpi.S(520), Dpi.S(976));
+            ClientSize = new Size(Dpi.S(520), Dpi.S(1004));
 
             DoubleBuffered = true;
 
@@ -1704,7 +1704,7 @@ namespace MchoseAutoSwitch
 
             // ---------- 手机蓝牙音频（A2DP Sink，辅助功能） ----------
             CardPanel card4 = new CardPanel();
-            B(card4, 16, 644, 488, 168);
+            B(card4, 16, 644, 488, 196);
             Controls.Add(card4);
 
             Label capPhone = Caption("手机蓝牙音频（A2DP Sink）");
@@ -1722,7 +1722,7 @@ namespace MchoseAutoSwitch
 
             _syncingToggles = true;
             _chkPhoneAuto = new CheckBox();
-            _chkPhoneAuto.Text = "耳机连上时自动连接手机";
+            _chkPhoneAuto.Text = "耳机连上时自动检测并连接手机";
             _chkPhoneAuto.Font = F(9f);
             _chkPhoneAuto.ForeColor = TextMain;
             _chkPhoneAuto.BackColor = Color.Transparent;
@@ -1756,6 +1756,24 @@ namespace MchoseAutoSwitch
             };
             B(_chkPhoneOffline, 266, 60, 206, 22);
             card4.Controls.Add(_chkPhoneOffline);
+
+            _chkPhoneReconnect = new CheckBox();
+            _chkPhoneReconnect.Text = "首次连接后自动断开重连一次（修复首次无声）";
+            _chkPhoneReconnect.Font = F(9f);
+            _chkPhoneReconnect.ForeColor = TextMain;
+            _chkPhoneReconnect.BackColor = Color.Transparent;
+            _chkPhoneReconnect.Checked = Prefs.PhoneAudioReconnectOnce;
+            _chkPhoneReconnect.CheckedChanged += delegate
+            {
+                if (_syncingToggles) return;
+                Prefs.PhoneAudioReconnectOnce = _chkPhoneReconnect.Checked;
+                Prefs.Save();
+                Prefs.Log("手机音频首次连接后自动断开重连 = " + (Prefs.PhoneAudioReconnectOnce ? "开" : "关"));
+                _engine.RefreshPhoneAudio();
+                UpdateLabels();
+            };
+            B(_chkPhoneReconnect, 18, 156, 452, 22);
+            card4.Controls.Add(_chkPhoneReconnect);
             _syncingToggles = false;
 
             Label lPhone = Body("手机设备", 9f, TextSub);
@@ -1811,13 +1829,13 @@ namespace MchoseAutoSwitch
             // ---------- 按钮 ----------
             _btnSave = new PillButton(true);
             _btnSave.Text = "保存并应用";
-            B(_btnSave, 16, 822, 126, 38);
+            B(_btnSave, 16, 850, 126, 38);
             _btnSave.Click += delegate { SaveSettings(); };
             Controls.Add(_btnSave);
 
             _btnTest = new PillButton(false);
             _btnTest.Text = "立即切到所选设备";
-            B(_btnTest, 150, 822, 158, 38);
+            B(_btnTest, 150, 850, 158, 38);
             _btnTest.Click += delegate
             {
                 Endpoint ep = _cmbOffline.SelectedItem as Endpoint;
@@ -1829,7 +1847,7 @@ namespace MchoseAutoSwitch
 
             _btnCopyLog = new PillButton(false);
             _btnCopyLog.Text = "复制日志";
-            B(_btnCopyLog, 316, 822, 86, 38);
+            B(_btnCopyLog, 316, 850, 86, 38);
             _btnCopyLog.Click += delegate
             {
                 try
@@ -1843,7 +1861,7 @@ namespace MchoseAutoSwitch
 
             _btnLogDir = new PillButton(false);
             _btnLogDir.Text = "打开数据目录";
-            B(_btnLogDir, 410, 822, 94, 38);
+            B(_btnLogDir, 410, 850, 94, 38);
             _btnLogDir.Click += delegate
             {
                 try { System.Diagnostics.Process.Start("explorer.exe", "\"" + Prefs.Dir + "\""); } catch { }
@@ -1860,7 +1878,7 @@ namespace MchoseAutoSwitch
             _txtLog.ForeColor = Color.FromArgb(0x4A, 0x55, 0x63);
             _txtLog.Font = FontCache.Get("Consolas", 8.5f, FontStyle.Regular);
             _txtLog.WordWrap = false;
-            B(_txtLog, 16, 870, 488, 90);
+            B(_txtLog, 16, 898, 488, 90);
             Controls.Add(_txtLog);
 
             _engine.OnLog += OnEngineLog;
@@ -2329,12 +2347,13 @@ namespace MchoseAutoSwitch
             else if (st == PhoneAudio.StConnected)
             {
                 txt = "手机音频：已连接" + (dev.Length > 0 ? " · " + dev : "");
-                if (detail.Length > 0 && detail.IndexOf("保留") >= 0) txt += "（" + detail + "）";
+                if (detail.Length > 0 && (detail.IndexOf("保留") >= 0 || detail.IndexOf("重连") >= 0)) txt += "（" + detail + "）";
                 col = green;
             }
             else if (st == PhoneAudio.StConnecting)
             {
-                txt = "手机音频：正在连接" + (dev.Length > 0 ? " · " + dev : "") + "…";
+                if (detail.IndexOf("自动重连") >= 0) txt = "手机音频：" + detail;
+                else txt = "手机音频：正在连接" + (dev.Length > 0 ? " · " + dev : "") + "…";
                 col = teal;
             }
             else if (st == PhoneAudio.StError)
@@ -2357,7 +2376,7 @@ namespace MchoseAutoSwitch
                 if (detail.Length > 0)
                 {
                     txt = "手机音频：" + detail;
-                    if (detail.IndexOf("未选择") >= 0 || detail.IndexOf("未启用") >= 0) col = orange;
+                    if (detail.IndexOf("未选择") >= 0 || detail.IndexOf("未启用") >= 0 || detail.IndexOf("等待手机蓝牙") >= 0) col = orange;
                 }
                 else txt = "手机音频：未启用";
                 col = TextMuted;
@@ -2549,7 +2568,7 @@ namespace MchoseAutoSwitch
         private void ApplyDpiLayout()
         {
             ApplyDpiTo(this);
-            ClientSize = new Size(Dpi.S(520), Dpi.S(976));
+            ClientSize = new Size(Dpi.S(520), Dpi.S(1004));
             Invalidate(true);
         }
 
@@ -2648,6 +2667,7 @@ namespace MchoseAutoSwitch
             Prefs.PauseMonitor = _chkPause.Checked;
             Prefs.PhoneAudioAuto = _chkPhoneAuto.Checked;
             Prefs.PhoneAudioDisconnectOffline = _chkPhoneOffline.Checked;
+            Prefs.PhoneAudioReconnectOnce = _chkPhoneReconnect.Checked;
             Prefs.MicAutoSwitch = _chkMicAuto.Checked;
             if (_chkAutoUpdate != null) Prefs.AutoUpdateCheck = _chkAutoUpdate.Checked;
             PhoneDevice psel = _cmbPhone.SelectedItem as PhoneDevice;

@@ -7,7 +7,7 @@
 
 ## 0. 一句话说明这个项目
 
-一个 Windows 托盘小工具：**2.4G 无线耳机断电（关机 / 没电 / 走远）时，自动把系统默认播放设备切回原扬声器；耳机重新开机后，自动切回耳机。v1.2.0 起还会记住连接前的默认扬声器/麦克风，并在连上时自动切到 2.4G 耳机麦克风（静音则解除一次）、断开或退出时恢复。v1.3.0 起加入耳机麦克风实时电平/音量/静音卡片、一键导出脱敏诊断包、带 SHA-256 校验与失败回滚的应用内自动更新。**
+一个 Windows 托盘小工具：**2.4G 无线耳机断电（关机 / 没电 / 走远）时，自动把系统默认播放设备切回原扬声器；耳机重新开机后，自动切回耳机。v1.2.0 起还会记住连接前的默认扬声器/麦克风，并在连上时自动切到 2.4G 耳机麦克风（静音则解除一次）、断开或退出时恢复。v1.3.0 起加入耳机麦克风实时电平/音量/静音卡片、一键导出脱敏诊断包、带 SHA-256 校验与失败回滚的应用内自动更新。v1.4.0 起手机蓝牙音频可「首次连接后自动断开重连一次（修复首次无声）」，自动连接连续失败 3 次后会等待并检测手机蓝牙连接再自动重连。**
 
 它由这几部分能力组成：
 
@@ -84,6 +84,16 @@ Windows 上能观察到的所有「耳机状态」信号，对 2.4G 接收器**�
 **关于电量功能（v1.0.16，仅 V9 PRO 辅助功能）**：电量查询只对路径里带 `PID_385D` 的接收器启用，命令是只读的 `55 65 01`，回复 `55 65 <percent 0~100> <status>`（`2=使用中 / 3=充电中 / 4=已充满 / 26=休眠`）。适配别的型号时，要么把 `batteryOk` 判断改成新型号的 PID 并确认它支持同样命令，要么直接禁用这个辅助功能；**不要给未知型号盲发 `55 65 01`**。电量查询和 `55 11` 探针串行共用同一个 HID 句柄，任何情况下都不能影响断连判定，超时必须压到 300ms 左右。
 
 **关于手机蓝牙音频（v1.1.0，辅助功能，与耳机型号无关）**：两版都直接调用 Windows 10 2004+ 的 `Windows.Media.Audio.AudioPlaybackConnection`（A2DP Sink），把已配对手机的蓝牙音频接到电脑。C# 在 `Program.cs` 的 `WinRtPhone` / `PhoneAudio` 类里通过反射调用 WinRT（避免依赖完整 Windows SDK）；C++ 在 `mchose.cpp` 的手机音频区段里手写 WinRT ABI 结构 + 动态从 `combase.dll` 取 `RoInitialize` / `RoGetActivationFactory` / `WindowsCreateString` 等函数，因为 MinGW 没有 `windows.media.audio.h`。`PhoneAudio` 后台线程（C#）/ `PhoneAudioProc`（C++）是独立状态机，串行处理枚举/连接/断开/重试；`ApplyOnline` 确认耳机就绪后 `PhoneSetHeadsetReady(true)`，`ApplyOffline` 开头 `PhoneSetHeadsetReady(false)`，暂停/退出时 `PhoneSyncConfig()` / `PhoneStop()` 通知线程释放连接。**手机音频线程绝不能阻塞 100ms HID 探针循环，断连判定与切换逻辑不能依赖它。** 新机型适配不需要改手机音频部分（设备由用户在界面选择）。
+
+**关于 v1.4.0 手机音频增强**：
+- 配置项 `PhoneAudioReconnectOnce`（默认 `0`，界面复选框「首次连接后自动断开重连一次（修复首次无声）」，C++ 控件 ID 2015）：只对**自动连接**首次成功后生效——等待约 900 ms 后主动 `CloseConnection`，再等约 1500 ms 重新 `OpenConnection`，重连成功后不再循环；每个耳机上线周期只做一次（`reconnectDone` 在 `ApplyOffline` / `PhoneSetHeadsetReady(false)` 或耳机状态变化时重置）。手动点「立即连接/立即断开」会清空 stage 并把 `reconnectDone=true`，不触发自动重连；中途关闭该开关（`PhoneSyncConfig` 不递增配置版本、不断开现有连接）会在下一轮循环的 5.1 步取消尚未执行的自动断开。
+- 自动连接连续失败 3 次后（非手动发起），不再直接 `exhausted`：进入 `btWait` 状态，每约 800 ms 调用 `PhoneBt.IsConnected(devId)`（C# P/Invoke / C++ 动态 `LoadLibraryW(L"bthprops.cpl")` 的 `BluetoothFindFirstDevice/Next/Close`，只枚举已记住设备，`fIssueInquiry=FALSE`，不主动扫描/连接）。从设备 ID 中 `&0&` 后的 12 位十六进制解析蓝牙地址（`PhoneBt.TryParseAddress` / `PhoneParseHex12At`），与 `BLUETOOTH_DEVICE_INFO.Address` 比对读取 `fConnected`。
+  - 失败时手机蓝牙**未连接**（`btNeedDrop=false`）：状态显示「等待手机蓝牙连接…」，检测到 `fConnected` 后自动重试连接。
+  - 失败时手机蓝牙**已连接**（`btNeedDrop=true`）：状态显示「连接失败，等待手机蓝牙重新连接…」，必须先检测到它断开再重新连接，之后才自动重试，避免手机没开蓝牙音频时无限循环。
+  - 等待期间用户手动「立即连接」会立刻跳出等待并尝试（并令 `reconnectDone=true` 不触发首次自动重连）；「立即断开」、耳机断开/重连、暂停、配置变更都会清空 `btWait/btNeedDrop/reconnectStage`。
+  - **该蓝牙检测绝不能放到 UI 或 HID 探针线程**；它仍运行在手机音频后台线程里，调用耗时很小（实测返回 iPhone `fConnected=32`），枚举失败/找不到设备只返回 false，不抛异常、不影响原有连接流程。
+- `PhoneSyncConfig` / `PhoneAudio.Configure` 的「核心配置变更才断开」判断不要包含 `reconnectOnce`，否则用户勾选/取消复选框会把正在播放的手机音频断掉。
+- C++ `WM_COMMAND` 中 `id == 2015` 点击会翻转 `g_uiPhoneReconnect`、写 `g_pref.PhoneAudioReconnectOnce`、`PrefsSave()`、`PhoneSyncConfig()`、写日志并重绘；诊断包 `settings-redacted.ini` 与 `audio.txt` 汇总行也已包含该项。
 
 **关于设备记忆与麦克风联动（v1.2.0，与型号部分相关）**：默认播放/录音端点身份仍按端点名称匹配。当前识别 MCHOSE 耳机播放端点用名称含 `MCHOSE`（并排除 Hands-Free 优先级由 `FindHeadsetId` 决定），识别 2.4G 耳机麦克风用 `FindHeadsetMicId()` / `IsAnyMchoseCapture()`：名称含 `MCHOSE` 且不含 `HANDS-FREE` / `HANDSFREE` / `免提`。换别的型号时，如果 Windows 里的端点显示名不含 `MCHOSE`，要同步改这几处匹配，否则断连恢复和麦克风联动不会生效（核心的断连切扬声器仍能跑）。录音端点枚举来自注册表 `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Capture`，ID 前缀是 `{0.0.1.00000000}.`（播放是 `{0.0.0.00000000}.`）；默认播放/录音都通过 `IPolicyConfig::SetDefaultEndpoint` 对三个 role 调用（对 Capture 端点同样有效，已实测）；解除静音用 `IAudioEndpointVolume`（IID `5CDF2C82-841E-4546-9722-0CF74078229A`，vtable 前 13 个方法），只在 `GetMute()==TRUE` 时 `SetMute(FALSE)` 一次，已开启不动。适配新机型时不要假设录音端点名字或静音能力一致，但保留「只在线时切、只恢复 MCHOSE 端点、不抢用户手选设备」的策略。
 
@@ -177,10 +187,11 @@ PauseMonitor=0
 BatteryPollMin=15                  ; 自动查电量的分钟数，0=关闭自动查询
 ShowBatteryTray=1                  ; 第二个托盘电量图标
 LowBatteryNotify=1                 ; 20% / 10% 低电量气泡
-PhoneAudioAuto=0                   ; 耳机连上时自动连接手机蓝牙音频（0=只手动）
+PhoneAudioAuto=0                   ; 耳机连上时自动检测并连接手机蓝牙音频（0=只手动；失败 3 次后等待检测到手机蓝牙连接再自动重试）
 PhoneAudioDeviceId=                ; 已选手机的 WinRT 设备 ID（界面选择后自动保存）
 PhoneAudioDeviceName=              ; 已选手机显示名
 PhoneAudioDisconnectOffline=1      ; 耳机断开时同时断开手机音频
+PhoneAudioReconnectOnce=0          ; 自动连接首次成功后约 1 秒断开、约 1.5 秒后重连一次（修复首次无声；默认关；v1.4.0）
 SpeakerRestoreId=                  ; 连上耳机前记住的默认扬声器 ID（v1.2.0）
 SpeakerRestoreName=                ; 仅用于显示/日志
 MicRestoreId=                      ; 连上耳机前记住的默认麦克风 ID（v1.2.0）
@@ -224,7 +235,7 @@ g++ mchose.cpp res.o -o MCHOSE-AutoSwitch-Cpp.exe -std=c++17 -O2 -municode -mwin
   -luser32 -lgdi32 -ladvapi32 -lwinmm -lpsapi -lwinhttp
 ```
 
-`-municode` 必需（入口是 `wWinMain`），`-static` 保证不依赖 libgcc/libstdc++ DLL，`-lwinhttp` 是「检查更新」用的 WinHTTP。手机音频不需要新增链接库：WinRT 函数是运行时 `LoadLibraryW(L"combase.dll")` + `GetProcAddress` 取的。诊断/更新用到的 advapi32（注册表、CryptoAPI SHA-256）、winmm（waveIn 电平）、winhttp 都已在链接项里，v1.3.0 不需要新增库。
+`-municode` 必需（入口是 `wWinMain`），`-static` 保证不依赖 libgcc/libstdc++ DLL，`-lwinhttp` 是「检查更新」用的 WinHTTP。手机音频不需要新增链接库：WinRT 函数是运行时 `LoadLibraryW(L"combase.dll")` + `GetProcAddress` 取的；v1.4.0 的蓝牙状态检测同样运行时 `LoadLibraryW(L"bthprops.cpl")` 动态取函数。诊断/更新用到的 advapi32（注册表、CryptoAPI SHA-256）、winmm（waveIn 电平）、winhttp 都已在链接项里，v1.4.0 不需要新增库。
 
 ### 没有编译器怎么办
 
@@ -245,6 +256,8 @@ CI 两个 job 在编译后各有一个「代码签名」步骤：读 secrets `SI
 | 验证 COM 接口（仅 C++） | `MCHOSE-AutoSwitch-Cpp.exe --selftest`：把自己设为默认端点再读回确认，打印 `SetDefaultEndpoint(自身) => r0=... r1=... r2=...`，`0x00000000` 是 S_OK |
 | 诊断 V9 PRO 电量协议 | 先退出主程序，再运行 `MCHOSE-AutoSwitch.exe --probe-battery` 或 `MCHOSE-AutoSwitch-Cpp.exe --probe-battery`：发一次 `55 65 01`，日志写入原始回复/电量/状态，退出码 0 成功 / 2 未找到或不支持 / 3 无有效回复 |
 | 验证手机音频（A2DP Sink） | 主界面「手机蓝牙音频」卡片点「刷新」应枚举到已配对手机；点「立即连接」/勾选自动连接后日志出现 `[手机音频] 开始连接：<手机名>` → `[手机音频] 已连接：<手机名>`；暂停监控或退出时出现断开日志。测试时先退出 `AudioPlaybackConnector64.exe`，避免双方抢同一个手机 A2DP Sink |
+| 验证 v1.4.0 手机首次自动重连 | 勾选「首次连接后自动断开重连一次（修复首次无声）」→ 关闭再重新勾选「耳机连上时自动检测并连接手机」（或让耳机重新上线）→ 日志依次出现 `已连接` → `首次连接成功，约 1 秒后自动断开重连一次（修复首次无声）` →（约 1s）`首次连接后自动重连：已断开，约 1.5 秒后重新连接` →（约 1.5s）`开始自动重连手机音频` → `已连接`，之后不再循环；手动点「立即连接」不出现上述三行；`settings.ini` 中 `PhoneAudioReconnectOnce` 随之保存；关闭该复选框后当前播放不断开 |
+| 验证 v1.4.0 蓝牙检测等待自动重连 | 选一个有效但当前未连接的设备 ID（或让手机蓝牙关闭）使自动连接连续失败 3 次，日志应出现 `已重试 3 次仍未成功，等待检测到手机蓝牙连接后自动重试`，界面状态「等待手机蓝牙连接…」；保持耳机在线并打开手机蓝牙/让手机重新连接电脑蓝牙后，日志出现 `检测到手机蓝牙已连接，自动连接手机音频` 并重新尝试；若失败时手机蓝牙本来已连接，则状态为「连接失败，等待手机蓝牙重新连接…」，需等手机蓝牙断开再连上才触发；等待期间点「立即连接」立即尝试且不触发首次自动重连 |
 | 验证设备记忆与麦克风联动 | 先退出程序，把 Windows 默认扬声器/麦克风切成非耳机设备，再启动程序连上耳机，日志应出现「已记住原扬声器」「[麦克风] 已记住原默认麦克风」→「[麦克风] 切换 -> Mic (MCHOSE V9 PRO)」；把耳机麦克风先静音再连上应出现「[麦克风] 已取消静音」，已开启时出现「[麦克风] 麦克风已处于开启状态」；耳机断开或退出程序后，日志出现「[麦克风] 恢复默认麦克风 -> <原设备>」且默认播放恢复原扬声器；原扬声器被拔掉时应回退到兜底输出设备。也可直接看 `%APPDATA%\MCHOSE-AutoSwitch*\app.log` 里的 `[麦克风]` 行 |
 | 验证耳机麦克风卡片（v1.3.0） | 连上耳机并让默认录音成为 2.4G 麦克风，打开主界面卡片的电平条应随机房声音/说话起伏、数字与条一致且不卡顿；点静音按钮应写日志「已手动静音」且按钮变红「取消静音」，再点取消；拖音量滑条/滚轮应显示百分比并立即改变系统耳麦音量；关闭主界面后日志应出现「实时电平采集已停止」，重开恢复；默认录音切到别的麦克风后整卡应置灰且不响应点击 |
 | 验证诊断包（v1.3.0） | 点主界面「导出诊断包」或运行 `MCHOSE-AutoSwitch-Cpp.exe --export-diagnostics`，桌面生成 `MCHOSE-Diag-*.zip`，里面应有 `app.log`、`app.log.1`、`settings-redacted.ini`、`system.txt`、`audio.txt`；用文本搜索确认手机名/手机设备 ID 全部是 `<已脱敏>`，且 `audio.txt` 中端点枚举完整 |
@@ -299,6 +312,9 @@ CI 两个 job 在编译后各有一个「代码签名」步骤：读 secrets `SI
 41. **Release 资产名和 `.sha256` 是自动更新的硬约定**：C# 版资产名必须是 `MCHOSE-AutoSwitch.exe` + `MCHOSE-AutoSwitch.exe.sha256`，C++ 版必须是 `MCHOSE-AutoSwitch-Cpp.exe` + `MCHOSE-AutoSwitch-Cpp.exe.sha256`。缺某个资产时不能下载，只能询问用户是否打开 Release 页面手动下载。旧 tag（例如 v1.2.0）没有 `.sha256`，所以旧版客户端升级到 v1.3.0 应走「缺资产→打开 Release 页」分支，这是预期行为。
 42. **C# 诊断包需要压缩程序集引用，C++ 诊断包依赖系统 tar.exe**：C# `ZipFile.CreateFromDirectory` 需要 `/r:System.IO.Compression.dll` 和 `/r:System.IO.Compression.FileSystem.dll`，`build.bat` 和 CI 都要保留；C++ 用 `tar.exe -a -c -f` 打包，失败时保留临时文件夹并返回路径，不把它当致命错误。
 43. **C++ 自绘麦克风卡片的鼠标状态要清理干净**：`WM_LBUTTONDOWN` 在滑条区域要 `SetCapture`，`WM_LBUTTONUP` / `WM_CAPTURECHANGED` 要释放捕获并结束拖动；滑条区域 `MicSliderRect` 与静音按钮 `MicMuteRect` 严格分开，静音悬停只在按钮区域触发，滚轮在滑条区域调 ±2%。`MicTimerTick` 只在状态变化时全卡刷新、仅电平变化时走 `MicRepaintLevel`，别每次定时都全窗刷新。
+44. **首次自动重连只对自动连接生效，且每个耳机上线周期只做一次（v1.4.0）**：`reconnectStage` 1=等待断开、2=等待重连，900 ms / 1500 ms 两段时间要用 `reconnectDone`/`reconnectAt` 守护；手动「立即连接/立即断开」把 `reconnectDone=true` 并清 stage/wait，耳机关联状态变化或暂停时重置；切换 `PhoneAudioReconnectOnce` 不能递增手机配置版本（否则会断开正在播放的连接），但若正处于 stage 1，下一轮循环必须立刻取消。改这个流程时别把 `btWait` 的检测放到 HID 探针线程或 UI 线程。
+45. **蓝牙状态检测用 `bthprops.cpl` 枚举已记住设备**：不要用 `DeviceInterface` 的 AEP 属性（实测为空），也不要主动 inquiry/连接（`fIssueInquiry=FALSE`）；从 `PhoneAudioDeviceId` 的 `&0&<12hex>` 解析经典蓝牙地址，比对 `BLUETOOTH_DEVICE_INFO.Address` 读 `fConnected`。C++ 结构体布局按 x64 校准了 `sizeof(SEARCH)=40`、`sizeof(INFO)=560`；C# 用 `[StructLayout]` 保持同样布局。动态加载失败、地址解析失败或枚举失败一律返回 false，不得抛异常或改变连接状态；只有手机只维持 BLE 连接时可能检测为未连接，属已知限制。
+46. **自动连接失败 3 次后进入等待而不是永久停止（v1.4.0）**：仅在非手动、自动开关开启且未被手动断开时进入 `btWait`；如果失败时手机蓝牙已连接，必须置 `btNeedDrop=true` 等断开后重新连上再试，否则手机会无限重试。手动连接/断开、耳机状态变化、暂停、配置变更、退出都要清 `btWait/btNeedDrop/reconnectStage`；等待状态要用橙色/清晰文字提示，并且仍由手机音频后台线程串行处理（不新增线程）。
 
 ---
 
@@ -320,6 +336,7 @@ CI 两个 job 在编译后各有一个「代码签名」步骤：读 secrets `SI
 - [ ] 耳机麦克风卡片（v1.3.0）：主界面显示「耳机麦克风」卡片且电平随声音变化时卡片内其它控件不闪；电平条/百分比同步、静音按钮切换并写日志、滑条拖动和滚轮生效且系统音量同步；关闭主界面停止采集、重开恢复；默认录音非耳机麦克风时整卡置灰；断连/重连延迟仍约 300~400 ms
 - [ ] 诊断包（v1.3.0）：两版都能导出桌面 zip，`tar.exe` 正常；zip 内 5 个文本文件完整；搜索手机名/手机 ID 均为 `<已脱敏>`；C++ `--export-diagnostics` 退出码 0/1 正确
 - [ ] 自动更新（v1.3.0）：每日检查只在 `LastUpdateCheck` 不是今天时触发一次并写日志；手动检查能解析最新 tag；Release 资产同时包含两个 exe 与各自 `.sha256`，本地 `sha256sum`/PowerShell `Get-FileHash` 与 `.sha256` 一致；无新版本/网络失败不崩溃不阻塞探针
+- [ ] 手机音频增强（v1.4.0）：两版勾选「首次连接后自动断开重连一次（修复首次无声）」并在自动连接成功后，日志按 900 ms/1500 ms 自动断开重连一次且不循环，`PhoneAudioReconnectOnce=1` 已保存，手动连接不触发；界面新复选框文案完整、不遮挡；连续失败 3 次后进入等待检测手机蓝牙连接状态而非永久停用，等待期间 HID 探针 100 ms 心跳与断连切换延迟（约 300~400 ms）不受影响；诊断包 `settings-redacted.ini` 含 `PhoneAudioReconnectOnce`、`audio.txt` 含对应汇总说明
 
 ---
 

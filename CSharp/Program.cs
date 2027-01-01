@@ -20,7 +20,7 @@ namespace MchoseAutoSwitch
     // ========================= 版本信息 =========================
     internal static class AppInfo
     {
-        public const string Version = "v1.3.0";
+        public const string Version = "v1.4.0";
         public const string ReleaseUrl = "https://github.com/yss161/MCHOSE-AutoSwitch/releases/latest";
         public const string LatestApi = "https://api.github.com/repos/yss161/MCHOSE-AutoSwitch/releases/latest";
 
@@ -77,6 +77,7 @@ namespace MchoseAutoSwitch
         public static string PhoneAudioDeviceId = "";
         public static string PhoneAudioDeviceName = "";
         public static bool PhoneAudioDisconnectOffline = true;
+        public static bool PhoneAudioReconnectOnce = false;
         // 设备记忆：连上耳机前使用的默认扬声器/麦克风，断开或退出时恢复
         public static string SpeakerRestoreId = "";
         public static string SpeakerRestoreName = "";
@@ -119,6 +120,7 @@ namespace MchoseAutoSwitch
                     else if (k == "PhoneAudioDeviceId") PhoneAudioDeviceId = v;
                     else if (k == "PhoneAudioDeviceName") PhoneAudioDeviceName = v;
                     else if (k == "PhoneAudioDisconnectOffline") PhoneAudioDisconnectOffline = (v == "1");
+                    else if (k == "PhoneAudioReconnectOnce") PhoneAudioReconnectOnce = (v == "1");
                     else if (k == "SpeakerRestoreId") SpeakerRestoreId = v;
                     else if (k == "SpeakerRestoreName") SpeakerRestoreName = v;
                     else if (k == "MicRestoreId") MicRestoreId = v;
@@ -153,6 +155,7 @@ namespace MchoseAutoSwitch
                 sb.AppendLine("PhoneAudioDeviceId=" + PhoneAudioDeviceId);
                 sb.AppendLine("PhoneAudioDeviceName=" + PhoneAudioDeviceName);
                 sb.AppendLine("PhoneAudioDisconnectOffline=" + (PhoneAudioDisconnectOffline ? "1" : "0"));
+                sb.AppendLine("PhoneAudioReconnectOnce=" + (PhoneAudioReconnectOnce ? "1" : "0"));
                 sb.AppendLine("SpeakerRestoreId=" + SpeakerRestoreId);
                 sb.AppendLine("SpeakerRestoreName=" + SpeakerRestoreName);
                 sb.AppendLine("MicRestoreId=" + MicRestoreId);
@@ -1291,6 +1294,126 @@ namespace MchoseAutoSwitch
         }
     }
 
+    // 检测已选手机的经典蓝牙是否处于连接状态（只读取，不发起连接/查询）。
+    // 用系统自带的 bthprops.cpl，避免额外依赖；每次只枚举已记住设备，开销很小。
+    internal static class PhoneBt
+    {
+        [StructLayout(LayoutKind.Sequential)]
+        private struct SEARCH_PARAMS
+        {
+            public int dwSize;
+            public int fReturnAuthenticated;
+            public int fReturnRemembered;
+            public int fReturnUnknown;
+            public int fReturnConnected;
+            public int fIssueInquiry;
+            public byte cTimeoutMultiplier;
+            public IntPtr hRadio;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct SYSTEMTIME_X
+        {
+            public ushort wYear, wMonth, wDayOfWeek, wDay, wHour, wMinute, wSecond, wMilliseconds;
+        }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct DEVICE_INFO
+        {
+            public int dwSize;
+            public ulong Address;
+            public uint ulClassofDevice;
+            public int fConnected;
+            public int fRemembered;
+            public int fAuthenticated;
+            public SYSTEMTIME_X stLastSeen;
+            public SYSTEMTIME_X stLastUsed;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 248)]
+            public string szName;
+        }
+
+        [DllImport("bthprops.cpl", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr BluetoothFindFirstDevice(ref SEARCH_PARAMS p, ref DEVICE_INFO i);
+
+        [DllImport("bthprops.cpl", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool BluetoothFindNextDevice(IntPtr h, ref DEVICE_INFO i);
+
+        [DllImport("bthprops.cpl", SetLastError = true)]
+        private static extern bool BluetoothFindDeviceClose(IntPtr h);
+
+        private static int HexVal(char c)
+        {
+            if (c >= '0' && c <= '9') return c - '0';
+            if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+            if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+            return -1;
+        }
+
+        private static bool ParseHex12At(string s, int start, out ulong addr)
+        {
+            addr = 0;
+            if (start < 0 || start + 12 > s.Length) return false;
+            if (start > 0 && HexVal(s[start - 1]) >= 0) return false;
+            if (start + 12 < s.Length && HexVal(s[start + 12]) >= 0) return false;
+            for (int i = 0; i < 12; i++)
+            {
+                int v = HexVal(s[start + i]);
+                if (v < 0) return false;
+                addr = (addr << 4) | (ulong)(uint)v;
+            }
+            return true;
+        }
+
+        // 从 AudioPlaybackConnection 的设备 ID 中解析蓝牙地址（12 位十六进制）
+        public static bool TryParseAddress(string deviceId, out ulong addr)
+        {
+            addr = 0;
+            if (string.IsNullOrEmpty(deviceId)) return false;
+            int p = deviceId.IndexOf("&0&", StringComparison.OrdinalIgnoreCase);
+            if (p >= 0 && ParseHex12At(deviceId, p + 3, out addr)) return true;
+            for (int i = 0; i + 12 <= deviceId.Length; i++)
+            {
+                if (HexVal(deviceId[i]) < 0) continue;
+                if (ParseHex12At(deviceId, i, out addr)) return true;
+            }
+            return false;
+        }
+
+        public static bool IsConnected(string deviceId)
+        {
+            ulong addr;
+            if (!TryParseAddress(deviceId, out addr)) return false;
+            try
+            {
+                SEARCH_PARAMS sp = new SEARCH_PARAMS();
+                sp.dwSize = Marshal.SizeOf(typeof(SEARCH_PARAMS));
+                sp.fReturnAuthenticated = 1;
+                sp.fReturnRemembered = 1;
+                sp.fReturnUnknown = 0;
+                sp.fReturnConnected = 1;
+                sp.fIssueInquiry = 0;
+                DEVICE_INFO info = new DEVICE_INFO();
+                info.dwSize = Marshal.SizeOf(typeof(DEVICE_INFO));
+                info.szName = "";
+                IntPtr h = BluetoothFindFirstDevice(ref sp, ref info);
+                if (h == IntPtr.Zero) return false;
+                try
+                {
+                    do
+                    {
+                        if (info.Address == addr) return info.fConnected != 0;
+                    } while (BluetoothFindNextDevice(h, ref info));
+                    return false;
+                }
+                finally
+                {
+                    BluetoothFindDeviceClose(h);
+                }
+            }
+            catch { return false; }
+        }
+    }
+
     internal sealed class PhoneAudio
     {
         public const int StOff = 0;
@@ -1309,7 +1432,7 @@ namespace MchoseAutoSwitch
         private readonly AutoResetEvent _wake = new AutoResetEvent(false);
         private Thread _thread;
         private volatile bool _stop;
-        private volatile bool _auto, _offlineDisconnect, _headset, _paused;
+        private volatile bool _auto, _offlineDisconnect, _headset, _paused, _reconnectOnce;
         private volatile string _devId = "", _devName = "";
         private int _cfgVer;
 
@@ -1323,7 +1446,7 @@ namespace MchoseAutoSwitch
 
         public bool IsConnected { get { return Status == StConnected; } }
 
-        public void Configure(bool auto, string devId, string devName, bool offlineDisconnect, bool paused)
+        public void Configure(bool auto, string devId, string devName, bool offlineDisconnect, bool paused, bool reconnectOnce)
         {
             bool coreChanged = (_auto != auto) || (_devId != (devId ?? "")) || (_paused != paused);
             _auto = auto;
@@ -1331,6 +1454,7 @@ namespace MchoseAutoSwitch
             _devName = devName ?? "";
             _offlineDisconnect = offlineDisconnect;
             _paused = paused;
+            _reconnectOnce = reconnectOnce;
             if (coreChanged) Interlocked.Increment(ref _cfgVer);
             _wake.Set();
         }
@@ -1397,6 +1521,10 @@ namespace MchoseAutoSwitch
             int attempts = 0;
             DateTime nextAt = DateTime.MinValue;
             bool exhausted = false, suppressed = false, manual = false;
+            int reconnectStage = 0;   // 0=无 1=等待自动断开 2=等待自动重连
+            DateTime reconnectAt = DateTime.MinValue;
+            bool reconnectDone = false;
+            bool btWait = false, btNeedDrop = false;
             bool unsupported = !WinRtPhone.Supported();
             if (unsupported) Publish(StUnsupported, "当前系统不支持（需要 Windows 10 2004 及以上）", _devName);
 
@@ -1412,6 +1540,7 @@ namespace MchoseAutoSwitch
                         seenCfg = cfg;
                         if (conn != null) { WinRtPhone.CloseConnection(conn); conn = null; Log("设置已变更，已断开手机音频"); }
                         attempts = 0; nextAt = DateTime.MinValue; exhausted = false; suppressed = false; manual = false;
+                        reconnectStage = 0; reconnectDone = false; btWait = false; btNeedDrop = false;
                     }
 
                     // 2) 手动请求
@@ -1419,6 +1548,7 @@ namespace MchoseAutoSwitch
                     {
                         if (conn != null) { WinRtPhone.CloseConnection(conn); conn = null; }
                         manual = false; suppressed = true; exhausted = false; attempts = 0; nextAt = DateTime.MinValue;
+                        reconnectStage = 0; btWait = false; btNeedDrop = false; reconnectDone = true;
                         Publish(StOff, "已手动断开", _devName);
                         Log("已手动断开");
                     }
@@ -1430,6 +1560,7 @@ namespace MchoseAutoSwitch
                         else if (conn == null)
                         {
                             manual = true; suppressed = false; exhausted = false; attempts = 0; nextAt = DateTime.MinValue;
+                            reconnectStage = 0; btWait = false; btNeedDrop = false; reconnectDone = true;
                             Log("手动连接手机音频");
                         }
                     }
@@ -1439,17 +1570,20 @@ namespace MchoseAutoSwitch
                     {
                         seenHeadset = _headset;
                         attempts = 0; nextAt = DateTime.MinValue; exhausted = false; suppressed = false; manual = false;
+                        reconnectStage = 0; reconnectDone = false; btWait = false; btNeedDrop = false;
                         if (_headset && conn == null) Log("耳机已就绪，准备连接手机音频");
                     }
                     if (_paused != seenPaused)
                     {
                         seenPaused = _paused;
                         attempts = 0; nextAt = DateTime.MinValue; exhausted = false;
+                        reconnectStage = 0; reconnectDone = false; btWait = false; btNeedDrop = false;
                     }
 
                     if (unsupported)
                     {
                         if (conn != null) { WinRtPhone.CloseConnection(conn); conn = null; }
+                        reconnectStage = 0; btWait = false; btNeedDrop = false;
                         Publish(StUnsupported, "当前系统不支持（需要 Windows 10 2004 及以上）", _devName);
                         _wake.WaitOne(200);
                         continue;
@@ -1458,6 +1592,7 @@ namespace MchoseAutoSwitch
                     if (_paused)
                     {
                         if (conn != null) { WinRtPhone.CloseConnection(conn); conn = null; Log("监控已暂停，已断开手机音频"); }
+                        reconnectStage = 0; btWait = false; btNeedDrop = false;
                         Publish(StPaused, "监控已暂停", _devName);
                         _wake.WaitOne(150);
                         continue;
@@ -1469,11 +1604,13 @@ namespace MchoseAutoSwitch
                     // 4) 耳机未就绪：默认断开；关闭“断开时同步断开”时只保留已有连接，不再新连
                     if (!_headset)
                     {
+                        reconnectStage = 0; btWait = false; btNeedDrop = false;
                         if (_offlineDisconnect)
                         {
                             if (conn != null) { WinRtPhone.CloseConnection(conn); conn = null; Log("耳机已断开，已断开手机音频"); }
                             Publish(StOff, "等待耳机连接", devName);
                             attempts = 0; nextAt = DateTime.MinValue; exhausted = false; suppressed = false; manual = false;
+                            reconnectDone = false;
                         }
                         else
                         {
@@ -1502,6 +1639,7 @@ namespace MchoseAutoSwitch
                     // 5) 不需要连接就断开（例如关闭自动、手动断开、未选设备）
                     if (!should)
                     {
+                        reconnectStage = 0; btWait = false; btNeedDrop = false;
                         if (conn != null) { WinRtPhone.CloseConnection(conn); conn = null; Log("已断开手机音频"); }
                         if (_auto && devId.Length == 0) Publish(StOff, "未选择手机设备", devName);
                         else if (suppressed) Publish(StOff, "已手动断开", devName);
@@ -1511,12 +1649,75 @@ namespace MchoseAutoSwitch
                         continue;
                     }
 
+                    // 5.1) 用户中途关闭“首次连接后自动重连”时，取消尚未执行的断开
+                    if (reconnectStage == 1 && !_reconnectOnce) reconnectStage = 0;
+
+                    // 5.2) 首次连接成功后的自动断开重连（只对自动连接、每个耳机周期只做一次）
+                    if (reconnectStage == 1 && conn != null)
+                    {
+                        string cst = WinRtPhone.ConnectionState(conn);
+                        if (cst != "Opened" && cst != "1")
+                        {
+                            reconnectStage = 0; reconnectDone = false;   // 自然断开，交给后面常规断线重连
+                        }
+                        else if (DateTime.UtcNow < reconnectAt)
+                        {
+                            Publish(StConnected, "准备自动重连（修复首次无声）…", devName);
+                            _wake.WaitOne(100);
+                            continue;
+                        }
+                        else
+                        {
+                            WinRtPhone.CloseConnection(conn); conn = null;
+                            reconnectStage = 2; reconnectAt = DateTime.UtcNow.AddMilliseconds(1500);
+                            Log("首次连接后自动重连：已断开，约 1.5 秒后重新连接");
+                            Publish(StConnecting, "正在自动重连（修复首次无声）…", devName);
+                            _wake.WaitOne(100);
+                            continue;
+                        }
+                    }
+                    if (reconnectStage == 2)
+                    {
+                        if (DateTime.UtcNow < reconnectAt)
+                        {
+                            Publish(StConnecting, "正在自动重连（修复首次无声）…", devName);
+                            _wake.WaitOne(100);
+                            continue;
+                        }
+                        reconnectStage = 0;
+                        attempts = 0; exhausted = false; nextAt = DateTime.MinValue; manual = false;
+                        Log("开始自动重连手机音频");
+                    }
+
+                    // 5.3) 等待检测到手机蓝牙连接（耳机保持连接、自动连接开启时）
+                    if (btWait && conn == null)
+                    {
+                        bool btOn = PhoneBt.IsConnected(devId);
+                        if (btOn && !btNeedDrop)
+                        {
+                            btWait = false; attempts = 0; exhausted = false; nextAt = DateTime.MinValue; manual = false;
+                            Log("检测到手机蓝牙已连接，自动连接手机音频");
+                        }
+                        else
+                        {
+                            if (!btOn)
+                            {
+                                if (btNeedDrop) Log("手机蓝牙已断开，等待重新连接后自动连接手机音频");
+                                btNeedDrop = false;
+                            }
+                            Publish(StOff, btNeedDrop ? "连接失败，等待手机蓝牙重新连接…" : "等待手机蓝牙连接…", devName);
+                            _wake.WaitOne(800);
+                            continue;
+                        }
+                    }
+
                     // 6) 已有连接：检查是否仍处于打开状态
                     if (conn != null)
                     {
                         string st = WinRtPhone.ConnectionState(conn);
                         if (st == "Opened" || st == "1")
                         {
+                            reconnectStage = 0;
                             Publish(StConnected, devName, devName);
                             _wake.WaitOne(120);
                             continue;
@@ -1524,6 +1725,7 @@ namespace MchoseAutoSwitch
                         WinRtPhone.CloseConnection(conn); conn = null;
                         Log("手机音频连接已断开");
                         attempts = 0; exhausted = false; nextAt = DateTime.UtcNow.AddSeconds(2);
+                        reconnectStage = 0;
                         Publish(StOff, "连接已断开，2 秒后重连", devName);
                         _wake.WaitOne(120);
                         continue;
@@ -1560,6 +1762,13 @@ namespace MchoseAutoSwitch
                         conn = c; attempts = 0; exhausted = false; nextAt = DateTime.MinValue;
                         Publish(StConnected, devName, devName);
                         Log("已连接：" + devName);
+                        if (_reconnectOnce && !manual && !reconnectDone)
+                        {
+                            reconnectDone = true;
+                            reconnectStage = 1;
+                            reconnectAt = DateTime.UtcNow.AddMilliseconds(900);
+                            Log("首次连接成功，约 1 秒后自动断开重连一次（修复首次无声）");
+                        }
                     }
                     else
                     {
@@ -1573,9 +1782,30 @@ namespace MchoseAutoSwitch
                         }
                         else
                         {
-                            exhausted = true; manual = false;
-                            Publish(StError, err + "（已重试 3 次，停止自动重试）", devName);
-                            Log("已重试 3 次仍未成功，停止自动重试；耳机关机重连或点“立即连接”可再次尝试");
+                            bool wasManual = manual;
+                            manual = false;
+                            if (!wasManual && _auto && devId.Length > 0 && !suppressed)
+                            {
+                                bool btOn = PhoneBt.IsConnected(devId);
+                                exhausted = false;
+                                btWait = true; btNeedDrop = btOn; nextAt = DateTime.MinValue; reconnectStage = 0;
+                                if (btOn)
+                                {
+                                    Publish(StOff, "连接失败，等待手机蓝牙重新连接…", devName);
+                                    Log("已重试 3 次仍未成功，等待手机蓝牙断开并重新连接后自动重试");
+                                }
+                                else
+                                {
+                                    Publish(StOff, "等待手机蓝牙连接…", devName);
+                                    Log("已重试 3 次仍未成功，等待检测到手机蓝牙连接后自动重试");
+                                }
+                            }
+                            else
+                            {
+                                exhausted = true;
+                                Publish(StError, err + "（已重试 3 次，停止自动重试）", devName);
+                                Log("已重试 3 次仍未成功，停止自动重试；耳机关机重连或点“立即连接”可再次尝试");
+                            }
                         }
                     }
                 }
@@ -1653,7 +1883,7 @@ namespace MchoseAutoSwitch
         private void SyncPhoneConfig()
         {
             _phone.Configure(Prefs.PhoneAudioAuto, Prefs.PhoneAudioDeviceId, Prefs.PhoneAudioDeviceName,
-                Prefs.PhoneAudioDisconnectOffline, Prefs.PauseMonitor);
+                Prefs.PhoneAudioDisconnectOffline, Prefs.PauseMonitor, Prefs.PhoneAudioReconnectOnce);
         }
 
         public void RefreshPhoneAudio()
@@ -2422,7 +2652,9 @@ namespace MchoseAutoSwitch
                     au.AppendLine("手机音频状态: " + (engine.Phone == null ? "?" : engine.Phone.Status + " " + RedactPhone(engine.Phone.Detail ?? "") + " 设备=" + (Prefs.PhoneAudioDeviceName.Length > 0 ? "<已脱敏>" : "")));
                 }
                 au.AppendLine("麦克风联动: " + Prefs.MicAutoSwitch + " / 手机音频自动连接: " + Prefs.PhoneAudioAuto +
-                    " / 耳机关机断开手机音频: " + Prefs.PhoneAudioDisconnectOffline + " / 自动更新检查: " + Prefs.AutoUpdateCheck);
+                    " / 耳机关机断开手机音频: " + Prefs.PhoneAudioDisconnectOffline +
+                    " / 手机首次连接后自动重连: " + Prefs.PhoneAudioReconnectOnce +
+                    " / 手机蓝牙检测自动连接: 随自动连接启用 / 自动更新检查: " + Prefs.AutoUpdateCheck);
                 au.AppendLine("检测间隔: " + Prefs.PollMs + " ms / 电量间隔: " + Prefs.BatteryPollMin + " 分钟");
                 File.WriteAllText(Path.Combine(tmp, "audio.txt"), au.ToString(), new UTF8Encoding(true));
 

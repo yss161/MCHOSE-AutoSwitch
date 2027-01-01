@@ -52,7 +52,7 @@ static const COLORREF C_BTN_HOVER = RGB(0xF4, 0xF8, 0xFC);
 static const COLORREF C_BTN_DOWN = RGB(0xE9, 0xF0, 0xF6);
 static const COLORREF C_BTN_TEXT = RGB(0x33, 0x40, 0x4F);
 
-static const wchar_t* APP_VERSION = L"v1.3.0";
+static const wchar_t* APP_VERSION = L"v1.4.0";
 static const wchar_t* RELEASE_URL = L"https://github.com/yss161/MCHOSE-AutoSwitch/releases/latest";
 
 // ---------------- 全局 ----------------
@@ -132,6 +132,7 @@ struct PrefsT
     std::wstring PhoneAudioDeviceId;
     std::wstring PhoneAudioDeviceName;
     bool PhoneAudioDisconnectOffline;
+    bool PhoneAudioReconnectOnce;
     // 设备记忆：连上耳机前使用的默认扬声器/麦克风，断开或退出时恢复
     std::wstring SpeakerRestoreId;
     std::wstring SpeakerRestoreName;
@@ -144,7 +145,7 @@ struct PrefsT
     std::wstring LastUpdateCheck;
 
     PrefsT() : PollMs(100), Pause(false), BatteryPollMin(15), ShowBatteryTray(true), LowBatteryNotify(true),
-        PhoneAudioAuto(false), PhoneAudioDisconnectOffline(true), MicAutoSwitch(true), AutoUpdateCheck(true) {}
+        PhoneAudioAuto(false), PhoneAudioDisconnectOffline(true), PhoneAudioReconnectOnce(false), MicAutoSwitch(true), AutoUpdateCheck(true) {}
 };
 
 static PrefsT g_pref;
@@ -187,6 +188,8 @@ static void PrefsInit()
     if (pa.size() > 0) g_pref.PhoneAudioAuto = (pa == L"1");
     std::wstring pd = rd(L"PhoneAudioDisconnectOffline");
     if (pd.size() > 0) g_pref.PhoneAudioDisconnectOffline = (pd == L"1");
+    std::wstring prc = rd(L"PhoneAudioReconnectOnce");
+    if (prc.size() > 0) g_pref.PhoneAudioReconnectOnce = (prc == L"1");
     g_pref.SpeakerRestoreId = rd(L"SpeakerRestoreId");
     g_pref.SpeakerRestoreName = rd(L"SpeakerRestoreName");
     g_pref.MicRestoreId = rd(L"MicRestoreId");
@@ -216,6 +219,7 @@ static void PrefsSave()
     WritePrivateProfileStringW(L"cfg", L"PhoneAudioDeviceId", g_pref.PhoneAudioDeviceId.c_str(), g_pref.IniPath.c_str());
     WritePrivateProfileStringW(L"cfg", L"PhoneAudioDeviceName", g_pref.PhoneAudioDeviceName.c_str(), g_pref.IniPath.c_str());
     WritePrivateProfileStringW(L"cfg", L"PhoneAudioDisconnectOffline", g_pref.PhoneAudioDisconnectOffline ? L"1" : L"0", g_pref.IniPath.c_str());
+    WritePrivateProfileStringW(L"cfg", L"PhoneAudioReconnectOnce", g_pref.PhoneAudioReconnectOnce ? L"1" : L"0", g_pref.IniPath.c_str());
     WritePrivateProfileStringW(L"cfg", L"SpeakerRestoreId", g_pref.SpeakerRestoreId.c_str(), g_pref.IniPath.c_str());
     WritePrivateProfileStringW(L"cfg", L"SpeakerRestoreName", g_pref.SpeakerRestoreName.c_str(), g_pref.IniPath.c_str());
     WritePrivateProfileStringW(L"cfg", L"MicRestoreId", g_pref.MicRestoreId.c_str(), g_pref.IniPath.c_str());
@@ -1430,10 +1434,11 @@ struct PhoneCfgT
 {
     bool autoConnect;
     bool offlineDisconnect;
+    bool reconnectOnce;
     bool paused;
     std::wstring devId;
     std::wstring devName;
-    PhoneCfgT() : autoConnect(false), offlineDisconnect(true), paused(false) {}
+    PhoneCfgT() : autoConnect(false), offlineDisconnect(true), reconnectOnce(false), paused(false) {}
 };
 static PhoneCfgT g_phoneCfg;
 static volatile LONG g_phoneCfgVer = 0;
@@ -1490,6 +1495,7 @@ static void PhoneSyncConfig()
     PhoneCfgT n;
     n.autoConnect = g_pref.PhoneAudioAuto;
     n.offlineDisconnect = g_pref.PhoneAudioDisconnectOffline;
+    n.reconnectOnce = g_pref.PhoneAudioReconnectOnce;
     n.paused = g_pref.Pause;
     n.devId = g_pref.PhoneAudioDeviceId;
     n.devName = g_pref.PhoneAudioDeviceName;
@@ -1500,11 +1506,8 @@ static void PhoneSyncConfig()
         (n.paused != g_phoneCfg.paused) ||
         (n.devId != g_phoneCfg.devId) ||
         (n.devName != g_phoneCfg.devName);
-    if (changed)
-    {
-        g_phoneCfg = n;
-        InterlockedIncrement(&g_phoneCfgVer);
-    }
+    g_phoneCfg = n;   // reconnectOnce 等非核心项也同步，但不触发断开重连
+    if (changed) InterlockedIncrement(&g_phoneCfgVer);
     LeaveCriticalSection(&g_phoneLock);
     PhoneWake();
 }
@@ -1535,6 +1538,126 @@ static void PhoneRequestDisconnect()
     PhoneWake();
 }
 
+// ---- 手机蓝牙连接状态检测（只读，不发起蓝牙查询/连接） ----
+// 用来在“耳机保持连接、手机当时不在/蓝牙没开”时等待手机蓝牙重新连上，
+// 检测到后由后台状态机自动连接手机音频。只枚举系统缓存的已记住设备，开销很小。
+#pragma pack(push, 8)
+struct PhoneBtSearchX
+{
+    DWORD dwSize;
+    BOOL fReturnAuthenticated;
+    BOOL fReturnRemembered;
+    BOOL fReturnUnknown;
+    BOOL fReturnConnected;
+    BOOL fIssueInquiry;
+    UCHAR cTimeoutMultiplier;
+    HANDLE hRadio;
+};
+struct PhoneBtInfoX
+{
+    DWORD dwSize;
+    ULONGLONG Address;
+    ULONG ulClassofDevice;
+    BOOL fConnected;
+    BOOL fRemembered;
+    BOOL fAuthenticated;
+    SYSTEMTIME stLastSeen;
+    SYSTEMTIME stLastUsed;
+    WCHAR szName[248];
+};
+#pragma pack(pop)
+#if defined(_WIN64)
+static_assert(sizeof(PhoneBtSearchX) == 40, "PhoneBtSearchX layout mismatch");
+static_assert(sizeof(PhoneBtInfoX) == 560, "PhoneBtInfoX layout mismatch");
+#endif
+
+struct PhoneBtApiX
+{
+    bool tried = false;
+    bool ok = false;
+    void* (WINAPI* FindFirst)(PhoneBtSearchX*, PhoneBtInfoX*) = nullptr;
+    BOOL (WINAPI* FindNext)(void*, PhoneBtInfoX*) = nullptr;
+    BOOL (WINAPI* CloseFind)(void*) = nullptr;
+};
+static PhoneBtApiX g_phoneBtApi;
+
+static bool PhoneBtLoadApi()
+{
+    if (g_phoneBtApi.tried) return g_phoneBtApi.ok;
+    g_phoneBtApi.tried = true;
+    HMODULE mod = LoadLibraryW(L"bthprops.cpl");
+    if (!mod) return false;
+    g_phoneBtApi.FindFirst = (void* (WINAPI*)(PhoneBtSearchX*, PhoneBtInfoX*))GetProcAddress(mod, "BluetoothFindFirstDevice");
+    g_phoneBtApi.FindNext = (BOOL (WINAPI*)(void*, PhoneBtInfoX*))GetProcAddress(mod, "BluetoothFindNextDevice");
+    g_phoneBtApi.CloseFind = (BOOL (WINAPI*)(void*))GetProcAddress(mod, "BluetoothFindDeviceClose");
+    g_phoneBtApi.ok = g_phoneBtApi.FindFirst && g_phoneBtApi.FindNext && g_phoneBtApi.CloseFind;
+    return g_phoneBtApi.ok;
+}
+
+static int PhoneHexVal(wchar_t c)
+{
+    if (c >= L'0' && c <= L'9') return (int)(c - L'0');
+    if (c >= L'a' && c <= L'f') return (int)(c - L'a') + 10;
+    if (c >= L'A' && c <= L'F') return (int)(c - L'A') + 10;
+    return -1;
+}
+
+static bool PhoneParseHex12At(const std::wstring& s, size_t start, ULONGLONG* out)
+{
+    if (start + 12 > s.size()) return false;
+    if (start > 0 && PhoneHexVal(s[start - 1]) >= 0) return false;
+    if (start + 12 < s.size() && PhoneHexVal(s[start + 12]) >= 0) return false;
+    ULONGLONG v = 0;
+    for (size_t i = 0; i < 12; i++)
+    {
+        int d = PhoneHexVal(s[start + i]);
+        if (d < 0) return false;
+        v = (v << 4) | (ULONGLONG)d;
+    }
+    *out = v;
+    return true;
+}
+
+static bool PhoneBtAddressFromId(const std::wstring& id, ULONGLONG* out)
+{
+    *out = 0;
+    size_t p = id.find(L"&0&");
+    if (p != std::wstring::npos && PhoneParseHex12At(id, p + 3, out)) return true;
+    for (size_t i = 0; i + 12 <= id.size(); i++)
+    {
+        if (PhoneHexVal(id[i]) < 0) continue;
+        if (PhoneParseHex12At(id, i, out)) return true;
+    }
+    return false;
+}
+
+static bool PhoneBtConnected(const std::wstring& devId)
+{
+    ULONGLONG addr = 0;
+    if (!PhoneBtAddressFromId(devId, &addr)) return false;
+    if (!PhoneBtLoadApi()) return false;
+    PhoneBtSearchX sp;
+    ZeroMemory(&sp, sizeof(sp));
+    sp.dwSize = sizeof(sp);
+    sp.fReturnAuthenticated = TRUE;
+    sp.fReturnRemembered = TRUE;
+    sp.fReturnUnknown = FALSE;
+    sp.fReturnConnected = TRUE;
+    sp.fIssueInquiry = FALSE;
+    PhoneBtInfoX info;
+    ZeroMemory(&info, sizeof(info));
+    info.dwSize = sizeof(info);
+    void* h = g_phoneBtApi.FindFirst(&sp, &info);
+    if (!h) return false;
+    bool connected = false;
+    do
+    {
+        if (info.Address == addr) { connected = (info.fConnected != 0); break; }
+    } while (g_phoneBtApi.FindNext(h, &info));
+    g_phoneBtApi.CloseFind(h);
+    return connected;
+}
+
 static DWORD WINAPI PhoneAudioProc(LPVOID)
 {
     WinRtScopeX workerScope;
@@ -1551,6 +1674,10 @@ static DWORD WINAPI PhoneAudioProc(LPVOID)
     bool exhausted = false;
     bool suppressed = false;
     bool manual = false;
+    int reconnectStage = 0;   // 0=无 1=等待自动断开 2=等待自动重连
+    ULONGLONG reconnectAt = 0;
+    bool reconnectDone = false;
+    bool btWait = false, btNeedDrop = false;
 
     while (InterlockedCompareExchange(&g_phoneStop, 0, 0) == 0)
     {
@@ -1567,6 +1694,7 @@ static DWORD WINAPI PhoneAudioProc(LPVOID)
             {
                 if (conn) { WinRtClosePhoneConn(conn); conn = NULL; Log(L"[手机音频] 设置已变更，已断开手机音频"); }
                 attempts = 0; nextAt = 0; exhausted = false; suppressed = false; manual = false;
+                reconnectStage = 0; reconnectDone = false; btWait = false; btNeedDrop = false;
             }
         }
 
@@ -1575,6 +1703,7 @@ static DWORD WINAPI PhoneAudioProc(LPVOID)
         {
             if (conn) { WinRtClosePhoneConn(conn); conn = NULL; }
             manual = false; suppressed = true; exhausted = false; attempts = 0; nextAt = 0;
+            reconnectStage = 0; btWait = false; btNeedDrop = false; reconnectDone = true;
             PhonePublish(PH_OFF, L"已手动断开", cfg.devName);
             Log(L"[手机音频] 已手动断开");
         }
@@ -1587,6 +1716,7 @@ static DWORD WINAPI PhoneAudioProc(LPVOID)
             else if (!conn)
             {
                 manual = true; suppressed = false; exhausted = false; attempts = 0; nextAt = 0;
+                reconnectStage = 0; btWait = false; btNeedDrop = false; reconnectDone = true;
                 Log(L"[手机音频] 手动连接手机音频");
             }
         }
@@ -1598,17 +1728,20 @@ static DWORD WINAPI PhoneAudioProc(LPVOID)
         {
             seenHeadset = headset;
             attempts = 0; nextAt = 0; exhausted = false; suppressed = false; manual = false;
+            reconnectStage = 0; reconnectDone = false; btWait = false; btNeedDrop = false;
             if (headset && !conn) Log(L"[手机音频] 耳机已就绪，准备连接手机音频");
         }
         if (paused != seenPaused)
         {
             seenPaused = paused;
             attempts = 0; nextAt = 0; exhausted = false;
+            reconnectStage = 0; reconnectDone = false; btWait = false; btNeedDrop = false;
         }
 
         if (!supported)
         {
             if (conn) { WinRtClosePhoneConn(conn); conn = NULL; }
+            reconnectStage = 0; btWait = false; btNeedDrop = false;
             PhonePublish(PH_UNSUPPORTED, L"当前系统不支持（需要 Windows 10 2004 及以上）", cfg.devName);
             PhoneWait(200);
             continue;
@@ -1617,6 +1750,7 @@ static DWORD WINAPI PhoneAudioProc(LPVOID)
         if (paused)
         {
             if (conn) { WinRtClosePhoneConn(conn); conn = NULL; Log(L"[手机音频] 监控已暂停，已断开手机音频"); }
+            reconnectStage = 0; btWait = false; btNeedDrop = false;
             PhonePublish(PH_PAUSED, L"监控已暂停", cfg.devName);
             PhoneWait(150);
             continue;
@@ -1627,11 +1761,13 @@ static DWORD WINAPI PhoneAudioProc(LPVOID)
         // 4) 耳机未就绪：默认断开；关闭“断开时同时断开”时只保留已有连接，不再新连
         if (!headset)
         {
+            reconnectStage = 0; btWait = false; btNeedDrop = false;
             if (cfg.offlineDisconnect)
             {
                 if (conn) { WinRtClosePhoneConn(conn); conn = NULL; Log(L"[手机音频] 耳机已断开，已断开手机音频"); }
                 PhonePublish(PH_OFF, L"等待耳机连接", devName);
                 attempts = 0; nextAt = 0; exhausted = false; suppressed = false; manual = false;
+                reconnectDone = false;
             }
             else
             {
@@ -1654,6 +1790,7 @@ static DWORD WINAPI PhoneAudioProc(LPVOID)
         // 5) 不需要连接就断开
         if (!should)
         {
+            reconnectStage = 0; btWait = false; btNeedDrop = false;
             if (conn) { WinRtClosePhoneConn(conn); conn = NULL; Log(L"[手机音频] 已断开手机音频"); }
             if (cfg.autoConnect && cfg.devId.empty()) PhonePublish(PH_OFF, L"未选择手机设备", devName);
             else if (suppressed) PhonePublish(PH_OFF, L"已手动断开", devName);
@@ -1663,12 +1800,75 @@ static DWORD WINAPI PhoneAudioProc(LPVOID)
             continue;
         }
 
+        // 5.1) 用户中途关闭“首次连接后自动重连”时，取消尚未执行的断开
+        if (reconnectStage == 1 && !cfg.reconnectOnce) reconnectStage = 0;
+
+        // 5.2) 首次连接成功后的自动断开重连（只对自动连接、每个耳机周期只做一次）
+        if (reconnectStage == 1 && conn)
+        {
+            int cst = WinRtPhoneConnState(conn);
+            if (cst != 1)
+            {
+                reconnectStage = 0; reconnectDone = false;   // 自然断开，交给后面常规断线重连
+            }
+            else if (GetTickCount64() < reconnectAt)
+            {
+                PhonePublish(PH_CONNECTED, L"准备自动重连（修复首次无声）…", devName);
+                PhoneWait(100);
+                continue;
+            }
+            else
+            {
+                WinRtClosePhoneConn(conn); conn = NULL;
+                reconnectStage = 2; reconnectAt = GetTickCount64() + 1500;
+                Log(L"[手机音频] 首次连接后自动重连：已断开，约 1.5 秒后重新连接");
+                PhonePublish(PH_CONNECTING, L"正在自动重连（修复首次无声）…", devName);
+                PhoneWait(100);
+                continue;
+            }
+        }
+        if (reconnectStage == 2)
+        {
+            if (GetTickCount64() < reconnectAt)
+            {
+                PhonePublish(PH_CONNECTING, L"正在自动重连（修复首次无声）…", devName);
+                PhoneWait(100);
+                continue;
+            }
+            reconnectStage = 0;
+            attempts = 0; exhausted = false; nextAt = 0; manual = false;
+            Log(L"[手机音频] 开始自动重连手机音频");
+        }
+
+        // 5.3) 等待检测到手机蓝牙连接（耳机保持连接、自动连接开启时）
+        if (btWait && !conn)
+        {
+            bool btOn = PhoneBtConnected(cfg.devId);
+            if (btOn && !btNeedDrop)
+            {
+                btWait = false; attempts = 0; exhausted = false; nextAt = 0; manual = false;
+                Log(L"[手机音频] 检测到手机蓝牙已连接，自动连接手机音频");
+            }
+            else
+            {
+                if (!btOn)
+                {
+                    if (btNeedDrop) Log(L"[手机音频] 手机蓝牙已断开，等待重新连接后自动连接手机音频");
+                    btNeedDrop = false;
+                }
+                PhonePublish(PH_OFF, btNeedDrop ? L"连接失败，等待手机蓝牙重新连接…" : L"等待手机蓝牙连接…", devName);
+                PhoneWait(800);
+                continue;
+            }
+        }
+
         // 6) 已有连接：检查是否仍处于打开状态
         if (conn)
         {
             int st = WinRtPhoneConnState(conn);
             if (st == 1)
             {
+                reconnectStage = 0;
                 PhonePublish(PH_CONNECTED, devName, devName);
                 PhoneWait(120);
                 continue;
@@ -1676,6 +1876,7 @@ static DWORD WINAPI PhoneAudioProc(LPVOID)
             WinRtClosePhoneConn(conn); conn = NULL;
             Log(L"[手机音频] 手机音频连接已断开");
             attempts = 0; exhausted = false; nextAt = GetTickCount64() + 2000;
+            reconnectStage = 0;
             PhonePublish(PH_OFF, L"连接已断开，2 秒后重连", devName);
             PhoneWait(120);
             continue;
@@ -1710,6 +1911,13 @@ static DWORD WINAPI PhoneAudioProc(LPVOID)
             conn = c; attempts = 0; exhausted = false; nextAt = 0;
             PhonePublish(PH_CONNECTED, devName, devName);
             Log(L"[手机音频] 已连接：" + devName);
+            if (cfg.reconnectOnce && !manual && !reconnectDone)
+            {
+                reconnectDone = true;
+                reconnectStage = 1;
+                reconnectAt = GetTickCount64() + 900;
+                Log(L"[手机音频] 首次连接成功，约 1 秒后自动断开重连一次（修复首次无声）");
+            }
         }
         else
         {
@@ -1723,9 +1931,30 @@ static DWORD WINAPI PhoneAudioProc(LPVOID)
             }
             else
             {
-                exhausted = true; manual = false;
-                PhonePublish(PH_ERROR, err + L"（已重试 3 次，停止自动重试）", devName);
-                Log(L"[手机音频] 已重试 3 次仍未成功，停止自动重试；耳机关机重连或点“立即连接”可再次尝试");
+                bool wasManual = manual;
+                manual = false;
+                if (!wasManual && cfg.autoConnect && !cfg.devId.empty() && !suppressed)
+                {
+                    bool btOn = PhoneBtConnected(cfg.devId);
+                    exhausted = false;
+                    btWait = true; btNeedDrop = btOn; nextAt = 0; reconnectStage = 0;
+                    if (btOn)
+                    {
+                        PhonePublish(PH_OFF, L"连接失败，等待手机蓝牙重新连接…", devName);
+                        Log(L"[手机音频] 已重试 3 次仍未成功，等待手机蓝牙断开并重新连接后自动重试");
+                    }
+                    else
+                    {
+                        PhonePublish(PH_OFF, L"等待手机蓝牙连接…", devName);
+                        Log(L"[手机音频] 已重试 3 次仍未成功，等待检测到手机蓝牙连接后自动重试");
+                    }
+                }
+                else
+                {
+                    exhausted = true;
+                    PhonePublish(PH_ERROR, err + L"（已重试 3 次，停止自动重试）", devName);
+                    Log(L"[手机音频] 已重试 3 次仍未成功，停止自动重试；耳机关机重连或点“立即连接”可再次尝试");
+                }
             }
         }
         PhoneWait(120);
@@ -2360,8 +2589,8 @@ static int g_btnCount = 0;
 
 static std::vector<Endpoint> g_eps;
 static HWND g_cmbPhone = NULL;
-static HWND g_chkPhoneAuto = NULL, g_chkPhoneOffline = NULL;
-static bool g_uiPhoneAuto = false, g_uiPhoneOffline = true;
+static HWND g_chkPhoneAuto = NULL, g_chkPhoneOffline = NULL, g_chkPhoneReconnect = NULL;
+static bool g_uiPhoneAuto = false, g_uiPhoneOffline = true, g_uiPhoneReconnect = false;
 static std::vector<PhoneDeviceX> g_phoneUiDevs;
 static volatile LONG g_phoneUiBusy = 0;
 static volatile LONG g_phoneUiNotify = 0;
@@ -4030,8 +4259,9 @@ static void LayoutControls(HWND hwnd)
     MoveWindow(g_chkPhoneOffline, S(282), S(704), S(210), S(24), TRUE);
     MoveWindow(g_cmbPhone, S(94), S(732), S(306), S(28), TRUE);
     SendMessageW(g_cmbPhone, CB_SETMINVISIBLE, 10, 0);
+    MoveWindow(g_chkPhoneReconnect, S(34), S(770), S(452), S(24), TRUE);
 
-    MoveWindow(g_editLog, S(16), S(870), S(488), S(90), TRUE);
+    MoveWindow(g_editLog, S(16), S(898), S(488), S(90), TRUE);
 
     g_btnCount = 0;
     Btn b;
@@ -4049,19 +4279,19 @@ static void LayoutControls(HWND hwnd)
     b.rc.left = S(408); b.rc.top = S(730); b.rc.right = S(488); b.rc.bottom = S(760);
     b.text = L"刷新"; b.primary = false; b.id = BTN_PHONE_REFRESH; g_btns[g_btnCount++] = b;
 
-    b.rc.left = S(382); b.rc.top = S(766); b.rc.right = S(486); b.rc.bottom = S(796);
+    b.rc.left = S(382); b.rc.top = S(800); b.rc.right = S(486); b.rc.bottom = S(830);
     b.text = L"立即连接"; b.primary = false; b.id = BTN_PHONE_CONNECT; g_btns[g_btnCount++] = b;
 
-    b.rc.left = S(16); b.rc.top = S(822); b.rc.right = S(142); b.rc.bottom = S(860);
+    b.rc.left = S(16); b.rc.top = S(850); b.rc.right = S(142); b.rc.bottom = S(888);
     b.text = L"保存并应用"; b.primary = true; b.id = BTN_SAVE; g_btns[g_btnCount++] = b;
 
-    b.rc.left = S(150); b.rc.top = S(822); b.rc.right = S(308); b.rc.bottom = S(860);
+    b.rc.left = S(150); b.rc.top = S(850); b.rc.right = S(308); b.rc.bottom = S(888);
     b.text = L"立即切到所选设备"; b.primary = false; b.id = BTN_TEST; g_btns[g_btnCount++] = b;
 
-    b.rc.left = S(316); b.rc.top = S(822); b.rc.right = S(402); b.rc.bottom = S(860);
+    b.rc.left = S(316); b.rc.top = S(850); b.rc.right = S(402); b.rc.bottom = S(888);
     b.text = L"复制日志"; b.primary = false; b.id = BTN_COPYLOG; g_btns[g_btnCount++] = b;
 
-    b.rc.left = S(410); b.rc.top = S(822); b.rc.right = S(504); b.rc.bottom = S(860);
+    b.rc.left = S(410); b.rc.top = S(850); b.rc.right = S(504); b.rc.bottom = S(888);
     b.text = L"打开数据目录"; b.primary = false; b.id = BTN_LOGDIR; g_btns[g_btnCount++] = b;
 }
 
@@ -4083,7 +4313,7 @@ static void PaintWindow(HWND hwnd, HDC hdcTarget)
     RECT rCard1 = { S(16), S(16), S(504), S(144) };
     RECT rCard2 = { S(16), S(154), S(504), S(330) };
     RECT rCard3 = { S(16), S(450), S(504), S(634) };
-    RECT rCard4 = { S(16), S(644), S(504), S(812) };
+    RECT rCard4 = { S(16), S(644), S(504), S(840) };
 
     int phoneState = PH_OFF;
     std::wstring phoneDetail, phoneDev;
@@ -4256,14 +4486,19 @@ static void PaintWindow(HWND hwnd, HDC hdcTarget)
         {
             ptext = L"手机音频：已连接";
             if (!phoneDev.empty()) ptext += L" · " + phoneDev;
-            if (phoneDetail.find(L"保留") != std::wstring::npos) ptext += L"（" + phoneDetail + L"）";
+            if (phoneDetail.find(L"保留") != std::wstring::npos || phoneDetail.find(L"重连") != std::wstring::npos)
+                ptext += L"（" + phoneDetail + L"）";
             pcol = C_PRIMARY;
         }
         else if (phoneState == PH_CONNECTING)
         {
-            ptext = L"手机音频：正在连接";
-            if (!phoneDev.empty()) ptext += L" · " + phoneDev;
-            ptext += L"…";
+            if (phoneDetail.find(L"自动重连") != std::wstring::npos) ptext = L"手机音频：" + phoneDetail;
+            else
+            {
+                ptext = L"手机音频：正在连接";
+                if (!phoneDev.empty()) ptext += L" · " + phoneDev;
+                ptext += L"…";
+            }
             pcol = RGB(0x2E, 0x94, 0x8C);
         }
         else if (phoneState == PH_ERROR)
@@ -4282,7 +4517,8 @@ static void PaintWindow(HWND hwnd, HDC hdcTarget)
         else if (!phoneDetail.empty())
         {
             ptext = L"手机音频：" + phoneDetail;
-            if (phoneDetail.find(L"未选择") != std::wstring::npos || phoneDetail.find(L"未启用") != std::wstring::npos)
+            if (phoneDetail.find(L"未选择") != std::wstring::npos || phoneDetail.find(L"未启用") != std::wstring::npos ||
+                phoneDetail.find(L"等待手机蓝牙") != std::wstring::npos)
                 pcol = RGB(0xC9, 0x7A, 0x16);
         }
         r.left = S(34); r.top = S(677); r.right = S(486); r.bottom = S(699);
@@ -4292,7 +4528,7 @@ static void PaintWindow(HWND hwnd, HDC hdcTarget)
     r.left = S(34); r.top = S(738); r.right = S(94); r.bottom = S(758);
     DrawTextGdi(mem, g_fBody, C_TEXT_SUB, r, L"手机设备", DT_LEFT | DT_SINGLELINE | DT_VCENTER);
 
-    r.left = S(34); r.top = S(770); r.right = S(370); r.bottom = S(790);
+    r.left = S(34); r.top = S(804); r.right = S(370); r.bottom = S(824);
     DrawTextGdi(mem, g_fSmall, C_TEXT_MUTED, r, L"需先在系统设置里把手机和电脑蓝牙配对", DT_LEFT | DT_SINGLELINE | DT_VCENTER);
 
     // 耳机麦克风卡片
@@ -4740,6 +4976,7 @@ static std::wstring ExportDiagnostics(HWND hwnd)
             + L"PhoneAudioDeviceId=<已脱敏>\r\n"
             + L"PhoneAudioDeviceName=<已脱敏>\r\n"
             + Fmt(L"PhoneAudioDisconnectOffline=%d\r\n", g_pref.PhoneAudioDisconnectOffline ? 1 : 0)
+            + Fmt(L"PhoneAudioReconnectOnce=%d\r\n", g_pref.PhoneAudioReconnectOnce ? 1 : 0)
             + L"SpeakerRestoreId=" + g_pref.SpeakerRestoreId + L"\r\n"
             + L"SpeakerRestoreName=" + g_pref.SpeakerRestoreName + L"\r\n"
             + L"MicRestoreId=" + g_pref.MicRestoreId + L"\r\n"
@@ -4816,9 +5053,10 @@ static std::wstring ExportDiagnostics(HWND hwnd)
         std::wstring pdet;
         PhoneGetUiState(&pst, &pdet, NULL);
         s += Fmt(L"手机音频状态: %d %s（设备名称已省略）\r\n", pst, DiagRedact(pdet).c_str());
-        s += Fmt(L"麦克风联动: %s / 手机音频自动连接: %s / 耳机关机断开手机音频: %s / 自动更新检查: %s\r\n",
+        s += Fmt(L"麦克风联动: %s / 手机音频自动连接: %s / 耳机关机断开手机音频: %s / 手机首次连接后自动重连: %s / 手机蓝牙检测自动连接: 随自动连接启用 / 自动更新检查: %s\r\n",
             g_pref.MicAutoSwitch ? L"开" : L"关", g_pref.PhoneAudioAuto ? L"开" : L"关",
-            g_pref.PhoneAudioDisconnectOffline ? L"开" : L"关", g_pref.AutoUpdateCheck ? L"开" : L"关");
+            g_pref.PhoneAudioDisconnectOffline ? L"开" : L"关", g_pref.PhoneAudioReconnectOnce ? L"开" : L"关",
+            g_pref.AutoUpdateCheck ? L"开" : L"关");
         s += Fmt(L"检测间隔: %d ms / 电量间隔: %d 分钟\r\n", g_pref.PollMs, g_pref.BatteryPollMin);
         DiagWriteFile(dir + L"\\audio.txt", s, true);
     }
@@ -5516,6 +5754,7 @@ static void SaveSettingsFromUI(HWND hwnd)
 
     g_pref.PhoneAudioAuto = g_uiPhoneAuto;
     g_pref.PhoneAudioDisconnectOffline = g_uiPhoneOffline;
+    g_pref.PhoneAudioReconnectOnce = g_uiPhoneReconnect;
     if (PhoneComboHasDevice())
     {
         int sp = (int)SendMessageW(g_cmbPhone, CB_GETCURSEL, 0, 0);
@@ -5646,10 +5885,12 @@ static void CreateChildControls(HWND hwnd)
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, 0, 0, 100, 22, hwnd, (HMENU)2014, g_hInst, NULL);
 
     // 手机蓝牙音频（A2DP Sink）辅助功能区
-    g_chkPhoneAuto = CreateWindowExW(0, L"BUTTON", L"耳机连上时自动连接手机",
+    g_chkPhoneAuto = CreateWindowExW(0, L"BUTTON", L"耳机连上时自动检测并连接手机",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, 0, 0, 100, 22, hwnd, (HMENU)2010, g_hInst, NULL);
     g_chkPhoneOffline = CreateWindowExW(0, L"BUTTON", L"耳机断开时同时断开",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, 0, 0, 100, 22, hwnd, (HMENU)2011, g_hInst, NULL);
+    g_chkPhoneReconnect = CreateWindowExW(0, L"BUTTON", L"首次连接后自动断开重连一次（修复首次无声）",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, 0, 0, 100, 22, hwnd, (HMENU)2015, g_hInst, NULL);
     g_cmbPhone = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
         0, 0, 100, 100, hwnd, (HMENU)2012, g_hInst, NULL);
     SetWindowSubclass(g_cmbPhone, ComboSubclassProc, 1, 0);
@@ -5677,6 +5918,7 @@ static void CreateChildControls(HWND hwnd)
     SendMessageW(g_chkAutoUpdate, WM_SETFONT, (WPARAM)g_fBody, TRUE);
     SendMessageW(g_chkPhoneAuto, WM_SETFONT, (WPARAM)g_fBody, TRUE);
     SendMessageW(g_chkPhoneOffline, WM_SETFONT, (WPARAM)g_fBody, TRUE);
+    SendMessageW(g_chkPhoneReconnect, WM_SETFONT, (WPARAM)g_fBody, TRUE);
     SendMessageW(g_cmbPhone, WM_SETFONT, (WPARAM)g_fBody, TRUE);
     SendMessageW(g_editLog, WM_SETFONT, (WPARAM)g_fMono, TRUE);
 }
@@ -5707,6 +5949,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         g_uiAutoUpdate = g_pref.AutoUpdateCheck;
         g_uiPhoneAuto = g_pref.PhoneAudioAuto;
         g_uiPhoneOffline = g_pref.PhoneAudioDisconnectOffline;
+        g_uiPhoneReconnect = g_pref.PhoneAudioReconnectOnce;
         Step_SetValue(g_stepPoll, g_pref.PollMs);
         Step_SetValue(g_stepBattery, g_pref.BatteryPollMin);
 
@@ -5751,8 +5994,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         else if (di && di->CtlID == 2004) DrawCheckOwner(di, g_uiPause, L"暂停监控");
         else if (di && di->CtlID == 2008) DrawCheckOwner(di, g_uiTrayBattery, L"托盘显示电量图标");
         else if (di && di->CtlID == 2009) DrawCheckOwner(di, g_uiLowBattery, L"低电量提醒（20%/10%）");
-        else if (di && di->CtlID == 2010) DrawCheckOwner(di, g_uiPhoneAuto, L"耳机连上时自动连接手机");
+        else if (di && di->CtlID == 2010) DrawCheckOwner(di, g_uiPhoneAuto, L"耳机连上时自动检测并连接手机");
         else if (di && di->CtlID == 2011) DrawCheckOwner(di, g_uiPhoneOffline, L"耳机断开时同时断开");
+        else if (di && di->CtlID == 2015) DrawCheckOwner(di, g_uiPhoneReconnect, L"首次连接后自动断开重连一次（修复首次无声）");
         else if (di && di->CtlID == 2013) DrawCheckOwner(di, g_uiMicAuto, L"耳机连上自动切麦克风并解除静音");
         else if (di && di->CtlID == 2014) DrawCheckOwner(di, g_uiAutoUpdate, L"启动时每天检查一次更新（只提示，不自动安装）");
         return TRUE;
@@ -6087,6 +6331,18 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             UpdateLabels(hwnd);
             TrayUpdateTip();
         }
+        else if (id == 2015 && code == BN_CLICKED)
+        {
+            bool on = !g_uiPhoneReconnect;
+            g_uiPhoneReconnect = on;
+            g_pref.PhoneAudioReconnectOnce = on;
+            PrefsSave();
+            PhoneSyncConfig();
+            Log(Fmt(L"手机音频首次连接后自动断开重连 = %s", on ? L"开" : L"关"));
+            InvalidateRect(g_chkPhoneReconnect, NULL, TRUE);
+            UpdateLabels(hwnd);
+            TrayUpdateTip();
+        }
         else if (id == 2013 && code == BN_CLICKED)
         {
             bool on = !g_uiMicAuto;
@@ -6347,6 +6603,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         SendMessageW(g_chkAutoUpdate, WM_SETFONT, (WPARAM)g_fBody, TRUE);
         SendMessageW(g_chkPhoneAuto, WM_SETFONT, (WPARAM)g_fBody, TRUE);
         SendMessageW(g_chkPhoneOffline, WM_SETFONT, (WPARAM)g_fBody, TRUE);
+        SendMessageW(g_chkPhoneReconnect, WM_SETFONT, (WPARAM)g_fBody, TRUE);
         SendMessageW(g_cmbPhone, WM_SETFONT, (WPARAM)g_fBody, TRUE);
         SendMessageW(g_editLog, WM_SETFONT, (WPARAM)g_fMono, TRUE);
         LayoutControls(hwnd);
@@ -6619,7 +6876,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int)
 
     g_taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
 
-    int w = S(520), h = S(976);
+    int w = S(520), h = S(1004);
     RECT rc = { 0, 0, w, h };
     AdjustWindowRectEx(&rc, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, FALSE, 0);
     int ww = rc.right - rc.left, wh = rc.bottom - rc.top;

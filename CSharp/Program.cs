@@ -18,7 +18,7 @@ namespace MchoseAutoSwitch
     // ========================= 版本信息 =========================
     internal static class AppInfo
     {
-        public const string Version = "v1.1.0";
+        public const string Version = "v1.2.0";
         public const string ReleaseUrl = "https://github.com/yss161/MCHOSE-AutoSwitch/releases/latest";
         public const string LatestApi = "https://api.github.com/repos/yss161/MCHOSE-AutoSwitch/releases/latest";
 
@@ -75,6 +75,13 @@ namespace MchoseAutoSwitch
         public static string PhoneAudioDeviceId = "";
         public static string PhoneAudioDeviceName = "";
         public static bool PhoneAudioDisconnectOffline = true;
+        // 设备记忆：连上耳机前使用的默认扬声器/麦克风，断开或退出时恢复
+        public static string SpeakerRestoreId = "";
+        public static string SpeakerRestoreName = "";
+        public static string MicRestoreId = "";
+        public static string MicRestoreName = "";
+        // 辅助功能：耳机连上时自动切换到耳机麦克风并解除静音
+        public static bool MicAutoSwitch = true;
 
         public static void Init()
         {
@@ -107,6 +114,11 @@ namespace MchoseAutoSwitch
                     else if (k == "PhoneAudioDeviceId") PhoneAudioDeviceId = v;
                     else if (k == "PhoneAudioDeviceName") PhoneAudioDeviceName = v;
                     else if (k == "PhoneAudioDisconnectOffline") PhoneAudioDisconnectOffline = (v == "1");
+                    else if (k == "SpeakerRestoreId") SpeakerRestoreId = v;
+                    else if (k == "SpeakerRestoreName") SpeakerRestoreName = v;
+                    else if (k == "MicRestoreId") MicRestoreId = v;
+                    else if (k == "MicRestoreName") MicRestoreName = v;
+                    else if (k == "MicAutoSwitch") MicAutoSwitch = (v != "0");
                 }
             }
             catch { }
@@ -134,6 +146,11 @@ namespace MchoseAutoSwitch
                 sb.AppendLine("PhoneAudioDeviceId=" + PhoneAudioDeviceId);
                 sb.AppendLine("PhoneAudioDeviceName=" + PhoneAudioDeviceName);
                 sb.AppendLine("PhoneAudioDisconnectOffline=" + (PhoneAudioDisconnectOffline ? "1" : "0"));
+                sb.AppendLine("SpeakerRestoreId=" + SpeakerRestoreId);
+                sb.AppendLine("SpeakerRestoreName=" + SpeakerRestoreName);
+                sb.AppendLine("MicRestoreId=" + MicRestoreId);
+                sb.AppendLine("MicRestoreName=" + MicRestoreName);
+                sb.AppendLine("MicAutoSwitch=" + (MicAutoSwitch ? "1" : "0"));
                 File.WriteAllText(IniPath, sb.ToString(), Encoding.UTF8);
             }
             catch { }
@@ -447,7 +464,27 @@ namespace MchoseAutoSwitch
             int GetState(out int state);
         }
 
+        // 端点音量/静音（Core Audio IAudioEndpointVolume）
+        [ComImport, Guid("5CDF2C82-841E-4546-9722-0CF74078229A"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IAudioEndpointVolume
+        {
+            int RegisterControlChangeNotify(IntPtr p);
+            int UnregisterControlChangeNotify(IntPtr p);
+            int GetChannelCount(out int count);
+            int SetMasterVolumeLevel(float level, ref Guid ctx);
+            int SetMasterVolumeLevelScalar(float level, ref Guid ctx);
+            int GetMasterVolumeLevel(out float level);
+            int GetMasterVolumeLevelScalar(out float level);
+            int SetChannelVolumeLevel(uint ch, float level, ref Guid ctx);
+            int SetChannelVolumeLevelScalar(uint ch, float level, ref Guid ctx);
+            int GetChannelVolumeLevel(uint ch, out float level);
+            int GetChannelVolumeLevelScalar(uint ch, out float level);
+            int SetMute([MarshalAs(UnmanagedType.Bool)] bool mute, ref Guid ctx);
+            int GetMute([MarshalAs(UnmanagedType.Bool)] out bool mute);
+        }
+
         private const string RenderKey = @"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render";
+        private const string CaptureKey = @"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Capture";
         private const string PkName = "{b3f8fa53-0004-438e-9003-51a46e139bfc},6";
         private const string PkForm = "{a45c254e-df1c-4efd-8020-67d146a850e0},2";
 
@@ -470,11 +507,21 @@ namespace MchoseAutoSwitch
 
         public static string GetDefaultId()
         {
+            return GetDefaultIdFor(0);
+        }
+
+        public static string GetDefaultCaptureId()
+        {
+            return GetDefaultIdFor(1);
+        }
+
+        private static string GetDefaultIdFor(int flow)
+        {
             try
             {
                 IMMDeviceEnumerator en = (IMMDeviceEnumerator)new MMDeviceEnumerator();
                 IMMDevice dev;
-                int hr = en.GetDefaultAudioEndpoint(0, 1, out dev);
+                int hr = en.GetDefaultAudioEndpoint(flow, 1, out dev);
                 if (hr != 0) { Marshal.ReleaseComObject(en); return ""; }
                 string id;
                 dev.GetId(out id);
@@ -488,10 +535,21 @@ namespace MchoseAutoSwitch
         // 枚举所有渲染端点（从注册表读，无需额外 COM 封送）
         public static List<Endpoint> ListRender()
         {
+            return ListFromRegistry(RenderKey, "{0.0.0.00000000}.");
+        }
+
+        // 枚举所有录音端点
+        public static List<Endpoint> ListCapture()
+        {
+            return ListFromRegistry(CaptureKey, "{0.0.1.00000000}.");
+        }
+
+        private static List<Endpoint> ListFromRegistry(string key, string idPrefix)
+        {
             List<Endpoint> list = new List<Endpoint>();
             try
             {
-                using (RegistryKey root = Registry.LocalMachine.OpenSubKey(RenderKey, false))
+                using (RegistryKey root = Registry.LocalMachine.OpenSubKey(key, false))
                 {
                     if (root == null) return list;
                     foreach (string guidName in root.GetSubKeyNames())
@@ -521,7 +579,7 @@ namespace MchoseAutoSwitch
                         catch { continue; }
                         if (devName.Length == 0) continue;
                         Endpoint ep = new Endpoint();
-                        ep.Id = "{0.0.0.00000000}." + guidName;
+                        ep.Id = idPrefix + guidName;
                         ep.Name = formName.Length > 0 ? (devName + " (" + formName + ")") : devName;
                         ep.Active = (state == 1);
                         list.Add(ep);
@@ -545,6 +603,35 @@ namespace MchoseAutoSwitch
             return id;
         }
 
+        public static string NameOfCapture(string id)
+        {
+            if (string.IsNullOrEmpty(id)) return "(无)";
+            foreach (Endpoint ep in ListCapture())
+                if (ep.Id == id) return ep.Name;
+            return id;
+        }
+
+        public static bool IsActiveRender(string id)
+        {
+            if (string.IsNullOrEmpty(id)) return false;
+            foreach (Endpoint ep in ListRender())
+                if (ep.Id == id) return ep.Active;
+            return false;
+        }
+
+        public static bool IsActiveCapture(string id)
+        {
+            if (string.IsNullOrEmpty(id)) return false;
+            foreach (Endpoint ep in ListCapture())
+                if (ep.Id == id) return ep.Active;
+            return false;
+        }
+
+        private static bool IsHandsFreeName(string upperName)
+        {
+            return upperName.Contains("HANDS-FREE") || upperName.Contains("HANDSFREE") || upperName.Contains("免提");
+        }
+
         // 自动识别耳机端点（活动 + 名称含 MCHOSE）
         public static string FindHeadsetId()
         {
@@ -562,6 +649,33 @@ namespace MchoseAutoSwitch
             return h != null && h == id;
         }
 
+        // 自动识别耳机的 2.4G 麦克风端点：排除蓝牙 Hands-Free/免提端点
+        public static string FindHeadsetMicId()
+        {
+            foreach (Endpoint ep in ListCapture())
+            {
+                if (!ep.Active) continue;
+                string un = ep.Name.ToUpper();
+                if (un.Contains("MCHOSE") && !IsHandsFreeName(un)) return ep.Id;
+            }
+            return null;
+        }
+
+        public static bool IsHeadsetMic(string id)
+        {
+            if (string.IsNullOrEmpty(id)) return false;
+            string un = NameOfCapture(id).ToUpper();
+            if (un.Contains("MCHOSE") && !IsHandsFreeName(un)) return true;
+            string h = FindHeadsetMicId();
+            return h != null && h == id;
+        }
+
+        public static bool IsAnyMchoseCapture(string id)
+        {
+            if (string.IsNullOrEmpty(id)) return false;
+            return NameOfCapture(id).ToUpper().Contains("MCHOSE");
+        }
+
         // 挑一个合理的默认「断开后切换到」设备
         public static Endpoint PickDefaultOffline()
         {
@@ -577,6 +691,101 @@ namespace MchoseAutoSwitch
             foreach (Endpoint ep in list)
                 if (ep.Active && !ep.Name.ToUpper().Contains("MCHOSE")) return ep;
             return null;
+        }
+
+        // 找不到原默认麦克风时的兜底：优先内置 Realtek / 麦克风阵列，排除耳机/虚拟设备
+        public static Endpoint PickDefaultMic()
+        {
+            List<Endpoint> list = ListCapture();
+            foreach (Endpoint ep in list)
+                if (ep.Active && ep.Name.ToUpper().Contains("REALTEK")) return ep;
+            foreach (Endpoint ep in list)
+            {
+                string un = ep.Name.ToUpper();
+                if (!ep.Active) continue;
+                if (un.Contains("MCHOSE") || un.Contains("MIXLINE") || un.Contains("网易") || un.Contains("NVIDIA")) continue;
+                if (IsHandsFreeName(un)) continue;
+                return ep;
+            }
+            foreach (Endpoint ep in list)
+                if (ep.Active && !ep.Name.ToUpper().Contains("MCHOSE")) return ep;
+            return null;
+        }
+
+        private static int SetMicMuteRaw(string id, bool mute)
+        {
+            IMMDeviceEnumerator en = null;
+            IMMDevice dev = null;
+            IntPtr pVol = IntPtr.Zero;
+            IAudioEndpointVolume vol = null;
+            try
+            {
+                en = (IMMDeviceEnumerator)new MMDeviceEnumerator();
+                int hr = en.GetDevice(id, out dev);
+                if (hr != 0 || dev == null) return hr != 0 ? hr : -1;
+                Guid iid = typeof(IAudioEndpointVolume).GUID;
+                hr = dev.Activate(ref iid, 23, IntPtr.Zero, out pVol);
+                if (hr != 0 || pVol == IntPtr.Zero) return hr != 0 ? hr : -1;
+                vol = (IAudioEndpointVolume)Marshal.GetObjectForIUnknown(pVol);
+                Guid ctx = Guid.Empty;
+                return vol.SetMute(mute, ref ctx);
+            }
+            catch { return -1; }
+            finally
+            {
+                if (vol != null) Marshal.ReleaseComObject(vol);
+                if (pVol != IntPtr.Zero) Marshal.Release(pVol);
+                if (dev != null) Marshal.ReleaseComObject(dev);
+                if (en != null) Marshal.ReleaseComObject(en);
+            }
+        }
+
+        private static int GetMicMuteRaw(string id, out bool mute)
+        {
+            mute = false;
+            IMMDeviceEnumerator en = null;
+            IMMDevice dev = null;
+            IntPtr pVol = IntPtr.Zero;
+            IAudioEndpointVolume vol = null;
+            try
+            {
+                en = (IMMDeviceEnumerator)new MMDeviceEnumerator();
+                int hr = en.GetDevice(id, out dev);
+                if (hr != 0 || dev == null) return hr != 0 ? hr : -1;
+                Guid iid = typeof(IAudioEndpointVolume).GUID;
+                hr = dev.Activate(ref iid, 23, IntPtr.Zero, out pVol);
+                if (hr != 0 || pVol == IntPtr.Zero) return hr != 0 ? hr : -1;
+                vol = (IAudioEndpointVolume)Marshal.GetObjectForIUnknown(pVol);
+                return vol.GetMute(out mute);
+            }
+            catch { return -1; }
+            finally
+            {
+                if (vol != null) Marshal.ReleaseComObject(vol);
+                if (pVol != IntPtr.Zero) Marshal.Release(pVol);
+                if (dev != null) Marshal.ReleaseComObject(dev);
+                if (en != null) Marshal.ReleaseComObject(en);
+            }
+        }
+
+        // 返回 "already" / "unmuted" / "失败原因"
+        public static string EnsureMicUnmuted(string id)
+        {
+            bool muted;
+            int hr = GetMicMuteRaw(id, out muted);
+            if (hr != 0) return "读取静音状态失败(0x" + hr.ToString("X8") + ")";
+            if (!muted) return "already";
+            hr = SetMicMuteRaw(id, false);
+            if (hr != 0) return "取消静音失败(0x" + hr.ToString("X8") + ")";
+            return "unmuted";
+        }
+
+        public static string GetMicMuteText(string id)
+        {
+            bool muted;
+            int hr = GetMicMuteRaw(id, out muted);
+            if (hr != 0) return "未知";
+            return muted ? "已静音" : "已开启";
         }
     }
 
@@ -1177,9 +1386,13 @@ namespace MchoseAutoSwitch
         private const int OnlineRetryStepMs = 300;
         private bool _onlinePending;
         private DateTime _onlineRetryAt, _onlineRetryUntil;
+        private int _onlineRecheck;
+        private bool _exitRestored;
 
         private void Log(string m) { Prefs.Log(m); if (OnLog != null) OnLog(m); }
         private void Fire() { if (OnState != null) OnState(); }
+
+        public void RequestOnlineRecheck() { Interlocked.Exchange(ref _onlineRecheck, 1); }
 
         public void Start()
         {
@@ -1197,6 +1410,11 @@ namespace MchoseAutoSwitch
             _phone.Stop();
             Thread t = _thread;
             if (t != null) t.Join(1500);
+            if (!_exitRestored)
+            {
+                _exitRestored = true;
+                try { RestoreDevices("退出程序"); } catch { }
+            }
         }
 
         private long OpenProbe()
@@ -1374,6 +1592,12 @@ namespace MchoseAutoSwitch
 
                     TickOnlineRetry();
 
+                    // 设置变更（例如刚打开麦克风联动）后立即按当前在线状态重新应用一次
+                    if (Interlocked.Exchange(ref _onlineRecheck, 0) != 0 && Online == true && !Prefs.PauseMonitor)
+                    {
+                        if (!ApplyOnline("设置变更")) ScheduleOnlineRetry();
+                    }
+
                     // ---- 电量轮询（串行复用探针句柄；失败/超时绝不影响断连判定）----
                     int battMin = Prefs.BatteryPollMin;
                     if (battMin != lastBattMin) { lastBattMin = battMin; lastBattTry = 0; }
@@ -1436,19 +1660,70 @@ namespace MchoseAutoSwitch
         {
             _tJudge = DateTime.Now;
             _phone.SetHeadsetReady(false);
-            string target = Prefs.OfflineId;
-            if (string.IsNullOrEmpty(target)) { Log("未设置「断开后切换到」，跳过"); return; }
+            ApplyOfflinePlayback(reason);
+            ApplyOfflineMic();
+        }
+
+        // 退出程序时恢复设备：仅当当前默认仍是耳机扬声器/耳机麦克风时才恢复
+        public void RestoreDevices(string reason)
+        {
+            _tJudge = DateTime.Now;
+            ApplyOfflinePlayback(reason);
+            ApplyOfflineMic();
+        }
+
+        private string PickOfflineSpeakerTarget(out bool hadRestore)
+        {
+            hadRestore = !string.IsNullOrEmpty(Prefs.SpeakerRestoreId);
+            if (hadRestore && Audio.IsActiveRender(Prefs.SpeakerRestoreId)) return Prefs.SpeakerRestoreId;
+            if (!string.IsNullOrEmpty(Prefs.OfflineId) && Audio.IsActiveRender(Prefs.OfflineId)) return Prefs.OfflineId;
+            Endpoint auto = Audio.PickDefaultOffline();
+            if (auto != null) return auto.Id;
+            if (!string.IsNullOrEmpty(Prefs.OfflineId)) return Prefs.OfflineId;
+            return "";
+        }
+
+        private void ApplyOfflinePlayback(string reason)
+        {
+            bool hadRestore;
+            string target = PickOfflineSpeakerTarget(out hadRestore);
+            if (string.IsNullOrEmpty(target)) { Log("未设置「兜底输出设备」且找不到可用扬声器，跳过"); return; }
             string cur = Audio.GetDefaultId();
             if (cur == target) { Log("当前已是目标设备，无需切换"); return; }
             if (!Audio.IsHeadset(cur)) { Log("当前默认不是耳机（" + Audio.NameOf(cur) + "），不抢"); return; }
+            if (hadRestore && target != Prefs.SpeakerRestoreId)
+                Log("原扬声器不可用，改用兜底设备：" + Audio.NameOf(target));
             SwitchTo(target, reason);
         }
 
-        // 返回 true 表示已处理完（已切换 / 已是耳机 / 用户选了别的设备不抢）；
-        // false 表示需要重试（音频端点还没注册出来，或切换调用暂时没生效）。
-        private bool ApplyOnline(string reason, bool quiet = false)
+        // 从当前默认麦克风恢复：优先恢复连上耳机前的麦克风，否则回退内置麦克风。
+        // 只在当前默认确实是耳机麦克风时才恢复，用户手选的其它麦克风不抢。
+        private void ApplyOfflineMic()
         {
-            _tJudge = DateTime.Now;
+            string cur = Audio.GetDefaultCaptureId();
+            if (!Audio.IsAnyMchoseCapture(cur)) return;
+            string target = "";
+            bool hadRestore = !string.IsNullOrEmpty(Prefs.MicRestoreId);
+            if (hadRestore && Audio.IsActiveCapture(Prefs.MicRestoreId) && !Audio.IsAnyMchoseCapture(Prefs.MicRestoreId))
+                target = Prefs.MicRestoreId;
+            if (string.IsNullOrEmpty(target))
+            {
+                Endpoint fb = Audio.PickDefaultMic();
+                if (fb != null) target = fb.Id;
+            }
+            if (string.IsNullOrEmpty(target)) { Log("[麦克风] 找不到可恢复的默认麦克风，跳过"); return; }
+            if (hadRestore && target != Prefs.MicRestoreId)
+                Log("[麦克风] 原默认麦克风不可用，回退到：" + Audio.NameOfCapture(target));
+            string res = Audio.SetDefault(target);
+            Thread.Sleep(60);
+            string now = Audio.GetDefaultCaptureId();
+            bool ok = (now == target);
+            Log("[麦克风] 恢复默认麦克风 -> " + Audio.NameOfCapture(target) + " : " + res
+                + " ; 生效=" + (ok ? "是" : "否(" + Audio.NameOfCapture(now) + ")"));
+        }
+
+        private bool ApplyOnlinePlayback(string reason, bool quiet)
+        {
             string target = Prefs.OnlineId;
             if (string.IsNullOrEmpty(target)) target = Audio.FindHeadsetId();
             if (string.IsNullOrEmpty(target))
@@ -1460,19 +1735,82 @@ namespace MchoseAutoSwitch
             if (cur == target)
             {
                 if (!quiet) Log("当前已是耳机，无需切换");
-                _phone.SetHeadsetReady(true);
                 return true;
             }
-            bool okToTake = (cur == "") || (Prefs.OfflineId.Length > 0 && cur == Prefs.OfflineId);
+            bool okToTake = false;
+            if (cur == "") okToTake = true;
+            else if (!Audio.IsHeadset(cur) && (cur == Prefs.SpeakerRestoreId || cur == Prefs.OfflineId)) okToTake = true;
             if (!okToTake)
             {
                 if (!quiet) Log("当前默认是别的设备（" + Audio.NameOf(cur) + "），不抢");
-                _phone.SetHeadsetReady(true);
                 return true;
             }
-            bool switched = SwitchTo(target, reason, quiet);
-            if (switched) _phone.SetHeadsetReady(true);
-            return switched;
+            if (cur != "" && !Audio.IsHeadset(cur))
+            {
+                if (Prefs.SpeakerRestoreId != cur)
+                {
+                    Prefs.SpeakerRestoreId = cur;
+                    Prefs.SpeakerRestoreName = Audio.NameOf(cur);
+                    Prefs.Save();
+                    Log("已记住原扬声器：" + Prefs.SpeakerRestoreName);
+                }
+            }
+            return SwitchTo(target, reason, quiet);
+        }
+
+        private bool ApplyOnlineMic(bool quiet)
+        {
+            if (!Prefs.MicAutoSwitch) return true;
+            string target = Audio.FindHeadsetMicId();
+            if (string.IsNullOrEmpty(target))
+            {
+                if (!quiet) Log("[麦克风] 没找到耳机的麦克风端点，稍后重试");
+                return false;
+            }
+            string cur = Audio.GetDefaultCaptureId();
+            if (cur != target)
+            {
+                if (!string.IsNullOrEmpty(cur) && !Audio.IsAnyMchoseCapture(cur))
+                {
+                    if (Prefs.MicRestoreId != cur)
+                    {
+                        Prefs.MicRestoreId = cur;
+                        Prefs.MicRestoreName = Audio.NameOfCapture(cur);
+                        Prefs.Save();
+                        Log("[麦克风] 已记住原默认麦克风：" + Prefs.MicRestoreName);
+                    }
+                }
+                DateTime t0 = DateTime.Now;
+                string res = Audio.SetDefault(target);
+                int callMs = (int)(DateTime.Now - t0).TotalMilliseconds;
+                Thread.Sleep(60);
+                string now = Audio.GetDefaultCaptureId();
+                bool ok = (now == target);
+                if (!quiet || ok)
+                    Log("[麦克风] 切换 -> " + Audio.NameOfCapture(target) + " : " + res
+                        + " ; 生效=" + (ok ? "是" : "否(" + Audio.NameOfCapture(now) + ")") + " ; 调用 " + callMs + " ms");
+                if (!ok) return false;
+            }
+            else
+            {
+                if (!quiet) Log("[麦克风] 当前已是耳机麦克风，无需切换");
+            }
+            string mr = Audio.EnsureMicUnmuted(target);
+            if (mr == "unmuted") Log("[麦克风] 已取消静音（原为静音）");
+            else if (mr == "already") { if (!quiet) Log("[麦克风] 麦克风已处于开启状态"); }
+            else Log("[麦克风] " + mr);
+            return true;
+        }
+
+        // 返回 true 表示已处理完（已切换 / 已是耳机 / 用户选了别的设备不抢）；
+        // false 表示需要重试（音频端点还没注册出来，或切换调用暂时没生效）。
+        private bool ApplyOnline(string reason, bool quiet = false)
+        {
+            _tJudge = DateTime.Now;
+            bool playDone = ApplyOnlinePlayback(reason, quiet);
+            if (playDone) _phone.SetHeadsetReady(true);
+            bool micDone = ApplyOnlineMic(quiet);
+            return playDone && micDone;
         }
 
         private void ScheduleOnlineRetry()
@@ -1499,7 +1837,10 @@ namespace MchoseAutoSwitch
                 _onlinePending = false;
                 string t = Prefs.OnlineId;
                 if (string.IsNullOrEmpty(t)) t = Audio.FindHeadsetId();
-                Log(string.IsNullOrEmpty(t) ? "重试超时，仍未找到耳机的输出端点，放弃切换" : "重试超时，切换到耳机未生效，放弃");
+                bool micMissing = Prefs.MicAutoSwitch && string.IsNullOrEmpty(Audio.FindHeadsetMicId());
+                if (string.IsNullOrEmpty(t)) Log("重试超时，仍未找到耳机的输出端点，放弃切换");
+                else if (micMissing) Log("重试超时，仍未找到耳机的麦克风端点，放弃麦克风切换");
+                else Log("重试超时，切换到耳机未生效，放弃");
             }
             else
             {

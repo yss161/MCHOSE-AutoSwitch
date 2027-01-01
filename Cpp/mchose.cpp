@@ -50,7 +50,7 @@ static const COLORREF C_BTN_HOVER = RGB(0xF4, 0xF8, 0xFC);
 static const COLORREF C_BTN_DOWN = RGB(0xE9, 0xF0, 0xF6);
 static const COLORREF C_BTN_TEXT = RGB(0x33, 0x40, 0x4F);
 
-static const wchar_t* APP_VERSION = L"v1.1.0";
+static const wchar_t* APP_VERSION = L"v1.2.0";
 static const wchar_t* RELEASE_URL = L"https://github.com/yss161/MCHOSE-AutoSwitch/releases/latest";
 
 // ---------------- 全局 ----------------
@@ -130,9 +130,16 @@ struct PrefsT
     std::wstring PhoneAudioDeviceId;
     std::wstring PhoneAudioDeviceName;
     bool PhoneAudioDisconnectOffline;
+    // 设备记忆：连上耳机前使用的默认扬声器/麦克风，断开或退出时恢复
+    std::wstring SpeakerRestoreId;
+    std::wstring SpeakerRestoreName;
+    std::wstring MicRestoreId;
+    std::wstring MicRestoreName;
+    // 辅助功能：耳机连上时自动切换到耳机麦克风并解除静音
+    bool MicAutoSwitch;
 
     PrefsT() : PollMs(100), Pause(false), BatteryPollMin(15), ShowBatteryTray(true), LowBatteryNotify(true),
-        PhoneAudioAuto(false), PhoneAudioDisconnectOffline(true) {}
+        PhoneAudioAuto(false), PhoneAudioDisconnectOffline(true), MicAutoSwitch(true) {}
 };
 
 static PrefsT g_pref;
@@ -175,6 +182,12 @@ static void PrefsInit()
     if (pa.size() > 0) g_pref.PhoneAudioAuto = (pa == L"1");
     std::wstring pd = rd(L"PhoneAudioDisconnectOffline");
     if (pd.size() > 0) g_pref.PhoneAudioDisconnectOffline = (pd == L"1");
+    g_pref.SpeakerRestoreId = rd(L"SpeakerRestoreId");
+    g_pref.SpeakerRestoreName = rd(L"SpeakerRestoreName");
+    g_pref.MicRestoreId = rd(L"MicRestoreId");
+    g_pref.MicRestoreName = rd(L"MicRestoreName");
+    std::wstring ma = rd(L"MicAutoSwitch");
+    if (ma.size() > 0) g_pref.MicAutoSwitch = (ma != L"0");
     if (g_pref.PollMs < 60) g_pref.PollMs = 100;
     if (g_pref.BatteryPollMin < 0) g_pref.BatteryPollMin = 15;
     if (g_pref.BatteryPollMin > 1440) g_pref.BatteryPollMin = 1440;
@@ -195,6 +208,11 @@ static void PrefsSave()
     WritePrivateProfileStringW(L"cfg", L"PhoneAudioDeviceId", g_pref.PhoneAudioDeviceId.c_str(), g_pref.IniPath.c_str());
     WritePrivateProfileStringW(L"cfg", L"PhoneAudioDeviceName", g_pref.PhoneAudioDeviceName.c_str(), g_pref.IniPath.c_str());
     WritePrivateProfileStringW(L"cfg", L"PhoneAudioDisconnectOffline", g_pref.PhoneAudioDisconnectOffline ? L"1" : L"0", g_pref.IniPath.c_str());
+    WritePrivateProfileStringW(L"cfg", L"SpeakerRestoreId", g_pref.SpeakerRestoreId.c_str(), g_pref.IniPath.c_str());
+    WritePrivateProfileStringW(L"cfg", L"SpeakerRestoreName", g_pref.SpeakerRestoreName.c_str(), g_pref.IniPath.c_str());
+    WritePrivateProfileStringW(L"cfg", L"MicRestoreId", g_pref.MicRestoreId.c_str(), g_pref.IniPath.c_str());
+    WritePrivateProfileStringW(L"cfg", L"MicRestoreName", g_pref.MicRestoreName.c_str(), g_pref.IniPath.c_str());
+    WritePrivateProfileStringW(L"cfg", L"MicAutoSwitch", g_pref.MicAutoSwitch ? L"1" : L"0", g_pref.IniPath.c_str());
     LeaveCriticalSection(&g_cfgLock);
 }
 
@@ -267,6 +285,7 @@ static const IID IID_IMMDeviceEnumeratorX = { 0xA95664D2, 0x9614, 0x4F35, { 0xA7
 static const IID IID_IMMDeviceX = { 0xD666063F, 0x1587, 0x4E43, { 0x81, 0xF1, 0xB9, 0x48, 0xE8, 0x07, 0x36, 0x3F } };
 static const CLSID CLSID_PolicyConfig = { 0x870AF99C, 0x171D, 0x4F9E, { 0xAF, 0x0D, 0xE6, 0x3D, 0xF4, 0x0C, 0x2B, 0xC9 } };
 static const IID IID_IPolicyConfigX = { 0xF8679F50, 0x850A, 0x41CF, { 0x9C, 0x72, 0x43, 0x0F, 0x29, 0x02, 0x90, 0xC8 } };
+static const IID IID_IAudioEndpointVolumeX = { 0x5CDF2C82, 0x841E, 0x4546, { 0x97, 0x22, 0x0C, 0xF7, 0x40, 0x78, 0x22, 0x9A } };
 
 struct IMMDeviceX : public IUnknown
 {
@@ -301,8 +320,27 @@ struct IPolicyConfigX : public IUnknown
     virtual HRESULT STDMETHODCALLTYPE SetEndpointVisibility(LPCWSTR, int) = 0;
 };
 
+// IAudioEndpointVolume 前 13 个方法（IUnknown 之后），顺序必须与 windows SDK 一致
+struct IAudioEndpointVolumeX : public IUnknown
+{
+    virtual HRESULT STDMETHODCALLTYPE RegisterControlChangeNotify(void*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE UnregisterControlChangeNotify(void*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetChannelCount(UINT*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetMasterVolumeLevel(float, const GUID*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetMasterVolumeLevelScalar(float, const GUID*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetMasterVolumeLevel(float*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetMasterVolumeLevelScalar(float*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetChannelVolumeLevel(UINT, float, const GUID*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetChannelVolumeLevelScalar(UINT, float, const GUID*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetChannelVolumeLevel(UINT, float*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetChannelVolumeLevelScalar(UINT, float*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetMute(BOOL, const GUID*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetMute(BOOL*) = 0;
+};
+
 // ---------------- 音频 ----------------
 static const wchar_t* RENDER_KEY = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\MMDevices\\Audio\\Render";
+static const wchar_t* CAPTURE_KEY = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\MMDevices\\Audio\\Capture";
 static const wchar_t* PK_NAME = L"{b3f8fa53-0004-438e-9003-51a46e139bfc},6";
 static const wchar_t* PK_FORM = L"{a45c254e-df1c-4efd-8020-67d146a850e0},2";
 
@@ -322,11 +360,11 @@ static std::wstring RegStr(HKEY root, const std::wstring& sub, const wchar_t* va
     return out;
 }
 
-static std::vector<Endpoint> ListRender()
+static std::vector<Endpoint> ListFromRegistry(const wchar_t* key, const wchar_t* idPrefix)
 {
     std::vector<Endpoint> list;
     HKEY root = NULL;
-    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, RENDER_KEY, 0, KEY_READ, &root) != ERROR_SUCCESS) return list;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, key, 0, KEY_READ, &root) != ERROR_SUCCESS) return list;
 
     DWORD idx = 0;
     wchar_t name[256];
@@ -336,7 +374,7 @@ static std::vector<Endpoint> ListRender()
         nlen = 255;
         if (RegEnumKeyExW(root, idx++, name, &nlen, NULL, NULL, NULL, NULL) != ERROR_SUCCESS) break;
         std::wstring guid(name, nlen);
-        std::wstring sub = std::wstring(RENDER_KEY) + L"\\" + guid;
+        std::wstring sub = std::wstring(key) + L"\\" + guid;
 
         DWORD state = 0, sz = sizeof(state), type = 0;
         HKEY k = NULL;
@@ -351,7 +389,7 @@ static std::vector<Endpoint> ListRender()
         std::wstring formName = RegStr(HKEY_LOCAL_MACHINE, props, PK_FORM);
 
         Endpoint ep;
-        ep.Id = L"{0.0.0.00000000}." + guid;
+        ep.Id = std::wstring(idPrefix) + guid;
         ep.Name = formName.empty() ? devName : (devName + L" (" + formName + L")");
         ep.Active = (state == 1);
         list.push_back(ep);
@@ -365,6 +403,16 @@ static std::vector<Endpoint> ListRender()
     return list;
 }
 
+static std::vector<Endpoint> ListRender()
+{
+    return ListFromRegistry(RENDER_KEY, L"{0.0.0.00000000}.");
+}
+
+static std::vector<Endpoint> ListCapture()
+{
+    return ListFromRegistry(CAPTURE_KEY, L"{0.0.1.00000000}.");
+}
+
 static std::wstring NameOf(const std::wstring& id)
 {
     if (id.empty()) return L"(无)";
@@ -372,6 +420,38 @@ static std::wstring NameOf(const std::wstring& id)
     for (size_t i = 0; i < list.size(); i++)
         if (list[i].Id == id) return list[i].Name;
     return id;
+}
+
+static std::wstring NameOfCapture(const std::wstring& id)
+{
+    if (id.empty()) return L"(无)";
+    std::vector<Endpoint> list = ListCapture();
+    for (size_t i = 0; i < list.size(); i++)
+        if (list[i].Id == id) return list[i].Name;
+    return id;
+}
+
+static bool IsActiveRender(const std::wstring& id)
+{
+    if (id.empty()) return false;
+    std::vector<Endpoint> list = ListRender();
+    for (size_t i = 0; i < list.size(); i++)
+        if (list[i].Id == id) return list[i].Active;
+    return false;
+}
+
+static bool IsActiveCapture(const std::wstring& id)
+{
+    if (id.empty()) return false;
+    std::vector<Endpoint> list = ListCapture();
+    for (size_t i = 0; i < list.size(); i++)
+        if (list[i].Id == id) return list[i].Active;
+    return false;
+}
+
+static bool IsHandsFreeName(const std::wstring& upperName)
+{
+    return Contains(upperName, L"HANDS-FREE") || Contains(upperName, L"HANDSFREE") || Contains(upperName, L"免提");
 }
 
 static std::wstring FindHeadsetId()
@@ -390,6 +470,33 @@ static bool IsHeadset(const std::wstring& id)
     return !h.empty() && h == id;
 }
 
+static std::wstring FindHeadsetMicId()
+{
+    std::vector<Endpoint> list = ListCapture();
+    for (size_t i = 0; i < list.size(); i++)
+    {
+        if (!list[i].Active) continue;
+        std::wstring un = Upper(list[i].Name);
+        if (Contains(un, L"MCHOSE") && !IsHandsFreeName(un)) return list[i].Id;
+    }
+    return L"";
+}
+
+static bool IsHeadsetMic(const std::wstring& id)
+{
+    if (id.empty()) return false;
+    std::wstring un = Upper(NameOfCapture(id));
+    if (Contains(un, L"MCHOSE") && !IsHandsFreeName(un)) return true;
+    std::wstring h = FindHeadsetMicId();
+    return !h.empty() && h == id;
+}
+
+static bool IsAnyMchoseCapture(const std::wstring& id)
+{
+    if (id.empty()) return false;
+    return Contains(Upper(NameOfCapture(id)), L"MCHOSE");
+}
+
 static Endpoint* PickDefaultOffline(std::vector<Endpoint>& holder)
 {
     holder = ListRender();
@@ -406,14 +513,32 @@ static Endpoint* PickDefaultOffline(std::vector<Endpoint>& holder)
     return NULL;
 }
 
-static std::wstring AudioGetDefaultId()
+static Endpoint* PickDefaultMic(std::vector<Endpoint>& holder)
+{
+    holder = ListCapture();
+    for (size_t i = 0; i < holder.size(); i++)
+        if (holder[i].Active && Contains(Upper(holder[i].Name), L"REALTEK")) return &holder[i];
+    for (size_t i = 0; i < holder.size(); i++)
+    {
+        if (!holder[i].Active) continue;
+        std::wstring un = Upper(holder[i].Name);
+        if (Contains(un, L"MCHOSE") || Contains(un, L"MIXLINE") || Contains(un, L"网易") || Contains(un, L"NVIDIA")) continue;
+        if (IsHandsFreeName(un)) continue;
+        return &holder[i];
+    }
+    for (size_t i = 0; i < holder.size(); i++)
+        if (holder[i].Active && !Contains(Upper(holder[i].Name), L"MCHOSE")) return &holder[i];
+    return NULL;
+}
+
+static std::wstring AudioGetDefaultIdFor(int flow)
 {
     std::wstring out;
     IMMDeviceEnumeratorX* en = NULL;
     if (FAILED(CoCreateInstance(CLSID_Enumerator, NULL, CLSCTX_ALL, IID_IMMDeviceEnumeratorX, (void**)&en)) || !en)
         return out;
     IMMDeviceX* dev = NULL;
-    if (SUCCEEDED(en->GetDefaultAudioEndpoint(0, 1, &dev)) && dev)
+    if (SUCCEEDED(en->GetDefaultAudioEndpoint(flow, 1, &dev)) && dev)
     {
         LPWSTR id = NULL;
         if (SUCCEEDED(dev->GetId(&id)) && id)
@@ -425,6 +550,16 @@ static std::wstring AudioGetDefaultId()
     }
     en->Release();
     return out;
+}
+
+static std::wstring AudioGetDefaultId()
+{
+    return AudioGetDefaultIdFor(0);
+}
+
+static std::wstring AudioGetDefaultCaptureId()
+{
+    return AudioGetDefaultIdFor(1);
 }
 
 static std::wstring AudioSetDefault(const std::wstring& id)
@@ -440,6 +575,41 @@ static std::wstring AudioSetDefault(const std::wstring& id)
     }
     pc->Release();
     return r;
+}
+
+// 返回 "already" / "unmuted" / 失败原因
+static std::wstring AudioEnsureMicUnmuted(const std::wstring& id)
+{
+    IMMDeviceEnumeratorX* en = NULL;
+    IMMDeviceX* dev = NULL;
+    IAudioEndpointVolumeX* vol = NULL;
+    std::wstring result;
+    HRESULT hr = CoCreateInstance(CLSID_Enumerator, NULL, CLSCTX_ALL, IID_IMMDeviceEnumeratorX, (void**)&en);
+    if (FAILED(hr) || !en) { if (en) en->Release(); return Fmt(L"打开音频枚举器失败(0x%08X)", hr); }
+    hr = en->GetDevice(id.c_str(), &dev);
+    if (FAILED(hr) || !dev) { en->Release(); return Fmt(L"打开麦克风端点失败(0x%08X)", hr); }
+    hr = dev->Activate(IID_IAudioEndpointVolumeX, CLSCTX_ALL, NULL, (void**)&vol);
+    if (FAILED(hr) || !vol)
+    {
+        dev->Release();
+        en->Release();
+        return Fmt(L"打开音量接口失败(0x%08X)", hr);
+    }
+    BOOL muted = FALSE;
+    hr = vol->GetMute(&muted);
+    if (FAILED(hr)) result = Fmt(L"读取静音状态失败(0x%08X)", hr);
+    else if (!muted) result = L"already";
+    else
+    {
+        GUID ctx = { 0, 0, 0, { 0, 0, 0, 0, 0, 0, 0, 0 } };
+        hr = vol->SetMute(FALSE, &ctx);
+        if (FAILED(hr)) result = Fmt(L"取消静音失败(0x%08X)", hr);
+        else result = L"unmuted";
+    }
+    vol->Release();
+    dev->Release();
+    en->Release();
+    return result;
 }
 
 // 播一小段静音，把目标端点的音频引擎叫起来，缩短「切完到真的出声」的间隔
@@ -1499,19 +1669,70 @@ static bool SwitchTo(const std::wstring& target, const wchar_t* reason, bool qui
     return ok;
 }
 
+static void ApplyOfflinePlayback(const wchar_t* reason);
+static void ApplyOfflineMic();
+
 static void ApplyOffline(const wchar_t* reason)
 {
     PhoneSetHeadsetReady(false);
-    if (g_pref.OfflineId.empty()) { LogAndNotify(L"未设置「断开后切换到」，跳过"); return; }
-    std::wstring cur = AudioGetDefaultId();
-    if (cur == g_pref.OfflineId) { LogAndNotify(L"当前已是目标设备，无需切换"); return; }
-    if (!IsHeadset(cur)) { LogAndNotify(L"当前默认不是耳机（" + NameOf(cur) + L"），不抢"); return; }
-    SwitchTo(g_pref.OfflineId, reason);
+    ApplyOfflinePlayback(reason);
+    ApplyOfflineMic();
 }
 
-// 返回 true 表示已处理完（已切换 / 已是耳机 / 用户选了别的设备不抢）；
-// false 表示需要重试（音频端点还没注册出来，或切换调用暂时没生效）。
-static bool ApplyOnline(const wchar_t* reason, bool quiet = false)
+static std::wstring PickOfflineSpeakerTarget(bool* hadRestoreOut)
+{
+    bool hadRestore = !g_pref.SpeakerRestoreId.empty();
+    if (hadRestoreOut) *hadRestoreOut = hadRestore;
+    if (hadRestore && IsActiveRender(g_pref.SpeakerRestoreId)) return g_pref.SpeakerRestoreId;
+    if (!g_pref.OfflineId.empty() && IsActiveRender(g_pref.OfflineId)) return g_pref.OfflineId;
+    std::vector<Endpoint> holder;
+    Endpoint* autoEp = PickDefaultOffline(holder);
+    if (autoEp) return autoEp->Id;
+    if (!g_pref.OfflineId.empty()) return g_pref.OfflineId;
+    return L"";
+}
+
+static void ApplyOfflinePlayback(const wchar_t* reason)
+{
+    bool hadRestore = false;
+    std::wstring target = PickOfflineSpeakerTarget(&hadRestore);
+    if (target.empty()) { LogAndNotify(L"未设置「兜底输出设备」且找不到可用扬声器，跳过"); return; }
+    std::wstring cur = AudioGetDefaultId();
+    if (cur == target) { LogAndNotify(L"当前已是目标设备，无需切换"); return; }
+    if (!IsHeadset(cur)) { LogAndNotify(L"当前默认不是耳机（" + NameOf(cur) + L"），不抢"); return; }
+    if (hadRestore && target != g_pref.SpeakerRestoreId)
+        LogAndNotify(L"原扬声器不可用，改用兜底设备：" + NameOf(target));
+    SwitchTo(target, reason);
+}
+
+// 从当前默认麦克风恢复：优先恢复连上耳机前的麦克风，否则回退内置麦克风。
+// 只在当前默认确实是耳机麦克风时才恢复，用户手选的其它麦克风不抢。
+static void ApplyOfflineMic()
+{
+    std::wstring cur = AudioGetDefaultCaptureId();
+    if (!IsAnyMchoseCapture(cur)) return;
+    std::wstring target;
+    bool hadRestore = !g_pref.MicRestoreId.empty();
+    if (hadRestore && IsActiveCapture(g_pref.MicRestoreId) && !IsAnyMchoseCapture(g_pref.MicRestoreId))
+        target = g_pref.MicRestoreId;
+    if (target.empty())
+    {
+        std::vector<Endpoint> holder;
+        Endpoint* fb = PickDefaultMic(holder);
+        if (fb) target = fb->Id;
+    }
+    if (target.empty()) { LogAndNotify(L"[麦克风] 找不到可恢复的默认麦克风，跳过"); return; }
+    if (hadRestore && target != g_pref.MicRestoreId)
+        LogAndNotify(L"[麦克风] 原默认麦克风不可用，回退到：" + NameOfCapture(target));
+    std::wstring res = AudioSetDefault(target);
+    Sleep(60);
+    std::wstring now = AudioGetDefaultCaptureId();
+    bool ok = (now == target);
+    std::wstring eff = ok ? L"是" : (L"否(" + NameOfCapture(now) + L")");
+    LogAndNotify(L"[麦克风] 恢复默认麦克风 -> " + NameOfCapture(target) + L" : " + res + L" ; 生效=" + eff);
+}
+
+static bool ApplyOnlinePlayback(const wchar_t* reason, bool quiet)
 {
     std::wstring target = g_pref.OnlineId;
     if (target.empty()) target = FindHeadsetId();
@@ -1524,19 +1745,84 @@ static bool ApplyOnline(const wchar_t* reason, bool quiet = false)
     if (cur == target)
     {
         if (!quiet) LogAndNotify(L"当前已是耳机，无需切换");
-        PhoneSetHeadsetReady(true);
         return true;
     }
-    bool okToTake = cur.empty() || (!g_pref.OfflineId.empty() && cur == g_pref.OfflineId);
+    bool okToTake = false;
+    if (cur.empty()) okToTake = true;
+    else if (!IsHeadset(cur) && (cur == g_pref.SpeakerRestoreId || cur == g_pref.OfflineId)) okToTake = true;
     if (!okToTake)
     {
         if (!quiet) LogAndNotify(L"当前默认是别的设备（" + NameOf(cur) + L"），不抢");
-        PhoneSetHeadsetReady(true);
         return true;
     }
-    bool ok = SwitchTo(target, reason, quiet);
-    if (ok) PhoneSetHeadsetReady(true);
-    return ok;
+    if (!cur.empty() && !IsHeadset(cur))
+    {
+        if (g_pref.SpeakerRestoreId != cur)
+        {
+            g_pref.SpeakerRestoreId = cur;
+            g_pref.SpeakerRestoreName = NameOf(cur);
+            PrefsSave();
+            LogAndNotify(L"已记住原扬声器：" + g_pref.SpeakerRestoreName);
+        }
+    }
+    return SwitchTo(target, reason, quiet);
+}
+
+static bool ApplyOnlineMic(bool quiet)
+{
+    if (!g_pref.MicAutoSwitch) return true;
+    std::wstring target = FindHeadsetMicId();
+    if (target.empty())
+    {
+        if (!quiet) LogAndNotify(L"[麦克风] 没找到耳机的麦克风端点，稍后重试");
+        return false;
+    }
+    std::wstring cur = AudioGetDefaultCaptureId();
+    if (cur != target)
+    {
+        if (!cur.empty() && !IsAnyMchoseCapture(cur))
+        {
+            if (g_pref.MicRestoreId != cur)
+            {
+                g_pref.MicRestoreId = cur;
+                g_pref.MicRestoreName = NameOfCapture(cur);
+                PrefsSave();
+                LogAndNotify(L"[麦克风] 已记住原默认麦克风：" + g_pref.MicRestoreName);
+            }
+        }
+        DWORD t0 = GetTickCount();
+        std::wstring res = AudioSetDefault(target);
+        int callMs = (int)(GetTickCount() - t0);
+        Sleep(60);
+        std::wstring now = AudioGetDefaultCaptureId();
+        bool ok = (now == target);
+        if (!quiet || ok)
+        {
+            std::wstring eff = ok ? L"是" : (L"否(" + NameOfCapture(now) + L")");
+            LogAndNotify(Fmt(L"[麦克风] 切换 -> %s : %s ; 生效=%s ; 调用 %d ms",
+                NameOfCapture(target).c_str(), res.c_str(), eff.c_str(), callMs));
+        }
+        if (!ok) return false;
+    }
+    else
+    {
+        if (!quiet) LogAndNotify(L"[麦克风] 当前已是耳机麦克风，无需切换");
+    }
+    std::wstring mr = AudioEnsureMicUnmuted(target);
+    if (mr == L"unmuted") LogAndNotify(L"[麦克风] 已取消静音（原为静音）");
+    else if (mr == L"already") { if (!quiet) LogAndNotify(L"[麦克风] 麦克风已处于开启状态"); }
+    else LogAndNotify(L"[麦克风] " + mr);
+    return true;
+}
+
+// 返回 true 表示已处理完（已切换 / 已是耳机 / 用户选了别的设备不抢）；
+// false 表示需要重试（音频端点还没注册出来，或切换调用暂时没生效）。
+static bool ApplyOnline(const wchar_t* reason, bool quiet = false)
+{
+    bool playDone = ApplyOnlinePlayback(reason, quiet);
+    if (playDone) PhoneSetHeadsetReady(true);
+    bool micDone = ApplyOnlineMic(quiet);
+    return playDone && micDone;
 }
 
 // 刚插上接收器时，Windows 的音频端点可能还要过一会儿才注册进注册表。
@@ -1545,6 +1831,7 @@ static const DWORD ONLINE_RETRY_MS = 10000;
 static const DWORD ONLINE_RETRY_STEP_MS = 300;
 static bool g_onlinePending = false;
 static DWORD g_onlineRetryAt = 0, g_onlineRetryUntil = 0;
+static volatile LONG g_onlineRecheck = 0;
 
 static void ScheduleOnlineRetry()
 {
@@ -1570,7 +1857,10 @@ static void TickOnlineRetry()
         g_onlinePending = false;
         std::wstring t = g_pref.OnlineId;
         if (t.empty()) t = FindHeadsetId();
-        LogAndNotify(t.empty() ? L"重试超时，仍未找到耳机的输出端点，放弃切换" : L"重试超时，切换到耳机未生效，放弃");
+        bool micMissing = g_pref.MicAutoSwitch && FindHeadsetMicId().empty();
+        if (t.empty()) LogAndNotify(L"重试超时，仍未找到耳机的输出端点，放弃切换");
+        else if (micMissing) LogAndNotify(L"重试超时，仍未找到耳机的麦克风端点，放弃麦克风切换");
+        else LogAndNotify(L"重试超时，切换到耳机未生效，放弃");
     }
     else
     {
@@ -1760,6 +2050,13 @@ static DWORD WINAPI EngineProc(LPVOID)
 
         TickOnlineRetry();
 
+        // 设置变更（例如刚打开麦克风联动）后立即按当前在线状态重新应用一次
+        if (InterlockedExchange(&g_onlineRecheck, 0) != 0 &&
+            InterlockedCompareExchange(&g_online, 0, 0) == ST_ONLINE && !g_pause)
+        {
+            if (!ApplyOnline(L"设置变更")) ScheduleOnlineRetry();
+        }
+
         // ---- 电量轮询：串行复用探针句柄，只在在线时查；失败不影响断连判定 ----
         int bmin = g_pref.BatteryPollMin;
         if (bmin != lastBattMin) { lastBattMin = bmin; lastBattTry = 0; }
@@ -1824,11 +2121,18 @@ static void EngineStart()
     g_engineThread = CreateThread(NULL, 0, EngineProc, NULL, 0, NULL);
 }
 
+static bool g_exitRestored = false;
+
 static void EngineStop()
 {
     InterlockedExchange(&g_stop, 1);
     PhoneStop();
     if (g_engineThread) { WaitForSingleObject(g_engineThread, 2000); CloseHandle(g_engineThread); g_engineThread = NULL; }
+    if (!g_exitRestored)
+    {
+        g_exitRestored = true;
+        ApplyOffline(L"退出程序");
+    }
 }
 
 // ---------------- 界面 ----------------
@@ -1844,6 +2148,7 @@ static HFONT g_fBtnPrimary = NULL;// 9.5pt bold
 static HWND g_cmbOffline = NULL, g_cmbOnline = NULL;
 static HWND g_chkAutoStart = NULL, g_chkPause = NULL;
 static HWND g_chkTrayBattery = NULL, g_chkLowBattery = NULL;
+static HWND g_chkMicAuto = NULL;
 static HWND g_stepPoll = NULL, g_stepBattery = NULL;
 static HWND g_editLog = NULL;
 static HICON g_icon = NULL;
@@ -1928,6 +2233,7 @@ static void DrawRoundRect(Graphics& g, RECT r, int radius, COLORREF fill, COLORR
 
 static bool g_uiAutoStart = false, g_uiPause = false;
 static bool g_uiTrayBattery = true, g_uiLowBattery = true;
+static bool g_uiMicAuto = true;
 static void DrawTextGdi(HDC dc, HFONT f, COLORREF c, RECT r, const std::wstring& s, UINT flags);
 
 static void DrawCheckOwner(const DRAWITEMSTRUCT* di, bool checked, const wchar_t* text)
@@ -3159,6 +3465,7 @@ static void LayoutControls(HWND hwnd)
     MoveWindow(g_cmbOnline, S(34), S(268), S(452), S(28), TRUE);
     SendMessageW(g_cmbOffline, CB_SETMINVISIBLE, 10, 0);
     SendMessageW(g_cmbOnline, CB_SETMINVISIBLE, 10, 0);
+    MoveWindow(g_chkMicAuto, S(206), S(162), S(288), S(24), TRUE);
 
     MoveWindow(g_chkAutoStart, S(34), S(378), S(340), S(24), TRUE);
     MoveWindow(g_chkPause, S(34), S(404), S(116), S(24), TRUE);
@@ -3350,13 +3657,13 @@ static void PaintWindow(HWND hwnd, HDC hdcTarget)
     DrawTextGdi(mem, g_fCaption, C_TEXT_MUTED, r, L"切换规则", DT_LEFT | DT_SINGLELINE | DT_VCENTER);
 
     r.left = S(34); r.top = S(192); r.right = S(400); r.bottom = S(208);
-    DrawTextGdi(mem, g_fBody, C_TEXT_SUB, r, L"耳机断开后，切换到", DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+    DrawTextGdi(mem, g_fBody, C_TEXT_SUB, r, L"兜底输出设备（原扬声器不可用时）", DT_LEFT | DT_SINGLELINE | DT_VCENTER);
 
     r.left = S(34); r.top = S(248); r.right = S(400); r.bottom = S(266);
     DrawTextGdi(mem, g_fBody, C_TEXT_SUB, r, L"耳机重新连上后，切换到", DT_LEFT | DT_SINGLELINE | DT_VCENTER);
 
     r.left = S(34); r.top = S(298); r.right = S(374); r.bottom = S(328);
-    DrawTextGdi(mem, g_fSmall, C_TEXT_MUTED, r, L"只在当前默认播放确实是耳机时才会自动切换，\r\n你手动选的其它设备不会被抢。",
+    DrawTextGdi(mem, g_fSmall, C_TEXT_MUTED, r, L"连上时记住当前扬声器，断开恢复；不可用才切兜底设备。\r\n只在默认播放仍是耳机时切换，手动选的设备不会被抢。",
         DT_LEFT | DT_WORDBREAK);
 
     // 卡片 3
@@ -3958,8 +4265,9 @@ static void SaveSettingsFromUI(HWND hwnd)
 
     PrefsSave();
     PhoneSyncConfig();
-    LogAndNotify(Fmt(L"已保存：断连→%s，间隔 %d ms，电量间隔 %d 分钟",
-        g_pref.OfflineName.c_str(), g_pref.PollMs, g_pref.BatteryPollMin));
+    LogAndNotify(Fmt(L"已保存：兜底→%s，间隔 %d ms，电量间隔 %d 分钟，麦克风联动=%s",
+        g_pref.OfflineName.c_str(), g_pref.PollMs, g_pref.BatteryPollMin, g_pref.MicAutoSwitch ? L"开" : L"关"));
+    InterlockedExchange(&g_onlineRecheck, 1);
     UpdateLabels(hwnd);
     TrayUpdateTip();
 }
@@ -4055,6 +4363,8 @@ static void CreateChildControls(HWND hwnd)
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, 0, 0, 100, 22, hwnd, (HMENU)2008, g_hInst, NULL);
     g_chkLowBattery = CreateWindowExW(0, L"BUTTON", L"低电量提醒（20%/10%）",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, 0, 0, 100, 22, hwnd, (HMENU)2009, g_hInst, NULL);
+    g_chkMicAuto = CreateWindowExW(0, L"BUTTON", L"耳机连上自动切麦克风并解除静音",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, 0, 0, 100, 22, hwnd, (HMENU)2013, g_hInst, NULL);
 
     // 手机蓝牙音频（A2DP Sink）辅助功能区
     g_chkPhoneAuto = CreateWindowExW(0, L"BUTTON", L"耳机连上时自动连接手机",
@@ -4084,6 +4394,7 @@ static void CreateChildControls(HWND hwnd)
     SendMessageW(g_chkPause, WM_SETFONT, (WPARAM)g_fBody, TRUE);
     SendMessageW(g_chkTrayBattery, WM_SETFONT, (WPARAM)g_fBody, TRUE);
     SendMessageW(g_chkLowBattery, WM_SETFONT, (WPARAM)g_fBody, TRUE);
+    SendMessageW(g_chkMicAuto, WM_SETFONT, (WPARAM)g_fBody, TRUE);
     SendMessageW(g_chkPhoneAuto, WM_SETFONT, (WPARAM)g_fBody, TRUE);
     SendMessageW(g_chkPhoneOffline, WM_SETFONT, (WPARAM)g_fBody, TRUE);
     SendMessageW(g_cmbPhone, WM_SETFONT, (WPARAM)g_fBody, TRUE);
@@ -4112,6 +4423,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         g_uiPause = g_pref.Pause;
         g_uiTrayBattery = g_pref.ShowBatteryTray;
         g_uiLowBattery = g_pref.LowBatteryNotify;
+        g_uiMicAuto = g_pref.MicAutoSwitch;
         g_uiPhoneAuto = g_pref.PhoneAudioAuto;
         g_uiPhoneOffline = g_pref.PhoneAudioDisconnectOffline;
         Step_SetValue(g_stepPoll, g_pref.PollMs);
@@ -4159,6 +4471,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         else if (di && di->CtlID == 2009) DrawCheckOwner(di, g_uiLowBattery, L"低电量提醒（20%/10%）");
         else if (di && di->CtlID == 2010) DrawCheckOwner(di, g_uiPhoneAuto, L"耳机连上时自动连接手机");
         else if (di && di->CtlID == 2011) DrawCheckOwner(di, g_uiPhoneOffline, L"耳机断开时同时断开");
+        else if (di && di->CtlID == 2013) DrawCheckOwner(di, g_uiMicAuto, L"耳机连上自动切麦克风并解除静音");
         return TRUE;
     }
 
@@ -4414,6 +4727,16 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             UpdateLabels(hwnd);
             TrayUpdateTip();
         }
+        else if (id == 2013 && code == BN_CLICKED)
+        {
+            bool on = !g_uiMicAuto;
+            g_uiMicAuto = on;
+            g_pref.MicAutoSwitch = on;
+            PrefsSave();
+            Log(Fmt(L"耳机连上自动切麦克风 = %s", on ? L"开" : L"关"));
+            if (on) InterlockedExchange(&g_onlineRecheck, 1);
+            InvalidateRect(g_chkMicAuto, NULL, TRUE);
+        }
         else if (id == 2012 && code == CBN_SELCHANGE)
         {
             int sel = (int)SendMessageW(g_cmbPhone, CB_GETCURSEL, 0, 0);
@@ -4561,6 +4884,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         SendMessageW(g_chkPause, WM_SETFONT, (WPARAM)g_fBody, TRUE);
         SendMessageW(g_chkTrayBattery, WM_SETFONT, (WPARAM)g_fBody, TRUE);
         SendMessageW(g_chkLowBattery, WM_SETFONT, (WPARAM)g_fBody, TRUE);
+        SendMessageW(g_chkMicAuto, WM_SETFONT, (WPARAM)g_fBody, TRUE);
         SendMessageW(g_chkPhoneAuto, WM_SETFONT, (WPARAM)g_fBody, TRUE);
         SendMessageW(g_chkPhoneOffline, WM_SETFONT, (WPARAM)g_fBody, TRUE);
         SendMessageW(g_cmbPhone, WM_SETFONT, (WPARAM)g_fBody, TRUE);

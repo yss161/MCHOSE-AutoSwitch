@@ -1047,6 +1047,7 @@ namespace MchoseAutoSwitch
         private Label _lblTarget;
         private ComboBox _cmbOffline;
         private ComboBox _cmbOnline;
+        private CheckBox _chkMicAuto;
         private CheckBox _chkAutoStart;
         private CheckBox _chkPause;
         private CheckBox _chkTrayBattery;
@@ -1190,7 +1191,7 @@ namespace MchoseAutoSwitch
             B(capRule, 18, 12, 200, 16);
             card2.Controls.Add(capRule);
 
-            Label l1 = Body("耳机断开后，切换到", 9f, TextSub);
+            Label l1 = Body("兜底输出设备（原扬声器不可用时）", 9f, TextSub);
             B(l1, 18, 38, 300, 18);
             card2.Controls.Add(l1);
 
@@ -1218,7 +1219,23 @@ namespace MchoseAutoSwitch
             _hookOnline = new ComboHook(this, _cmbOnline);
             _hookOnline.AssignHandle(_cmbOnline.Handle);
 
-            Label hint = Body("只在当前默认播放确实是耳机时才会自动切换，\r\n你手动选的其它设备不会被抢。", 8.5f, TextMuted);
+            _chkMicAuto = new CheckBox();
+            _chkMicAuto.Text = "耳机连上自动切麦克风并解除静音";
+            _chkMicAuto.Font = F(9f);
+            _chkMicAuto.ForeColor = TextMain;
+            _chkMicAuto.BackColor = Color.Transparent;
+            _chkMicAuto.Checked = Prefs.MicAutoSwitch;
+            _chkMicAuto.CheckedChanged += delegate
+            {
+                Prefs.MicAutoSwitch = _chkMicAuto.Checked;
+                Prefs.Save();
+                Prefs.Log("耳机连上自动切麦克风 = " + (Prefs.MicAutoSwitch ? "开" : "关"));
+                if (Prefs.MicAutoSwitch) _engine.RequestOnlineRecheck();
+            };
+            B(_chkMicAuto, 214, 8, 240, 24);
+            card2.Controls.Add(_chkMicAuto);
+
+            Label hint = Body("连上时记住当前扬声器，断开恢复；不可用才切兜底设备。\r\n只在默认播放仍是耳机时切换，手动选的设备不会被抢。", 8.5f, TextMuted);
             B(hint, 18, 144, 340, 32);
             card2.Controls.Add(hint);
 
@@ -2091,14 +2108,14 @@ namespace MchoseAutoSwitch
             Prefs.OfflineId = off.Id;
             Prefs.OfflineName = off.Name;
             Prefs.Save();
-            Prefs.Log("首次运行，已自动设置「断开后切换到」=" + off.Name);
+            Prefs.Log("首次运行，已自动设置「兜底输出设备」=" + off.Name);
         }
 
         private void SaveSettings()
         {
             Endpoint off = _cmbOffline.SelectedItem as Endpoint;
             Endpoint on = _cmbOnline.SelectedItem as Endpoint;
-            if (off == null) { MessageBox.Show(this, "请选择耳机断开后要切换到的扬声器", "提示"); return; }
+            if (off == null) { MessageBox.Show(this, "请选择兜底输出设备", "提示"); return; }
 
             Prefs.OfflineId = off.Id;
             Prefs.OfflineName = off.Name;
@@ -2112,6 +2129,7 @@ namespace MchoseAutoSwitch
             Prefs.PauseMonitor = _chkPause.Checked;
             Prefs.PhoneAudioAuto = _chkPhoneAuto.Checked;
             Prefs.PhoneAudioDisconnectOffline = _chkPhoneOffline.Checked;
+            Prefs.MicAutoSwitch = _chkMicAuto.Checked;
             PhoneDevice psel = _cmbPhone.SelectedItem as PhoneDevice;
             if (psel != null && psel.Id.Length > 0 && psel.Name.IndexOf("不可用") < 0)
             {
@@ -2120,11 +2138,13 @@ namespace MchoseAutoSwitch
             }
             Prefs.Save();
 
-            Prefs.Log("设置已保存：断连→" + off.Name + "；重连→"
+            Prefs.Log("设置已保存：兜底→" + off.Name + "；重连→"
                 + ((on == null || on.Id == "") ? "自动(MCHOSE)" : on.Name) + "；间隔=" + Prefs.PollMs
-                + "ms；电量间隔=" + (Prefs.BatteryPollMin == 0 ? "关闭自动" : Prefs.BatteryPollMin + "分钟"));
+                + "ms；电量间隔=" + (Prefs.BatteryPollMin == 0 ? "关闭自动" : Prefs.BatteryPollMin + "分钟")
+                + "；麦克风联动=" + (Prefs.MicAutoSwitch ? "开" : "关"));
             _engine.RefreshState();
             _engine.RefreshPhoneAudio();
+            _engine.RequestOnlineRecheck();
             UpdateLabels();
             MessageBox.Show(this, "已保存并立即生效。", "MCHOSE 自动切换");
         }

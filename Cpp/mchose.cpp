@@ -2762,6 +2762,27 @@ static HWND g_stepPoll = NULL, g_stepBattery = NULL;
 static HWND g_editLog = NULL;
 static HICON g_icon = NULL;
 
+// 让日志框的原生滚动条跟随浅色/深色主题（Win10 1903+ 的 uxtheme 暗色接口，失败则保持系统默认）
+static void ApplyEditDarkScrollbar(bool dark)
+{
+    HMODULE ux = GetModuleHandleW(L"uxtheme.dll");
+    if (!ux) ux = LoadLibraryW(L"uxtheme.dll");
+    if (!ux) return;
+    typedef int (WINAPI *PFN_SetPreferredAppMode)(int);
+    typedef BOOL (WINAPI *PFN_AllowDarkModeForWindow)(HWND, BOOL);
+    typedef HRESULT (WINAPI *PFN_SetWindowTheme)(HWND, LPCWSTR, LPCWSTR);
+    static PFN_SetPreferredAppMode pMode = (PFN_SetPreferredAppMode)GetProcAddress(ux, MAKEINTRESOURCEA(135));
+    static PFN_AllowDarkModeForWindow pAllow = (PFN_AllowDarkModeForWindow)GetProcAddress(ux, MAKEINTRESOURCEA(133));
+    static PFN_SetWindowTheme pTheme = (PFN_SetWindowTheme)GetProcAddress(ux, "SetWindowTheme");
+    if (pMode) pMode(dark ? 2 : 3);
+    if (!g_editLog) return;
+    if (pAllow) pAllow(g_editLog, dark ? TRUE : FALSE);
+    if (pTheme) pTheme(g_editLog, dark ? L"DarkMode_Explorer" : L"Explorer", NULL);
+    SetWindowPos(g_editLog, NULL, 0, 0, 0, 0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    InvalidateRect(g_editLog, NULL, TRUE);
+}
+
 // 自绘按钮
 struct Btn
 {
@@ -6257,6 +6278,7 @@ static void ToggleClassicTheme(HWND hwnd)
     PrefsSave();
     ApplyUiPalette(dark);
     SetWindowDarkTitle(hwnd, dark);
+    ApplyEditDarkScrollbar(dark);
     HWND kids[] = { g_editLog, g_cmbOffline, g_cmbOnline, g_cmbPhone, g_stepPoll, g_stepBattery,
         g_chkAutoStart, g_chkPause, g_chkTrayBattery, g_chkLowBattery, g_chkMicAuto, g_chkAutoUpdate,
         g_chkPhoneAuto, g_chkPhoneOffline, g_chkPhoneReconnect };
@@ -7245,6 +7267,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         SetWindowDarkTitle(hwnd, g_pref.UiDark);
         BuildFonts();
         CreateChildControls(hwnd);
+        ApplyEditDarkScrollbar(g_pref.UiDark);
 
         g_uiAutoStart = GetAutoStart();
         g_uiPause = g_pref.Pause;

@@ -65,6 +65,63 @@ jobs:
             MCHOSE-AutoSwitch.exe.sha256
           if-no-files-found: error
 
+  ui:
+    name: 新版 WPF 界面
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 编译
+        shell: pwsh
+        run: |
+          $fw = "$env:SystemRoot\Microsoft.NET\Framework64\v4.0.30319"
+          $csc = "$fw\csc.exe"
+          & $csc /nologo /target:winexe /platform:anycpu /optimize+ /codepage:65001 `
+            /win32icon:"CSharp\app.ico" /win32manifest:"CSharp\app.manifest" `
+            /out:"MCHOSE-AutoSwitch-UI.exe" `
+            /resource:"CSharpUi\MainWindow.xaml,MainWindow.xaml" `
+            /r:"$fw\System.dll" /r:"$fw\System.Core.dll" /r:"$fw\System.Drawing.dll" /r:"$fw\System.Web.Extensions.dll" `
+            /r:"$fw\WPF\PresentationCore.dll" /r:"$fw\WPF\PresentationFramework.dll" /r:"$fw\WPF\WindowsBase.dll" /r:"$fw\System.Xaml.dll" `
+            "CSharpUi\Program.cs" "CSharpUi\EngineClient.cs" "CSharpUi\MainWindow.cs"
+          if ($LASTEXITCODE -ne 0) { throw "csc 编译新版界面失败" }
+          Get-Item MCHOSE-AutoSwitch-UI.exe | Select-Object Name, Length
+
+      - name: 代码签名
+        shell: pwsh
+        env:
+          SIGN_PFX_BASE64: ${{ secrets.SIGN_PFX_BASE64 }}
+          SIGN_PFX_PASSWORD: ${{ secrets.SIGN_PFX_PASSWORD }}
+        run: |
+          $pfx = Join-Path $env:RUNNER_TEMP 'codesign.pfx'
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:SIGN_PFX_BASE64))
+          $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Filter signtool.exe -Recurse -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match '\\x64\\' } | Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $signtool) { throw '未找到 signtool.exe' }
+          $done = $false
+          foreach ($ts in @('http://timestamp.digicert.com', 'http://timestamp.sectigo.com')) {
+            & $signtool.FullName sign /fd SHA256 /td SHA256 /tr $ts /f $pfx /p $env:SIGN_PFX_PASSWORD /d "MCHOSE AutoSwitch UI" "MCHOSE-AutoSwitch-UI.exe"
+            if ($LASTEXITCODE -eq 0) { $done = $true; break }
+          }
+          Remove-Item $pfx -Force -ErrorAction SilentlyContinue
+          if (-not $done) { throw '签名失败' }
+          Get-AuthenticodeSignature "MCHOSE-AutoSwitch-UI.exe" | Format-List Status, StatusMessage, @{n='Signer';e={$_.SignerCertificate.Subject}}
+
+      - name: 生成 SHA-256 校验文件
+        shell: pwsh
+        run: |
+          $name = 'MCHOSE-AutoSwitch-UI.exe'
+          $hash = (Get-FileHash $name -Algorithm SHA256).Hash.ToLower()
+          [IO.File]::WriteAllText("$name.sha256", "$hash  $name`n", [Text.Encoding]::ASCII)
+          Get-Content "$name.sha256"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MCHOSE-AutoSwitch-UI
+          path: |
+            MCHOSE-AutoSwitch-UI.exe
+            MCHOSE-AutoSwitch-UI.exe.sha256
+          if-no-files-found: error
+
   cpp:
     name: C++ 版
     runs-on: windows-latest
@@ -128,7 +185,7 @@ jobs:
   release:
     name: 发布 Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [csharp, cpp]
+    needs: [csharp, cpp, ui]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -136,7 +193,7 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: 附加两版 exe 与校验文件
+      - name: 附加两版 exe 与校验文件（含新版 WPF 界面）
         uses: softprops/action-gh-release@v2
         with:
           files: |
@@ -144,4 +201,6 @@ jobs:
             dist/MCHOSE-AutoSwitch.exe.sha256
             dist/MCHOSE-AutoSwitch-Cpp.exe
             dist/MCHOSE-AutoSwitch-Cpp.exe.sha256
+            dist/MCHOSE-AutoSwitch-UI.exe
+            dist/MCHOSE-AutoSwitch-UI.exe.sha256
           generate_release_notes: true

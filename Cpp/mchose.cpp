@@ -26,6 +26,7 @@
 
 #include <string>
 #include <vector>
+#include <deque>
 #include <cstdio>
 #include <cstdarg>
 #include <cstring>
@@ -52,12 +53,17 @@ static const COLORREF C_BTN_HOVER = RGB(0xF4, 0xF8, 0xFC);
 static const COLORREF C_BTN_DOWN = RGB(0xE9, 0xF0, 0xF6);
 static const COLORREF C_BTN_TEXT = RGB(0x33, 0x40, 0x4F);
 
-static const wchar_t* APP_VERSION = L"v1.4.0";
+static const wchar_t* APP_VERSION = L"v1.5.0";
 static const wchar_t* RELEASE_URL = L"https://github.com/yss161/MCHOSE-AutoSwitch/releases/latest";
 
 // ---------------- 全局 ----------------
 static HINSTANCE g_hInst = NULL;
 static HWND g_hWnd = NULL;
+// 启动参数带 --classic-ui 时仍用旧 Win32 界面；默认托盘唤起独立 WPF 新界面
+static bool g_classicUiMode = false;
+// 新版 WPF 界面通过命名管道订阅麦克风电平
+static volatile LONG g_bridgeMicOn = 0;
+static volatile LONG g_uiPipeConnected = 0;
 static int g_dpi = 96;
 static float g_scale = 1.0f;
 static GdiplusStartupInput g_gdiIn;
@@ -151,6 +157,9 @@ struct PrefsT
 static PrefsT g_pref;
 static CRITICAL_SECTION g_logLock;
 static CRITICAL_SECTION g_cfgLock;
+// 运行日志的最近 500 行内存副本：新版 WPF 界面通过命名管道读取，避免每次重读文件
+static std::deque<std::wstring> g_logRing;
+static volatile LONG g_logSeq = 0;
 
 static void PrefsInit()
 {
@@ -270,7 +279,13 @@ static void Log(const std::wstring& msg)
     GetLocalTime(&st);
     std::wstring line = Fmt(L"[%04d-%02d-%02d %02d:%02d:%02d.%03d] ",
         st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds) + msg + L"\r\n";
+    std::wstring plain = line.size() >= 2 ? line.substr(0, line.size() - 2) : line;
     EnterCriticalSection(&g_logLock);
+    {
+        g_logRing.push_back(plain);
+        while (g_logRing.size() > 500) g_logRing.pop_front();
+        g_logSeq++;
+    }
     // 日志超过 512 KB 就轮转成 app.log.1（只留一份旧的），防止常驻运行日志无限膨胀
     {
         WIN32_FILE_ATTRIBUTE_DATA fad;
@@ -288,7 +303,7 @@ static void Log(const std::wstring& msg)
     // 同步一行到界面日志框（WM_APP+2 由 UI 线程处理）
     if (g_hWnd)
     {
-        std::wstring* p = new std::wstring(line.size() >= 2 ? line.substr(0, line.size() - 2) : line);
+        std::wstring* p = new std::wstring(plain);
         if (!PostMessageW(g_hWnd, (UINT)(WM_APP + 2), (WPARAM)p, 0)) delete p;
     }
 }
@@ -689,6 +704,7 @@ static WAVEHDR g_micHdr[2];
 static short* g_micBuf[2] = { NULL, NULL };
 static bool g_micPrepared[2] = { false, false };
 static std::wstring g_micId;
+static std::wstring g_micName;
 static bool g_micTargetOk = false;
 static bool g_micMuted = false;
 static bool g_micMonFailed = false;
@@ -2051,6 +2067,7 @@ static void SetRunningMark(const wchar_t* who)
 #define WM_APP_UPDATE  (WM_APP + 4)
 #define WM_APP_PHONE_DEVS (WM_APP + 5)
 #define WM_APP_UPDATE_DL  (WM_APP + 6)
+#define WM_APP_IPC        (WM_APP + 7)
 
 static void LogAndNotify(const std::wstring& msg)
 {
@@ -2734,6 +2751,7 @@ static bool MicRefreshState(bool force)
     if (cur != g_micId)
     {
         g_micId = cur;
+        g_micName = cur.empty() ? L"" : NameOfCapture(cur);
         MicWaveStop();
         g_micSmooth = 0.0f;
         g_micLevel = 0;
@@ -3069,6 +3087,79 @@ static void MicTimerTick(HWND hwnd)
             g_micLevel = nv;
             MicRepaintLevel(hwnd);
         }
+    }
+}
+
+// 新版界面（引擎主窗隐藏）订阅电平时的采集节拍：逻辑与 MicTimerTick 相同，但不操作旧界面绘制
+static void MicBridgeTick(HWND hwnd)
+{
+    if (InterlockedCompareExchange(&g_bridgeMicOn, 0, 0) == 0 ||
+        InterlockedCompareExchange(&g_uiPipeConnected, 0, 0) == 0)
+    {
+        MicWaveStop();
+        return;
+    }
+    // 旧界面恰好在显示时由旧 timer3 接管，不去抢 waveIn
+    if (IsWindowVisible(hwnd) && !IsIconic(hwnd)) return;
+
+    g_micTick++;
+    if (g_micTick % 6 == 0) MicRefreshState(false);
+    if (!g_micTargetOk)
+    {
+        if (g_micLevel != 0) g_micLevel = 0;
+        MicWaveStop();
+        return;
+    }
+    if (!g_micWave)
+    {
+        DWORD now = GetTickCount();
+        if (!g_micMonFailed || (int)(now - g_micNextOpenTry) >= 0)
+        {
+            if (MicWaveStart())
+            {
+                g_micMonFailed = false;
+                g_micLevel = 0;
+                if (!g_micLogOk) { g_micLogOk = true; Log(L"[麦克风] 实时电平采集已启动"); }
+            }
+            else
+            {
+                g_micMonFailed = true;
+                g_micNextOpenTry = now + 3000;
+                if (g_micLevel != -1) g_micLevel = -1;
+                if (!g_micLogFail) { g_micLogFail = true; Log(L"[麦克风] 实时电平采集启动失败，3 秒后重试"); }
+            }
+        }
+    }
+    if (g_micWave)
+    {
+        float norm = 0.0f;
+        bool got = MicWavePoll(norm);
+        if (got)
+        {
+            if (!g_micMuted)
+            {
+                if (norm > g_micSmooth) g_micSmooth += (norm - g_micSmooth) * 0.55f;
+                else g_micSmooth += (norm - g_micSmooth) * 0.18f;
+                if (g_micSmooth < 0.001f) g_micSmooth = 0.0f;
+            }
+            else g_micSmooth *= 0.5f;
+        }
+        int nv = g_micMuted ? 0 : (int)lround(g_micSmooth * 100.0f);
+        if (nv < 0) nv = 0;
+        if (nv > 100) nv = 100;
+        g_micLevel = nv;
+    }
+}
+
+static void MicBridgeOff(HWND hwnd, bool stopWave)
+{
+    InterlockedExchange(&g_bridgeMicOn, 0);
+    if (hwnd) KillTimer(hwnd, 5);
+    if (stopWave && !(hwnd && IsWindowVisible(hwnd) && !IsIconic(hwnd)))
+    {
+        MicWaveStop();
+        g_micLevel = 0;
+        g_micSmooth = 0.0f;
     }
 }
 
@@ -3673,6 +3764,24 @@ static void LoadRecentLog()
         if (p != std::wstring::npos) w = w.substr(p + 1);
     }
     SetWindowTextW(g_editLog, w.c_str());
+    // 同步预填新版界面的日志环形缓冲（只取最近 500 行）
+    {
+        EnterCriticalSection(&g_logLock);
+        g_logRing.clear();
+        size_t start = 0;
+        while (start <= w.size())
+        {
+            size_t nl = w.find(L'\n', start);
+            std::wstring ln = (nl == std::wstring::npos) ? w.substr(start) : w.substr(start, nl - start);
+            if (!ln.empty() && ln.back() == L'\r') ln.pop_back();
+            if (!ln.empty()) g_logRing.push_back(ln);
+            if (nl == std::wstring::npos) break;
+            start = nl + 1;
+        }
+        while (g_logRing.size() > 500) g_logRing.pop_front();
+        g_logSeq++;
+        LeaveCriticalSection(&g_logLock);
+    }
     // 滚到最后一行（否则打开时停在最早的一行）
     int len = GetWindowTextLengthW(g_editLog);
     SendMessageW(g_editLog, EM_SETSEL, (WPARAM)len, (LPARAM)len);
@@ -5860,6 +5969,827 @@ static void DoButton(int idx, HWND hwnd)
     }
 }
 
+// ============================================================
+//  本地命名管道 IPC：给独立的新版 WPF 界面用（仅本机，本地管道）
+//  协议：一行一个 UTF-8 JSON；所有请求都投递到 UI 线程执行，
+//  避免后台线程访问 g_pref / g_eps / 控件状态产生竞争。
+// ============================================================
+#define IPC_PIPE_NAME L"\\\\.\\pipe\\MCHOSE-AutoSwitch-UI-v1"
+
+struct IpcJob
+{
+    std::string req;
+    std::string resp;
+    HANDLE done;
+};
+static volatile LONG g_ipcStop = 0;
+static HANDLE g_ipcThread = NULL;
+static volatile LONG g_uiPipeBusy = 0;
+
+static std::string W2U8(const std::wstring& w)
+{
+    if (w.empty()) return std::string();
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), NULL, 0, NULL, NULL);
+    if (n <= 0) return std::string();
+    std::string out((size_t)n, 0);
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), &out[0], n, NULL, NULL);
+    return out;
+}
+
+static std::wstring U8ToW(const std::string& s)
+{
+    if (s.empty()) return std::wstring();
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), NULL, 0);
+    if (n <= 0) return std::wstring();
+    std::wstring out((size_t)n, 0);
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), &out[0], n);
+    return out;
+}
+
+static std::string JStr(const std::wstring& w)
+{
+    std::string u = W2U8(w);
+    std::string o = "\"";
+    for (size_t i = 0; i < u.size(); i++)
+    {
+        unsigned char c = (unsigned char)u[i];
+        if (c == '"') o += "\\\"";
+        else if (c == '\\') o += "\\\\";
+        else if (c == '\n') o += "\\n";
+        else if (c == '\r') o += "\\r";
+        else if (c == '\t') o += "\\t";
+        else if (c < 0x20)
+        {
+            char b[8];
+            sprintf(b, "\\u%04x", (unsigned)c);
+            o += b;
+        }
+        else o.push_back((char)c);
+    }
+    o += "\"";
+    return o;
+}
+
+static std::string JInt(int v)
+{
+    char b[32];
+    sprintf(b, "%d", v);
+    return std::string(b);
+}
+
+static std::string JBool(bool v) { return v ? "true" : "false"; }
+
+static void JAppendUtf8Cp(std::string& out, unsigned cp)
+{
+    if (cp <= 0x7F) out.push_back((char)cp);
+    else if (cp <= 0x7FF)
+    {
+        out.push_back((char)(0xC0 | (cp >> 6)));
+        out.push_back((char)(0x80 | (cp & 0x3F)));
+    }
+    else if (cp <= 0xFFFF)
+    {
+        out.push_back((char)(0xE0 | (cp >> 12)));
+        out.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back((char)(0x80 | (cp & 0x3F)));
+    }
+    else
+    {
+        out.push_back((char)(0xF0 | (cp >> 18)));
+        out.push_back((char)(0x80 | ((cp >> 12) & 0x3F)));
+        out.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back((char)(0x80 | (cp & 0x3F)));
+    }
+}
+
+static bool JParseHex4(const std::string& s, size_t pos, unsigned& out)
+{
+    if (pos + 4 > s.size()) return false;
+    unsigned v = 0;
+    for (int i = 0; i < 4; i++)
+    {
+        char c = s[pos + i];
+        v <<= 4;
+        if (c >= '0' && c <= '9') v |= (unsigned)(c - '0');
+        else if (c >= 'a' && c <= 'f') v |= (unsigned)(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') v |= (unsigned)(c - 'A' + 10);
+        else return false;
+    }
+    out = v;
+    return true;
+}
+
+// 解析从 i（指向起始双引号）开始的 JSON 字符串，输出 UTF-8 原始字节
+static bool JParseString(const std::string& s, size_t& i, std::string& out)
+{
+    out.clear();
+    if (i >= s.size() || s[i] != '"') return false;
+    i++;
+    while (i < s.size())
+    {
+        unsigned char c = (unsigned char)s[i++];
+        if (c == '"') return true;
+        if (c != '\\') { out.push_back((char)c); continue; }
+        if (i >= s.size()) return false;
+        char e = s[i++];
+        switch (e)
+        {
+        case '"': out.push_back('"'); break;
+        case '\\': out.push_back('\\'); break;
+        case '/': out.push_back('/'); break;
+        case 'b': out.push_back('\b'); break;
+        case 'f': out.push_back('\f'); break;
+        case 'n': out.push_back('\n'); break;
+        case 'r': out.push_back('\r'); break;
+        case 't': out.push_back('\t'); break;
+        case 'u':
+        {
+            unsigned u1 = 0;
+            if (!JParseHex4(s, i, u1)) return false;
+            i += 4;
+            if (u1 >= 0xD800 && u1 <= 0xDBFF && i + 6 <= s.size() && s[i] == '\\' && s[i + 1] == 'u')
+            {
+                unsigned u2 = 0;
+                if (JParseHex4(s, i + 2, u2) && u2 >= 0xDC00 && u2 <= 0xDFFF)
+                {
+                    i += 6;
+                    unsigned cp = 0x10000 + ((u1 - 0xD800) << 10) + (u2 - 0xDC00);
+                    JAppendUtf8Cp(out, cp);
+                    break;
+                }
+            }
+            JAppendUtf8Cp(out, u1);
+            break;
+        }
+        default: return false;
+        }
+    }
+    return false;
+}
+
+static bool JFindValue(const std::string& js, const char* key, size_t& pos)
+{
+    std::string pat = std::string("\"") + key + "\"";
+    size_t p = 0;
+    while (true)
+    {
+        size_t f = js.find(pat, p);
+        if (f == std::string::npos) return false;
+        size_t k = f + pat.size();
+        while (k < js.size() && (js[k] == ' ' || js[k] == '\t' || js[k] == '\r' || js[k] == '\n')) k++;
+        if (k < js.size() && js[k] == ':')
+        {
+            k++;
+            while (k < js.size() && (js[k] == ' ' || js[k] == '\t' || js[k] == '\r' || js[k] == '\n')) k++;
+            pos = k;
+            return true;
+        }
+        p = f + 1;
+    }
+}
+
+static bool JHas(const std::string& js, const char* key)
+{
+    size_t pos = 0;
+    return JFindValue(js, key, pos);
+}
+
+static bool JGetStrBytes(const std::string& js, const char* key, std::string& out)
+{
+    size_t pos = 0;
+    if (!JFindValue(js, key, pos)) return false;
+    size_t i = pos;
+    return JParseString(js, i, out);
+}
+
+static std::wstring JGetStr(const std::string& js, const char* key, const std::wstring& def)
+{
+    std::string b;
+    if (!JGetStrBytes(js, key, b)) return def;
+    return U8ToW(b);
+}
+
+static int JGetInt(const std::string& js, const char* key, int def)
+{
+    size_t pos = 0;
+    if (!JFindValue(js, key, pos)) return def;
+    bool neg = false;
+    if (pos < js.size() && js[pos] == '-') { neg = true; pos++; }
+    int v = 0;
+    bool any = false;
+    while (pos < js.size() && js[pos] >= '0' && js[pos] <= '9')
+    {
+        v = v * 10 + (js[pos] - '0');
+        any = true;
+        pos++;
+    }
+    if (!any) return def;
+    return neg ? -v : v;
+}
+
+static bool JGetBool(const std::string& js, const char* key, bool def)
+{
+    size_t pos = 0;
+    if (!JFindValue(js, key, pos)) return def;
+    if (js.compare(pos, 4, "true") == 0) return true;
+    if (js.compare(pos, 5, "false") == 0) return false;
+    if (pos < js.size() && js[pos] == '1') return true;
+    if (pos < js.size() && js[pos] == '0') return false;
+    return def;
+}
+
+static void SyncLegacyUiFromPrefs()
+{
+    g_uiAutoStart = GetAutoStart();
+    g_uiPause = g_pref.Pause;
+    g_uiTrayBattery = g_pref.ShowBatteryTray;
+    g_uiLowBattery = g_pref.LowBatteryNotify;
+    g_uiMicAuto = g_pref.MicAutoSwitch;
+    g_uiAutoUpdate = g_pref.AutoUpdateCheck;
+    g_uiPhoneAuto = g_pref.PhoneAudioAuto;
+    g_uiPhoneOffline = g_pref.PhoneAudioDisconnectOffline;
+    g_uiPhoneReconnect = g_pref.PhoneAudioReconnectOnce;
+    if (g_stepPoll) Step_SetValue(g_stepPoll, g_pref.PollMs);
+    if (g_stepBattery) Step_SetValue(g_stepBattery, g_pref.BatteryPollMin);
+    if (g_cmbOffline)
+    {
+        int sel = -1;
+        for (size_t i = 0; i < g_eps.size(); i++)
+            if (g_eps[i].Id == g_pref.OfflineId) { sel = (int)i; break; }
+        if (sel >= 0) SendMessageW(g_cmbOffline, CB_SETCURSEL, (WPARAM)sel, 0);
+    }
+    if (g_cmbOnline)
+    {
+        int selOn = 0;
+        if (!g_pref.OnlineId.empty())
+            for (size_t i = 0; i < g_eps.size(); i++)
+                if (g_eps[i].Id == g_pref.OnlineId) { selOn = (int)i + 1; break; }
+        SendMessageW(g_cmbOnline, CB_SETCURSEL, (WPARAM)selOn, 0);
+    }
+    HWND chks[] = { g_chkAutoStart, g_chkPause, g_chkTrayBattery, g_chkLowBattery, g_chkMicAuto, g_chkAutoUpdate, g_chkPhoneAuto, g_chkPhoneOffline, g_chkPhoneReconnect };
+    for (size_t i = 0; i < sizeof(chks) / sizeof(chks[0]); i++)
+        if (chks[i]) InvalidateRect(chks[i], NULL, TRUE);
+    if (g_stepPoll) InvalidateRect(g_stepPoll, NULL, TRUE);
+    if (g_stepBattery) InvalidateRect(g_stepBattery, NULL, TRUE);
+}
+
+static void IpcLogRingText(std::wstring& out, LONG* seqOut)
+{
+    EnterCriticalSection(&g_logLock);
+    if (seqOut) *seqOut = g_logSeq;
+    out.clear();
+    for (size_t i = 0; i < g_logRing.size(); i++)
+    {
+        if (i) out += L"\n";
+        out += g_logRing[i];
+    }
+    LeaveCriticalSection(&g_logLock);
+}
+
+static void IpcBatteryUpdatedText(std::wstring& out)
+{
+    LONG sec = InterlockedCompareExchange(&g_batteryUpdatedClock, 0, 0);
+    if (sec <= 0) { out.clear(); return; }
+    out = Fmt(L"%02d:%02d:%02d", (int)(sec / 3600), (int)((sec / 60) % 60), (int)(sec % 60));
+}
+
+static std::string IpcMicObj()
+{
+    std::string j = "{";
+    j += "\"targetOk\":" + JBool(g_micTargetOk) + ",";
+    j += "\"muted\":" + JBool(g_micMuted) + ",";
+    j += "\"vol\":" + JInt(g_micVol) + ",";
+    j += "\"level\":" + JInt(g_micLevel) + ",";
+    j += "\"name\":" + JStr(g_micName) + ",";
+    j += "\"id\":" + JStr(g_micId);
+    j += "}";
+    return j;
+}
+
+static std::string IpcStateObj()
+{
+    std::string j = "{";
+    j += "\"version\":" + JStr(APP_VERSION) + ",";
+    j += "\"online\":" + JInt(InterlockedCompareExchange(&g_online, 0, 0)) + ",";
+    j += "\"receiver\":" + JInt(InterlockedCompareExchange(&g_receiver, 0, 0)) + ",";
+    j += "\"paused\":" + JBool(InterlockedCompareExchange(&g_pause, 0, 0) != 0) + ",";
+    j += "\"conflict\":" + JBool(InterlockedCompareExchange(&g_conflict, 0, 0) != 0) + ",";
+    j += "\"uiConnected\":" + JBool(InterlockedCompareExchange(&g_uiPipeConnected, 0, 0) != 0) + ",";
+    j += "\"defaultName\":" + JStr(g_curDefaultName) + ",";
+    j += "\"targetName\":" + JStr(g_targetText) + ",";
+
+    // 电量
+    LONG bpct = InterlockedCompareExchange(&g_batteryPct, 0, 0);
+    LONG bstat = InterlockedCompareExchange(&g_batteryStatus, 0, 0);
+    LONG berr = InterlockedCompareExchange(&g_batteryErr, 0, 0);
+    bool bq = InterlockedCompareExchange(&g_batteryQuerying, 0, 0) != 0;
+    std::wstring btime;
+    IpcBatteryUpdatedText(btime);
+    j += "\"battery\":{";
+    j += "\"pct\":" + JInt((int)bpct) + ",";
+    j += "\"status\":" + JInt((int)bstat) + ",";
+    j += "\"statusName\":" + JStr(BatteryStatusName((int)bstat)) + ",";
+    j += "\"error\":" + JInt((int)berr) + ",";
+    j += "\"querying\":" + JBool(bq) + ",";
+    j += "\"updated\":" + JStr(btime);
+    j += "},";
+
+    // 手机音频
+    int pst = PH_OFF;
+    std::wstring pdetail, pdev;
+    PhoneGetUiState(&pst, &pdetail, &pdev);
+    j += "\"phone\":{";
+    j += "\"state\":" + JInt(pst) + ",";
+    j += "\"connected\":" + JBool(pst == PH_CONNECTED || pst == PH_CONNECTING) + ",";
+    j += "\"connecting\":" + JBool(pst == PH_CONNECTING) + ",";
+    j += "\"detail\":" + JStr(pdetail) + ",";
+    j += "\"deviceName\":" + JStr(pdev) + ",";
+    j += "\"supported\":" + JBool(PhoneSupported()) + ",";
+    j += "\"supportChecked\":" + JBool(PhoneSupportChecked()) + ",";
+    j += "\"enumerating\":" + JBool(InterlockedCompareExchange(&g_phoneUiBusy, 0, 0) != 0);
+    j += "},";
+
+    // 当前设置
+    j += "\"settings\":{";
+    j += "\"offlineId\":" + JStr(g_pref.OfflineId) + ",";
+    j += "\"offlineName\":" + JStr(g_pref.OfflineName) + ",";
+    j += "\"onlineId\":" + JStr(g_pref.OnlineId) + ",";
+    j += "\"pollMs\":" + JInt(g_pref.PollMs) + ",";
+    j += "\"batteryPollMin\":" + JInt(g_pref.BatteryPollMin) + ",";
+    j += "\"pause\":" + JBool(g_pref.Pause) + ",";
+    j += "\"autoStart\":" + JBool(GetAutoStart()) + ",";
+    j += "\"showBatteryTray\":" + JBool(g_pref.ShowBatteryTray) + ",";
+    j += "\"lowBatteryNotify\":" + JBool(g_pref.LowBatteryNotify) + ",";
+    j += "\"micAutoSwitch\":" + JBool(g_pref.MicAutoSwitch) + ",";
+    j += "\"autoUpdateCheck\":" + JBool(g_pref.AutoUpdateCheck) + ",";
+    j += "\"phoneAudioAuto\":" + JBool(g_pref.PhoneAudioAuto) + ",";
+    j += "\"phoneAudioDisconnectOffline\":" + JBool(g_pref.PhoneAudioDisconnectOffline) + ",";
+    j += "\"phoneAudioReconnectOnce\":" + JBool(g_pref.PhoneAudioReconnectOnce) + ",";
+    j += "\"phoneAudioDeviceId\":" + JStr(g_pref.PhoneAudioDeviceId) + ",";
+    j += "\"phoneAudioDeviceName\":" + JStr(g_pref.PhoneAudioDeviceName);
+    j += "},";
+
+    // 播放端点列表
+    j += "\"endpoints\":[";
+    for (size_t i = 0; i < g_eps.size(); i++)
+    {
+        if (i) j += ",";
+        j += "{\"id\":" + JStr(g_eps[i].Id) + ",\"name\":" + JStr(g_eps[i].Name) + ",\"active\":" + JBool(g_eps[i].Active) + "}";
+    }
+    j += "],";
+
+    // 已枚举到的手机列表（含占位前先放上次选中设备）
+    j += "\"phoneDevices\":[";
+    bool firstPd = true;
+    for (size_t i = 0; i < g_phoneUiDevs.size(); i++)
+    {
+        if (g_phoneUiDevs[i].Id.empty()) continue;
+        if (!firstPd) j += ",";
+        firstPd = false;
+        j += "{\"id\":" + JStr(g_phoneUiDevs[i].Id) + ",\"name\":" + JStr(g_phoneUiDevs[i].Name) + "}";
+    }
+    j += "],";
+
+    // 耳机麦克风
+    j += "\"mic\":" + IpcMicObj() + ",";
+
+    LONG logSeq = 0;
+    EnterCriticalSection(&g_logLock);
+    logSeq = g_logSeq;
+    LeaveCriticalSection(&g_logLock);
+    j += "\"logSeq\":" + JInt((int)logSeq);
+    j += "}";
+    return j;
+}
+
+static std::string IpcRespOk(int id, const std::string& fields = "")
+{
+    std::string r = "{\"ok\":true,\"id\":" + JInt(id);
+    if (!fields.empty()) r += "," + fields;
+    r += "}";
+    return r;
+}
+
+static std::string IpcRespErr(int id, const std::wstring& msg)
+{
+    return "{\"ok\":false,\"id\":" + JInt(id) + ",\"error\":" + JStr(msg) + "}";
+}
+
+static void IpcHandleJob(IpcJob* job)
+{
+    if (!job) return;
+    const std::string& req = job->req;
+    int id = JGetInt(req, "id", 0);
+    std::wstring cmd = JGetStr(req, "cmd", L"");
+    HWND hwnd = g_hWnd;
+
+    if (cmd == L"state")
+    {
+        job->resp = IpcRespOk(id, "\"state\":" + IpcStateObj());
+        return;
+    }
+    if (cmd == L"mic_state")
+    {
+        job->resp = IpcRespOk(id, "\"mic\":" + IpcMicObj());
+        return;
+    }
+    if (cmd == L"get_log")
+    {
+        std::wstring log;
+        LONG seq = 0;
+        IpcLogRingText(log, &seq);
+        job->resp = IpcRespOk(id, "\"logSeq\":" + JInt((int)seq) + ",\"log\":" + JStr(log));
+        return;
+    }
+    if (cmd == L"mic_monitor")
+    {
+        bool on = JGetBool(req, "on", false);
+        if (on)
+        {
+            if (g_classicUiMode || (hwnd && IsWindowVisible(hwnd) && !IsIconic(hwnd)))
+            {
+                job->resp = IpcRespErr(id, L"旧界面正在显示，暂不启用新版电平采集");
+                return;
+            }
+            InterlockedExchange(&g_bridgeMicOn, 1);
+            if (hwnd) SetTimer(hwnd, 5, 50, NULL);
+        }
+        else
+        {
+            MicBridgeOff(hwnd, true);
+        }
+        job->resp = IpcRespOk(id, "\"micOn\":" + JBool(on));
+        return;
+    }
+    if (cmd == L"save")
+    {
+        if (JHas(req, "offlineId"))
+        {
+            std::wstring oid = JGetStr(req, "offlineId", L"");
+            for (size_t i = 0; i < g_eps.size(); i++)
+                if (g_eps[i].Id == oid) { g_pref.OfflineId = g_eps[i].Id; g_pref.OfflineName = g_eps[i].Name; break; }
+        }
+        if (JHas(req, "onlineId"))
+        {
+            std::wstring nid = JGetStr(req, "onlineId", L"");
+            if (nid.empty() || nid == g_pref.OnlineId) g_pref.OnlineId = nid;
+            else
+            {
+                for (size_t i = 0; i < g_eps.size(); i++)
+                    if (g_eps[i].Id == nid) { g_pref.OnlineId = nid; break; }
+            }
+        }
+        if (JHas(req, "pollMs"))
+        {
+            int v = JGetInt(req, "pollMs", g_pref.PollMs);
+            if (v < 60) v = 60;
+            if (v > 3000) v = 3000;
+            g_pref.PollMs = v;
+        }
+        if (JHas(req, "batteryPollMin"))
+        {
+            int v = JGetInt(req, "batteryPollMin", g_pref.BatteryPollMin);
+            if (v < 0) v = 0;
+            if (v > 1440) v = 1440;
+            g_pref.BatteryPollMin = v;
+        }
+        if (JHas(req, "showBatteryTray")) g_pref.ShowBatteryTray = JGetBool(req, "showBatteryTray", g_pref.ShowBatteryTray);
+        if (JHas(req, "lowBatteryNotify"))
+        {
+            g_pref.LowBatteryNotify = JGetBool(req, "lowBatteryNotify", g_pref.LowBatteryNotify);
+            if (g_pref.LowBatteryNotify) g_lowNotified = 0;
+        }
+        if (JHas(req, "micAutoSwitch")) g_pref.MicAutoSwitch = JGetBool(req, "micAutoSwitch", g_pref.MicAutoSwitch);
+        if (JHas(req, "autoUpdateCheck")) g_pref.AutoUpdateCheck = JGetBool(req, "autoUpdateCheck", g_pref.AutoUpdateCheck);
+        if (JHas(req, "phoneAudioAuto")) g_pref.PhoneAudioAuto = JGetBool(req, "phoneAudioAuto", g_pref.PhoneAudioAuto);
+        if (JHas(req, "phoneAudioDisconnectOffline")) g_pref.PhoneAudioDisconnectOffline = JGetBool(req, "phoneAudioDisconnectOffline", g_pref.PhoneAudioDisconnectOffline);
+        if (JHas(req, "phoneAudioReconnectOnce")) g_pref.PhoneAudioReconnectOnce = JGetBool(req, "phoneAudioReconnectOnce", g_pref.PhoneAudioReconnectOnce);
+        if (JHas(req, "phoneAudioDeviceId"))
+        {
+            std::wstring did = JGetStr(req, "phoneAudioDeviceId", L"");
+            std::wstring dnm = JGetStr(req, "phoneAudioDeviceName", g_pref.PhoneAudioDeviceName);
+            if (!did.empty())
+            {
+                g_pref.PhoneAudioDeviceId = did;
+                g_pref.PhoneAudioDeviceName = dnm;
+            }
+        }
+        if (JHas(req, "autoStart"))
+        {
+            bool want = JGetBool(req, "autoStart", GetAutoStart());
+            if (want != GetAutoStart()) SetAutoStart(want);
+        }
+        PrefsSave();
+        PhoneSyncConfig();
+        InterlockedExchange(&g_onlineRecheck, 1);
+        SyncLegacyUiFromPrefs();
+        Log(Fmt(L"已从新版界面保存：兜底→%s，间隔 %d ms，电量间隔 %d 分钟，麦克风联动=%s",
+            g_pref.OfflineName.c_str(), g_pref.PollMs, g_pref.BatteryPollMin, g_pref.MicAutoSwitch ? L"开" : L"关"));
+        TrayUpdateTip();
+        UpdateLabels(hwnd);
+        job->resp = IpcRespOk(id);
+        return;
+    }
+    if (cmd == L"set_pause")
+    {
+        bool on = JGetBool(req, "pause", !g_pref.Pause);
+        g_pref.Pause = on;
+        InterlockedExchange(&g_pause, on ? 1 : 0);
+        PrefsSave();
+        PhoneSyncConfig();
+        SyncLegacyUiFromPrefs();
+        Log(Fmt(L"暂停监控 = %s", on ? L"是" : L"否"));
+        TrayUpdateTip();
+        UpdateLabels(hwnd);
+        job->resp = IpcRespOk(id, "\"paused\":" + JBool(on));
+        return;
+    }
+    if (cmd == L"test_switch")
+    {
+        std::wstring oid = JGetStr(req, "offlineId", g_pref.OfflineId);
+        std::wstring name;
+        for (size_t i = 0; i < g_eps.size(); i++)
+            if (g_eps[i].Id == oid) { name = g_eps[i].Name; break; }
+        if (oid.empty() || name.empty())
+        {
+            job->resp = IpcRespErr(id, L"请先选择目标扬声器");
+            return;
+        }
+        SwitchTo(oid, L"手动测试");
+        UpdateLabels(hwnd);
+        job->resp = IpcRespOk(id, "\"target\":" + JStr(name));
+        return;
+    }
+    if (cmd == L"battery_now")
+    {
+        InterlockedExchange(&g_batteryReq, 1);
+        TrayUpdateTip();
+        job->resp = IpcRespOk(id);
+        return;
+    }
+    if (cmd == L"phone_refresh")
+    {
+        PhoneRequestEnumX(hwnd, true);
+        UpdateLabels(hwnd);
+        job->resp = IpcRespOk(id);
+        return;
+    }
+    if (cmd == L"phone_toggle")
+    {
+        int pst = PH_OFF;
+        PhoneGetUiState(&pst, NULL, NULL);
+        bool disc = (pst == PH_CONNECTED || pst == PH_CONNECTING);
+        if (disc) PhoneRequestDisconnect(); else PhoneRequestConnect();
+        UpdateLabels(hwnd);
+        TrayUpdateTip();
+        job->resp = IpcRespOk(id, std::string("\"action\":") + (disc ? "\"disconnect\"" : "\"connect\""));
+        return;
+    }
+    if (cmd == L"phone_connect")
+    {
+        PhoneRequestConnect();
+        UpdateLabels(hwnd);
+        TrayUpdateTip();
+        job->resp = IpcRespOk(id);
+        return;
+    }
+    if (cmd == L"phone_disconnect")
+    {
+        PhoneRequestDisconnect();
+        UpdateLabels(hwnd);
+        TrayUpdateTip();
+        job->resp = IpcRespOk(id);
+        return;
+    }
+    if (cmd == L"select_phone")
+    {
+        std::wstring did = JGetStr(req, "deviceId", L"");
+        std::wstring dnm = JGetStr(req, "deviceName", g_pref.PhoneAudioDeviceName);
+        if (did.empty())
+        {
+            job->resp = IpcRespErr(id, L"无效的手机设备");
+            return;
+        }
+        if (did != g_pref.PhoneAudioDeviceId || dnm != g_pref.PhoneAudioDeviceName)
+        {
+            g_pref.PhoneAudioDeviceId = did;
+            g_pref.PhoneAudioDeviceName = dnm;
+            PrefsSave();
+            Log(L"手机音频设备 = " + dnm);
+            PhoneSyncConfig();
+            UpdateLabels(hwnd);
+            TrayUpdateTip();
+        }
+        job->resp = IpcRespOk(id);
+        return;
+    }
+    if (cmd == L"mic_set_volume")
+    {
+        if (!g_micTargetOk)
+        {
+            job->resp = IpcRespErr(id, L"当前默认录音设备不是 2.4G 耳机麦克风");
+            return;
+        }
+        int v = JGetInt(req, "value", g_micVol);
+        if (v < 0) v = 0;
+        if (v > 100) v = 100;
+        g_micVol = v;
+        if (!g_micId.empty()) AudioSetMicVolume(g_micId, g_micVol / 100.0f);
+        job->resp = IpcRespOk(id, "\"vol\":" + JInt(g_micVol));
+        return;
+    }
+    if (cmd == L"mic_set_mute")
+    {
+        if (!g_micTargetOk || g_micId.empty())
+        {
+            job->resp = IpcRespErr(id, L"当前默认录音设备不是 2.4G 耳机麦克风");
+            return;
+        }
+        bool target = JGetBool(req, "muted", !g_micMuted);
+        if (AudioSetMicMute(g_micId, target))
+        {
+            g_micMuted = target;
+            Log(target ? L"[麦克风] 已手动静音（2.4G 耳机麦克风）" : L"[麦克风] 已手动取消静音（2.4G 耳机麦克风）");
+        }
+        job->resp = IpcRespOk(id, "\"muted\":" + JBool(g_micMuted));
+        return;
+    }
+    if (cmd == L"export_diag")
+    {
+        std::wstring p = ExportDiagnostics(hwnd);
+        if (p.empty())
+        {
+            job->resp = IpcRespErr(id, L"导出诊断包失败");
+            return;
+        }
+        bool isZip = (p.size() > 4 && _wcsicmp(p.c_str() + p.size() - 4, L".zip") == 0);
+        job->resp = IpcRespOk(id, "\"path\":" + JStr(p) + ",\"isZip\":" + JBool(isZip));
+        return;
+    }
+    if (cmd == L"copy_log")
+    {
+        std::wstring text;
+        IpcLogRingText(text, NULL);
+        bool ok = false;
+        if (OpenClipboard(hwnd))
+        {
+            EmptyClipboard();
+            size_t bytes = (text.size() + 1) * sizeof(wchar_t);
+            HGLOBAL hg = GlobalAlloc(GMEM_MOVEABLE, bytes);
+            if (hg)
+            {
+                wchar_t* dst = (wchar_t*)GlobalLock(hg);
+                if (dst) { memcpy(dst, text.c_str(), bytes); GlobalUnlock(hg); }
+                SetClipboardData(CF_UNICODETEXT, hg);
+                ok = true;
+            }
+            CloseClipboard();
+        }
+        if (ok) Log(L"日志已复制到剪贴板");
+        if (!ok) { job->resp = IpcRespErr(id, L"复制日志失败"); return; }
+        job->resp = IpcRespOk(id);
+        return;
+    }
+    if (cmd == L"open_data_dir")
+    {
+        ShellExecuteW(hwnd, L"open", g_pref.Dir.c_str(), NULL, NULL, SW_SHOWNORMAL);
+        job->resp = IpcRespOk(id);
+        return;
+    }
+    if (cmd == L"check_update")
+    {
+        StartUpdateCheck(false);
+        job->resp = IpcRespOk(id);
+        return;
+    }
+    if (cmd == L"refresh_devices")
+    {
+        RefreshEndpointList(hwnd, true);
+        UpdateLabels(hwnd);
+        job->resp = IpcRespOk(id);
+        return;
+    }
+    if (cmd == L"open_classic")
+    {
+        ShowMainWindow(hwnd);
+        job->resp = IpcRespOk(id);
+        return;
+    }
+    if (cmd == L"quit_app")
+    {
+        PostMessageW(hwnd, WM_COMMAND, 1004, 0);
+        job->resp = IpcRespOk(id);
+        return;
+    }
+    job->resp = IpcRespErr(id, L"未知命令");
+}
+
+static void IpcRunOnUiThread(IpcJob* job)
+{
+    if (!g_hWnd || !PostMessageW(g_hWnd, WM_APP_IPC, 0, (LPARAM)job))
+    {
+        job->resp = "{\"ok\":false,\"id\":0,\"error\":\"engine window unavailable\"}";
+        if (job->done) SetEvent(job->done);
+        return;
+    }
+    WaitForSingleObject(job->done, INFINITE);
+}
+
+static DWORD WINAPI IpcConnThread(LPVOID)
+{
+    while (InterlockedCompareExchange(&g_ipcStop, 0, 0) == 0)
+    {
+        HANDLE h = CreateNamedPipeW(IPC_PIPE_NAME,
+            PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+            PIPE_UNLIMITED_INSTANCES, 65536, 65536, 0, NULL);
+        if (h == INVALID_HANDLE_VALUE) { Sleep(500); continue; }
+        BOOL ok = ConnectNamedPipe(h, NULL);
+        if (!ok && GetLastError() == ERROR_PIPE_CONNECTED) ok = TRUE;
+        if (!ok) { CloseHandle(h); continue; }
+
+        InterlockedExchange(&g_uiPipeConnected, 1);
+        std::string buf;
+        char tmp[8192];
+        while (InterlockedCompareExchange(&g_ipcStop, 0, 0) == 0)
+        {
+            DWORD got = 0;
+            BOOL r = ReadFile(h, tmp, sizeof(tmp), &got, NULL);
+            if (!r || got == 0)
+            {
+                if (!r && GetLastError() == ERROR_MORE_DATA) { buf.append(tmp, got); continue; }
+                break;
+            }
+            buf.append(tmp, got);
+            if (buf.size() > 1024 * 1024) buf.clear();
+            size_t nl;
+            while ((nl = buf.find('\n')) != std::string::npos)
+            {
+                std::string line = buf.substr(0, nl);
+                buf.erase(0, nl + 1);
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                if (line.empty()) continue;
+                IpcJob* job = new IpcJob();
+                job->req = line;
+                job->done = CreateEventW(NULL, TRUE, FALSE, NULL);
+                IpcRunOnUiThread(job);
+                std::string resp = job->resp;
+                if (job->done) CloseHandle(job->done);
+                delete job;
+                resp.push_back('\n');
+                size_t off = 0;
+                bool werr = false;
+                while (off < resp.size())
+                {
+                    DWORD wr = 0;
+                    if (!WriteFile(h, resp.data() + off, (DWORD)(resp.size() - off), &wr, NULL) || wr == 0) { werr = true; break; }
+                    off += wr;
+                }
+                if (werr) break;
+            }
+        }
+        InterlockedExchange(&g_uiPipeConnected, 0);
+        if (g_hWnd) PostMessageW(g_hWnd, WM_APP_IPC, 1, 0);
+        DisconnectNamedPipe(h);
+        CloseHandle(h);
+    }
+    return 0;
+}
+
+static void IpcStart()
+{
+    InterlockedExchange(&g_ipcStop, 0);
+    if (!g_ipcThread) g_ipcThread = CreateThread(NULL, 0, IpcConnThread, NULL, 0, NULL);
+}
+
+static void IpcStop()
+{
+    InterlockedExchange(&g_ipcStop, 1);
+    // 不强制 join：进程即将退出，管道线程会随进程回收
+}
+
+// 打开主界面：默认唤起独立 WPF 新版；没有新版 exe 或带 --classic-ui 时回退旧自绘界面
+static void OpenMainUI(HWND hwnd)
+{
+    if (g_classicUiMode)
+    {
+        ShowMainWindow(hwnd);
+        return;
+    }
+    wchar_t exe[MAX_PATH];
+    DWORD n = GetModuleFileNameW(NULL, exe, MAX_PATH);
+    std::wstring path(exe, n);
+    size_t slash = path.find_last_of(L"\\/");
+    std::wstring dir = (slash == std::wstring::npos) ? L"." : path.substr(0, slash);
+    std::wstring ui = dir + L"\\MCHOSE-AutoSwitch-UI.exe";
+    if (GetFileAttributesW(ui.c_str()) != INVALID_FILE_ATTRIBUTES)
+    {
+        HINSTANCE r = ShellExecuteW(hwnd, L"open", ui.c_str(), NULL, dir.c_str(), SW_SHOWNORMAL);
+        if ((INT_PTR)r > 32) return;
+        Log(L"启动新版界面失败，已回退旧界面");
+    }
+    ShowMainWindow(hwnd);
+}
+
 static void CreateChildControls(HWND hwnd)
 {
     g_cmbOffline = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
@@ -6194,7 +7124,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         int code = HIWORD(wp);
 
         // 托盘菜单
-        if (id == 1001) { ShowMainWindow(hwnd); return 0; }
+        if (id == 1001) { OpenMainUI(hwnd); return 0; }
         if (id == 1002)
         {
             g_pref.Pause = !g_pref.Pause;
@@ -6384,6 +7314,24 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     }
 
+    case WM_APP_IPC:
+    {
+        if (wp == 1)
+        {
+            // 新界面断开连接：停止为它采集的麦克风电平
+            InterlockedExchange(&g_uiPipeConnected, 0);
+            MicBridgeOff(hwnd, true);
+            return 0;
+        }
+        IpcJob* job = (IpcJob*)lp;
+        if (job)
+        {
+            IpcHandleJob(job);
+            if (job->done) SetEvent(job->done);
+        }
+        return 0;
+    }
+
     case WM_APP_LOG:
     {
         std::wstring* p = (std::wstring*)wp;
@@ -6498,7 +7446,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
     case WM_TRAYICON:
     {
-        if (lp == WM_LBUTTONDBLCLK) ShowMainWindow(hwnd);
+        if (lp == WM_LBUTTONDBLCLK) OpenMainUI(hwnd);
         else if (lp == WM_RBUTTONUP) ShowTrayMenu(hwnd);
         return 0;
     }
@@ -6512,7 +7460,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             if (GetFileAttributesW(flag.c_str()) != INVALID_FILE_ATTRIBUTES)
             {
                 DeleteFileW(flag.c_str());
-                ShowMainWindow(hwnd);
+                OpenMainUI(hwnd);
             }
             static int tick = 0;
             if (++tick % 4 == 0)
@@ -6537,6 +7485,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (wp == 3)
         {
             MicTimerTick(hwnd);
+        }
+        if (wp == 5)
+        {
+            MicBridgeTick(hwnd);
         }
         if (wp == 4)
         {
@@ -6619,6 +7571,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_SHOWWINDOW:
         if (wp)
         {
+            // 旧界面显示时由旧 timer3 接管电平，关闭给新版界面用的桥接 timer5
+            if (InterlockedExchange(&g_bridgeMicOn, 0) != 0)
+            {
+                KillTimer(hwnd, 5);
+                MicWaveStop();
+            }
             MicRefreshState(true);
             SetTimer(hwnd, 3, 50, NULL);
             MicRepaintCard(hwnd);
@@ -6666,6 +7624,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         KillTimer(hwnd, 1);
         KillTimer(hwnd, 3);
         KillTimer(hwnd, 4);
+        KillTimer(hwnd, 5);
+        IpcStop();
         MicWaveStop();
         Shell_NotifyIconW(NIM_DELETE, &g_nid);
         PostQuitMessage(0);
@@ -6684,6 +7644,7 @@ static void DoTrayExit()
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int)
 {
     g_hInst = hInst;
+    if (wcsstr(lpCmdLine, L"--classic-ui") != NULL) g_classicUiMode = true;
 
     InitializeCriticalSection(&g_logLock);
     InitializeCriticalSection(&g_cfgLock);
@@ -6888,6 +7849,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int)
     if (!g_hWnd) return 1;
 
     g_curDefaultName = NameOf(AudioGetDefaultId());
+    IpcStart();
 
     // 引擎
     InterlockedExchange(&g_online, ST_UNKNOWN);

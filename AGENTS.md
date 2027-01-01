@@ -7,7 +7,7 @@
 
 ## 0. 一句话说明这个项目
 
-一个 Windows 托盘小工具：**2.4G 无线耳机断电（关机 / 没电 / 走远）时，自动把系统默认播放设备切回原扬声器；耳机重新开机后，自动切回耳机。v1.2.0 起还会记住连接前的默认扬声器/麦克风，并在连上时自动切到 2.4G 耳机麦克风（静音则解除一次）、断开或退出时恢复。v1.3.0 起加入耳机麦克风实时电平/音量/静音卡片、一键导出脱敏诊断包、带 SHA-256 校验与失败回滚的应用内自动更新。v1.4.0 起手机蓝牙音频可「首次连接后自动断开重连一次（修复首次无声）」，自动连接连续失败 3 次后会等待并检测手机蓝牙连接再自动重连。v1.5.0 起新增独立的新版界面 `MCHOSE-AutoSwitch-UI.exe`（C# WPF，深色/浅色/跟随系统，960×680 横向两栏），与常驻 C++ 引擎通过本地命名管道通信；引擎默认拉起新界面，旧自绘界面保留为 `--classic-ui` 回退，托盘仍由引擎管理。**
+一个 Windows 托盘小工具：**2.4G 无线耳机断电（关机 / 没电 / 走远）时，自动把系统默认播放设备切回原扬声器；耳机重新开机后，自动切回耳机。v1.2.0 起还会记住连接前的默认扬声器/麦克风，并在连上时自动切到 2.4G 耳机麦克风（静音则解除一次）、断开或退出时恢复。v1.3.0 起加入耳机麦克风实时电平/音量/静音卡片、一键导出脱敏诊断包、带 SHA-256 校验与失败回滚的应用内自动更新。v1.4.0 起手机蓝牙音频可「首次连接后自动断开重连一次（修复首次无声）」，自动连接连续失败 3 次后会等待并检测手机蓝牙连接再自动重连。v1.5.0 起新增独立的新版界面 `MCHOSE-AutoSwitch-UI.exe`（C# WPF，深色/浅色/跟随系统，960×680 横向两栏），与常驻 C++ 引擎通过本地命名管道通信；引擎默认拉起新界面，旧自绘界面保留为 `--classic-ui` 回退，托盘仍由引擎管理。v1.5.1 起新版界面顶部加版本号徽标与关键状态语义配色，旧版备用自绘界面也支持深色/浅色主题（`settings.ini` 的 `UiDark` 键）并显示版本号。**
 
 它由这几部分能力组成：
 
@@ -99,7 +99,12 @@ Windows 上能观察到的所有「耳机状态」信号，对 2.4G 接收器**�
 - **WPF 运行时 XAML 的坑**：`MainWindow.xaml` 作为嵌入资源加载（`XamlReader.Load`），**不支持事件属性**（`Click=` 等会加载失败），所有事件在 `MainWindow.cs` 的 `WireEvents()` 里挂。`Style`/`Setter` 的 `Template` 不能直接当内容属性写，必须包 `<Setter.Value>...</Setter.Value>`。`ComboBox` 默认模板的 `SelectionBoxItem` 在运行时 XAML 下不可靠地显示 `DisplayMemberPath`，所以界面里 ComboBox 一律只放显示字符串列表（`_offlineItems/_onlineItems/_phoneItems` 与 `ComboBox.ItemsSource` 平行维护，用 `SelectedIndex` 映射 ID，`SelectedComboId/SelectComboById` 是带列表参数的重载）。主题通过替换 `Window.Resources` 里的 `SolidColorBrush`（`DynamicResource` 引用）即时切换，DWM 标题栏暗色用属性 20/19/35/36。`MainWindow.xaml` 是 LF 行尾，编辑时注意别破坏 XAML。
 - **界面状态同步**：`state` 500ms 轮询；`_dirty` / `_saving` 时 `ApplySettingsToControls` 不覆盖用户正在改的控件；端点/手机下拉只在签名变化且没有展开重建，避免打断操作；复选框应挂 `Checked`/`Unchecked`（不是只用 `Click`，否则 UIA/程序化 Toggle 不触发脏标记），回调里 `_syncing` 守卫生效；`DoSave` 发 `save` 扁平字段并等响应后清脏标记。`ui.ini` 存 `%APPDATA%\MCHOSE-AutoSwitch-Cpp\ui.ini`（`Theme=system|light|dark`、`LogOpen`、`Width/Height/Left/Top`），默认 960×680，最小 860×600；不要把它和 `settings.ini` 混用。
 - **自动更新（v1.5.0 双文件）**：`ParseReleaseJson` 同时解析 `MCHOSE-AutoSwitch-Cpp.exe` 和 `MCHOSE-AutoSwitch-UI.exe` 及各自 `.sha256`；`StartUpdateDownload` 记录 `g_uiPipeConnected` 作为 `restartUi`；下载线程先把两个 exe 都下载并分别 SHA-256 校验通过再写临时目录，任一失败中止整个更新。PowerShell 助手 `StartUpdateHelperAndExit(tempDir,newFile,newFileUi,restartUi)` 等引擎 PID 退出→若带 UI 更新则按进程名结束 `MCHOSE-AutoSwitch-UI`→备份 `.old`→同时替换两个 exe→启动引擎（`restartUi` 时短暂等待后启动界面）；替换/启动异常必须回滚两个 exe 并写 `update-failed.txt`；成功清理备份/临时目录（`finally` 用 `$failed` 守卫，不要靠 `update-failed.txt` 时间戳判断）。旧 Release 缺 UI 资产时只更新引擎。
-- **CI**：`.github/workflows/build.yml` 有三个 job（`csharp`、`ui`、`cpp`），`release` 的 `needs` 为三者，Release 资产固定为三个 exe + 各自 `.sha256`；打 `v*` tag 才会发 Release。C# 单文件版 `CSharp/Program.cs` 的 `Version` 同步为 `v1.5.0`（它仍是旧版 UI，非新界面）。
+- **CI**：`.github/workflows/build.yml` 有三个 job（`csharp`、`ui`、`cpp`），`release` 的 `needs` 为三者，Release 资产固定为三个 exe + 各自 `.sha256`；打 `v*` tag 才会发 Release。C# 单文件版 `CSharp/Program.cs` 的 `Version` 同步为 `v1.5.1`（它仍是旧版 UI，非新界面）。
+- **v1.5.1 界面改进细节**：
+  - 新版 WPF 界面顶部状态行 `VersionBadge/TxtVersion` 读 `state.version`（断开引擎时显示 `—`）；`BaseButton` 模板把背景、`EdgeMode="Aliased"` 边框与内容拆成三层，修复 150% DPI 下按钮右边框视觉缺失；「测试切换」`MinWidth` 提到 92。`OnStateReceived`/`UpdateMicVisual` 对接收器、耳机、电量、默认播放/目标、手机、麦克风按 `Success/Warn/Danger/Info/Muted` 语义着色（`InfoBrush` 已加入两套 Palette）。
+  - 旧版 C++ 自绘界面用 `ApplyUiPalette(bool dark)` 动态设置全部颜色全局变量（浅色值同原样，深色对齐 WPF Palette）；`g_uiDark` 初始来自 `g_pref.UiDark`，`WM_CREATE` 调 `ApplyUiPalette`、`SetWindowDarkTitle`（DWM 20/19）、`ApplyEditDarkScrollbar`（uxtheme 序数 135/133 + `SetWindowTheme`，失败忽略）。「启动与运行」卡片右上角 `BTN_THEME` 自绘按钮（`LayoutControls` 中 rect `S(386),S(456),S(486),S(480)`）点击走 `ToggleClassicTheme`：写 `g_pref.UiDark` → `PrefsSave()` → 切主题 → 刷新所有子控件与窗口，并写日志「界面主题 = 深色/浅色」。
+  - 旧版关闭态 ComboBox 由 `ComboSubclassProc` 拦截 `WM_PAINT`/`WM_ERASEBKGND` 调 `ComboPaintClosed` 完全自绘（圆角输入框 + 选中文字 + 下拉箭头，聚焦/展开描边用 `C_PRIMARY`），否则原生控件在深色下会画出浅色底。日志框去掉 `WS_EX_CLIENTEDGE`，由 `PaintWindow` 画圆角外框，`WM_CTLCOLORSTATIC` 返回 `UiBrushLog()`；`WM_CTLCOLORBTN` 的动态画刷用 `UiBrushCard()`，不要再用静态 `whiteBrush`。
+  - 旧版状态卡片标题旁画版本号胶囊 `rVerPill`（文案 `APP_VERSION`），各状态/电量/手机/麦克风/冲突卡颜色全部走语义变量（`C_SUCCESS/C_WARN/C_DANGER/C_INFO/C_ON_PRIMARY/C_*_DISABLED` 等），不再写死 RGB。
 
 **关于 v1.4.0 手机音频增强**：
 - 配置项 `PhoneAudioReconnectOnce`（默认 `0`，界面复选框「首次连接后自动断开重连一次（修复首次无声）」，C++ 控件 ID 2015）：只对**自动连接**首次成功后生效——等待约 900 ms 后主动 `CloseConnection`，再等约 1500 ms 重新 `OpenConnection`，重连成功后不再循环；每个耳机上线周期只做一次（`reconnectDone` 在 `ApplyOffline` / `PhoneSetHeadsetReady(false)` 或耳机状态变化时重置）。手动点「立即连接/立即断开」会清空 stage 并把 `reconnectDone=true`，不触发自动重连；中途关闭该开关（`PhoneSyncConfig` 不递增配置版本、不断开现有连接）会在下一轮循环的 5.1 步取消尚未执行的自动断开。
@@ -215,6 +220,7 @@ MicRestoreName=                    ; 仅用于显示/日志
 MicAutoSwitch=1                    ; 耳机连上自动切 2.4G 麦克风并解除静音一次（默认 1）
 AutoUpdateCheck=1                  ; 启动时每天检查一次更新（只提示，不自动安装；v1.3.0）
 LastUpdateCheck=2027-01-01        ; 上次静默检查更新的日期（v1.3.0）
+UiDark=0                           ; 旧版自绘备用界面主题：0=浅色（默认），1=深色（v1.5.1）
 ```
 
 端点 ID 可以从「声音设置」的注册表看，也可以直接在界面下拉框里选（推荐，不用手写 GUID）。
@@ -281,6 +287,7 @@ CI 两个 job 在编译后各有一个「代码签名」步骤：读 secrets `SI
 | 验证新版 WPF 界面（v1.5.0） | 先退出旧引擎/界面；把 `MCHOSE-AutoSwitch-Cpp.exe` 与 `MCHOSE-AutoSwitch-UI.exe` 放同一目录：①单独启动 UI 应在约 1~3s 自动拉起同目录引擎并显示「已连接引擎」；②启动后默认 960×680 深色（跟随系统），标题栏/控件/下拉列表均深色，所有下拉框显示当前选中项；③主题切浅色/深色/跟随系统即时生效并写入 `%APPDATA%\MCHOSE-AutoSwitch-Cpp\ui.ini`；④开关任意一项出现「有未保存的更改」，点「保存并应用」写 `settings.ini` 并提示成功；⑤「运行日志」展开显示最近 500 行并实时追加，复制日志/打开数据目录/导出诊断包可用且弹出自定义深色/浅色结果对话框；⑥麦克风卡片电平随说话起伏，关/最小化界面后日志出现 `实时电平采集已停止`，恢复可见重新启动；⑦「打开旧版界面（备用）」或引擎加 `--classic-ui` 可回退旧自绘界面；⑧托盘双击/菜单唤出新界面，关闭新界面后引擎与托盘继续运行；⑨重复启动 UI 只唤出已有窗口（进程数仍为 1） |
 | 验证 v1.5.0 自动更新双文件 | Release 同时包含三个 exe 与 `.sha256`；`ParseReleaseJson` 能拿到 Cpp 与 UI 的 exe/sha URL；下载校验通过后更新助手同时替换引擎和界面（可以临时用假安装目录 + 真实 exe 文件名模拟 `apply-update.ps1`，验证成功替换、清理临时目录、失败回滚两个 `.old` 并写 `update-failed.txt`）；更新前新界面开着时更新后自动重启界面，没开界面时只重启引擎 |
 | 验证 v1.5.0 管道协议 | 用 `NamedPipeClientStream` 连接 `MCHOSE-AutoSwitch-UI-v1` 发 `{"id":1,"cmd":"state"}\n` 应返回完整 state JSON（注意 UI 连接时管道单连接被占用，需先关界面或让界面断开）；`save` 后 `settings.ini` 更新；`mic_monitor on:true` 后 `mic_state` 的 `level` 随输入变化；`check_update` 走 GitHub latest 比较并弹结果框 |
+| 验证 v1.5.1 界面改进 | 新版 WPF 界面：顶部状态行显示 `v1.5.1` 版本徽标（连引擎才有值），接收器/电量/默认播放/手机/麦克风按状态变色，150% DPI 下顶部按钮四边边框完整；旧版 `--classic-ui`：点击「启动与运行」卡片右上角「深色模式」按钮，整窗（含标题栏/卡片/复选框/步进器/下拉框/麦克风卡片/日志框与滚动条）立即切深色并写 `settings.ini` 的 `UiDark=1`，重启仍保持；再点「浅色模式」恢复浅色并写 `UiDark=0`；状态卡片标题旁显示版本号胶囊；下拉框点开/选中/关闭正常，日志自动滚底正常 |
 | 看运行状态 | `%APPDATA%\<程序名>\app.log`，每约 60 秒一行 `[心跳]` |
 | 抓界面截图（自动化） | 先给 PowerShell 宿主调 `SetProcessDpiAwarenessContext(-4)`，再 `PrintWindow(hwnd, hdc, 0)`；`FindWindowW` 传 class 必须用 `[NullString]::Value`（传 `$null` 会变空串匹配不到） |
 
@@ -338,6 +345,7 @@ CI 两个 job 在编译后各有一个「代码签名」步骤：读 secrets `SI
 48. **WPF 界面运行时的 XAML 限制**：不能有事件属性，`Setter` 的 `Template` 必须用 `<Setter.Value>` 包裹；ComboBox 用字符串 `ItemsSource` + 平行 `ComboItem` 列表（`SelectedIndex` 映射 ID），不要依赖 `DisplayMemberPath`/`SelectedItem as ComboItem`（运行时 XAML 下显示空白或类型不对）；`SelectedIndex` 设置必须包在 `_syncing=true` 里防止触发 `SelectionChanged` 把界面标脏。CheckBox 的脏标记挂 `Checked/Unchecked` 而不是只挂 `Click`，`ApplySettingsToControls` 里所有赋值都必须在 `_syncing` 守卫内。
 49. **新界面麦克风桥接（timer 5）不能和旧界面（timer 3）同时跑**：`WM_SHOWWINDOW` 中旧窗口可见时 `MicBridgeOff`；新界面关闭/最小化发 `mic_monitor on:false` 或断管道后 `WM_APP_IPC(wp=1)` 调 `MicBridgeOff`；`MicBridgeOff` 只在 `g_bridgeMicOn` 为真时 `MicWaveStop`，不能停掉旧界面的采集。`MicBridgeTick` 不碰旧界面控件，`g_bridgeMicOn` 为假时直接返回。
 50. **自动更新双文件（v1.5.0）**：`ParseReleaseJson` 要同时解析 `MCHOSE-AutoSwitch-Cpp.exe(.sha256)` 与 `MCHOSE-AutoSwitch-UI.exe(.sha256)`；两个 exe 都校验通过才写临时目录；PowerShell 助手参数是 `(tempDir, newFile, newFileUi, restartUi)`，`newFileUi` 为空表示旧 Release 只更新引擎。助手 `finally` 必须用 `$failed` 变量决定是否清理，不能靠 `update-failed.txt` 的时间戳；替换 UI 前要 `Stop-Process -Name 'MCHOSE-AutoSwitch-UI'`（UI 进程锁着 exe 文件）；回滚要同时恢复引擎和 UI 的 `.old`；`$restartUi` 来自下载开始时的 `g_uiPipeConnected`（用户更新前开着界面才重启界面）。
+51. **旧版自绘界面深色模式（v1.5.1）不要写死颜色**：所有绘制必须引用 `ApplyUiPalette` 设置的全局 `C_*` 变量（`C_CARD/C_INPUT_BG/C_TRACK/C_TEXT_*/C_SUCCESS/C_WARN/C_DANGER/C_INFO/C_ON_PRIMARY/C_DANGER_BG...`）；浅色 `C_ON_PRIMARY` 是白、深色是深墨绿（按 `C_PRIMARY` 底色选对比色），不能给主按钮/勾选写死白色。关闭态 ComboBox 必须保留 `ComboSubclassProc` 的 `WM_PAINT` 自绘（`ComboPaintClosed`），否则深色下原生控件仍画白底；`WM_CTLCOLOR*` 返回的 brush 用 `UiBrushLog/UiBrushInput/UiBrushCard` 动态重建，不能再用静态 `whiteBrush`。主题切换走 `ToggleClassicTheme`，写 `settings.ini` 的 `UiDark`（与新版 UI 的 `ui.ini` Theme 独立，互不覆盖），并刷新所有子控件；日志框的 `WS_EX_CLIENTEDGE` 已去掉，由 `PaintWindow` 的 `rLogFrame` 画边框。uxtheme 序数接口（`SetPreferredAppMode` 135 / `AllowDarkModeForWindow` 133）全部动态 `GetProcAddress`，失败直接忽略，不能影响浅色主题和原有进程。
 
 ---
 

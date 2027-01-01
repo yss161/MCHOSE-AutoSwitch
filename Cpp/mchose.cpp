@@ -6401,6 +6401,23 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int)
         return code;
     }
 
+    // 命令行导出诊断包（界面打不开时的兜底）：--export-diagnostics
+    if (wcsstr(lpCmdLine, L"--export-diagnostics") != NULL)
+    {
+        std::wstring p = ExportDiagnostics(NULL);
+        AttachConsole(ATTACH_PARENT_PROCESS);
+        HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
+        if (hOut && hOut != INVALID_HANDLE_VALUE)
+        {
+            std::wstring line = p + L"\r\n";
+            DWORD written = 0;
+            WriteConsoleW(hOut, line.c_str(), (DWORD)line.size(), &written, NULL);
+        }
+        GdiplusShutdown(g_gdiToken);
+        CoUninitialize();
+        return p.empty() ? 1 : 0;
+    }
+
     // 单实例
     SetLastError(0);   // CreateMutexW 新建时不写 last error，必须先清掉再判断
     HANDLE mutex = CreateMutexW(NULL, TRUE, MUTEX_CPP);

@@ -7,13 +7,13 @@
 
 ## 0. 一句话说明这个项目
 
-一个 Windows 托盘小工具：**2.4G 无线耳机断电（关机 / 没电 / 走远）时，自动把系统默认播放设备切回原扬声器；耳机重新开机后，自动切回耳机。v1.2.0 起还会记住连接前的默认扬声器/麦克风，并在连上时自动切到 2.4G 耳机麦克风（静音则解除一次）、断开或退出时恢复。**
+一个 Windows 托盘小工具：**2.4G 无线耳机断电（关机 / 没电 / 走远）时，自动把系统默认播放设备切回原扬声器；耳机重新开机后，自动切回耳机。v1.2.0 起还会记住连接前的默认扬声器/麦克风，并在连上时自动切到 2.4G 耳机麦克风（静音则解除一次）、断开或退出时恢复。v1.3.0 起加入耳机麦克风实时电平/音量/静音卡片、一键导出脱敏诊断包、带 SHA-256 校验与失败回滚的应用内自动更新。**
 
 它由这几部分能力组成：
 
 1. **检测耳机在不在线** —— 这部分 Windows 自己做不到，必须靠私有 HID 命令问接收器（核心难点，见第 2 节）
 2. **切换默认播放/录音设备** —— 用 `IPolicyConfig::SetDefaultEndpoint` 实现，播放和录音都是通用手段，任何型号都一样
-3. **设备记忆与辅助功能** —— 记住连接前的默认播放/麦克风设备并在断开/退出时恢复；手机蓝牙音频（A2DP Sink）、V9 PRO 电量显示
+3. **设备记忆与辅助功能** —— 记住连接前的默认播放/麦克风设备并在断开/退出时恢复；手机蓝牙音频（A2DP Sink）、V9 PRO 电量显示、耳机麦克风电平/音量/静音控制、诊断包导出、自动更新
 
 **你接手后要做的事主要是把第 1 部分的探针命令换成你那个型号的。** 第 2 部分不用动；如果新型号的音频端点名称不含 `MCHOSE`，还需要同步调整第 3 节末尾提到的端点名称匹配。
 
@@ -22,8 +22,8 @@
 ## 1. 目录结构
 
 ```
-CSharp/Program.cs        引擎：HID 探针、音频端点 COM、手机音频 WinRT 反射、配置、托盘、日志、单实例
-CSharp/ui.cs             WinForms 主界面（卡片布局、自绘圆角按钮、日志框）
+CSharp/Program.cs        引擎：HID 探针、音频端点 COM、手机音频 WinRT 反射、麦克风控制、诊断导出、自动更新、配置、托盘、日志、单实例
+CSharp/ui.cs             WinForms 主界面（卡片布局、自绘圆角按钮、电平条、音量滑条、日志框）
 CSharp/app.manifest      DPI 感知声明（permonitorv2）—— 缺了它 150% 缩放下字体整个发虚
 CSharp/app.ico           图标（9 档尺寸）
 CSharp/build.bat         本地编译脚本
@@ -32,7 +32,7 @@ Cpp/mchose.cpp           单文件 C++ 版，功能与 C# 版等价（Win32 + Wi
 Cpp/res.rc               图标资源
 Cpp/build.bat            MinGW 编译脚本
 
-.github/workflows/build.yml   双 job 云编译 + 打 tag 自动发 Release + 可选代码签名
+.github/workflows/build.yml   双 job 云编译 + 打 tag 自动发 Release + 可选代码签名 + 生成 .sha256
 docs/                    界面截图、Logo、自签根证书 codesign-root.cer
 ```
 
@@ -86,6 +86,12 @@ Windows 上能观察到的所有「耳机状态」信号，对 2.4G 接收器**�
 **关于手机蓝牙音频（v1.1.0，辅助功能，与耳机型号无关）**：两版都直接调用 Windows 10 2004+ 的 `Windows.Media.Audio.AudioPlaybackConnection`（A2DP Sink），把已配对手机的蓝牙音频接到电脑。C# 在 `Program.cs` 的 `WinRtPhone` / `PhoneAudio` 类里通过反射调用 WinRT（避免依赖完整 Windows SDK）；C++ 在 `mchose.cpp` 的手机音频区段里手写 WinRT ABI 结构 + 动态从 `combase.dll` 取 `RoInitialize` / `RoGetActivationFactory` / `WindowsCreateString` 等函数，因为 MinGW 没有 `windows.media.audio.h`。`PhoneAudio` 后台线程（C#）/ `PhoneAudioProc`（C++）是独立状态机，串行处理枚举/连接/断开/重试；`ApplyOnline` 确认耳机就绪后 `PhoneSetHeadsetReady(true)`，`ApplyOffline` 开头 `PhoneSetHeadsetReady(false)`，暂停/退出时 `PhoneSyncConfig()` / `PhoneStop()` 通知线程释放连接。**手机音频线程绝不能阻塞 100ms HID 探针循环，断连判定与切换逻辑不能依赖它。** 新机型适配不需要改手机音频部分（设备由用户在界面选择）。
 
 **关于设备记忆与麦克风联动（v1.2.0，与型号部分相关）**：默认播放/录音端点身份仍按端点名称匹配。当前识别 MCHOSE 耳机播放端点用名称含 `MCHOSE`（并排除 Hands-Free 优先级由 `FindHeadsetId` 决定），识别 2.4G 耳机麦克风用 `FindHeadsetMicId()` / `IsAnyMchoseCapture()`：名称含 `MCHOSE` 且不含 `HANDS-FREE` / `HANDSFREE` / `免提`。换别的型号时，如果 Windows 里的端点显示名不含 `MCHOSE`，要同步改这几处匹配，否则断连恢复和麦克风联动不会生效（核心的断连切扬声器仍能跑）。录音端点枚举来自注册表 `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Capture`，ID 前缀是 `{0.0.1.00000000}.`（播放是 `{0.0.0.00000000}.`）；默认播放/录音都通过 `IPolicyConfig::SetDefaultEndpoint` 对三个 role 调用（对 Capture 端点同样有效，已实测）；解除静音用 `IAudioEndpointVolume`（IID `5CDF2C82-841E-4546-9722-0CF74078229A`，vtable 前 13 个方法），只在 `GetMute()==TRUE` 时 `SetMute(FALSE)` 一次，已开启不动。适配新机型时不要假设录音端点名字或静音能力一致，但保留「只在线时切、只恢复 MCHOSE 端点、不抢用户手选设备」的策略。
+
+**关于 v1.3.0 新功能（与型号部分相关）**：
+
+- **耳机麦克风卡片**：C# `MicLevelMonitor` / `MicLevelBar` / `VolumeSlider` + `ui.cs` 布局；C++ `MicWaveStart/Stop`（winmm `waveIn` 16 kHz/16 bit/单声道，2×800 采样约 50 ms 回调）、`MicTimerTick`（50 ms timer 3）、`MicDrawCard`、`MicRepaintCard`、`MicRepaintLevel`、`MicSetVolFromX`。只在主窗口可见且未最小化时采集（`WM_SHOWWINDOW`/`WM_SIZE` 启停）；当前默认录音端点不是 MCHOSE 2.4G 麦克风时整卡置灰。电平只重画电平条与百分比文字到独立内存位图再一次 `BitBlt`，卡片其它部分由 WM_PAINT 的整窗内存位图重绘；绝不能直接往窗口 DC 上画（会闪）。音量/静音通过 `IAudioEndpointVolume::SetMasterVolumeLevelScalar` / `SetMute`，手动静音后不要自动解除。换型号时若录音端点名称不含 `MCHOSE`，卡片会一直置灰，需要同步改 `IsHeadsetMic` / `FindHeadsetMicId` 的匹配。
+- **诊断包**：C# `Diagnostics.Export`（`Program.cs` 约 2315 行起），C++ `ExportDiagnostics`（`mchose.cpp` 约 4590~4830 行）+ `DiagCopyLogRedacted`。手机设备名称/ID 的脱敏范围**必须**覆盖 `settings-redacted.ini`、`app.log`/`app.log.1`、`audio.txt` 的端点名称和 `Phone.Detail`，否则会泄露手机名；改日志格式或诊断字段时别忘了同步。C++ 另有 `--export-diagnostics` 命令行入口（在单实例检查之前），退出码 0/1。
+- **自动更新**：C# 约 `Program.cs` 2650 行起 / 更新逻辑约 2850~3260；C++ `UpdateCheckThread`/`UpdateDownloadThread`/`StartUpdateHelperAndExit`/`StartUpdateDownload`（约 4830~5350）。检查 GitHub latest，按 `vX.Y.Z` 数字比较，先询问再下载；下载当前版本 exe 到 `%TEMP%\MCHOSE-Update-<pid>\` 并校验同名 `.sha256`（SHA-256），失败立即删除并报错；PowerShell 临时助手等待旧进程退出→`.old` 备份→替换→启动新版，失败回滚并写 `%APPDATA%\MCHOSE-AutoSwitch[-Cpp]\update-failed.txt`，下次启动弹窗提示。每日检查开关 `AutoUpdateCheck` 默认开，`LastUpdateCheck` 记录日期，每天最多静默检查一次。发布资产名必须是 `MCHOSE-AutoSwitch.exe` / `MCHOSE-AutoSwitch-Cpp.exe` 及各自 `.sha256`。
 
 ---
 
@@ -180,6 +186,8 @@ SpeakerRestoreName=                ; 仅用于显示/日志
 MicRestoreId=                      ; 连上耳机前记住的默认麦克风 ID（v1.2.0）
 MicRestoreName=                    ; 仅用于显示/日志
 MicAutoSwitch=1                    ; 耳机连上自动切 2.4G 麦克风并解除静音一次（默认 1）
+AutoUpdateCheck=1                  ; 启动时每天检查一次更新（只提示，不自动安装；v1.3.0）
+LastUpdateCheck=2027-01-01        ; 上次静默检查更新的日期（v1.3.0）
 ```
 
 端点 ID 可以从「声音设置」的注册表看，也可以直接在界面下拉框里选（推荐，不用手写 GUID）。
@@ -195,6 +203,7 @@ MicAutoSwitch=1                    ; 耳机连上自动切 2.4G 麦克风并解�
   /win32icon:"app.ico" /win32manifest:"app.manifest" `
   /out:"MCHOSE-AutoSwitch.exe" `
   /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.Runtime.WindowsRuntime.dll `
+  /r:System.IO.Compression.dll /r:System.IO.Compression.FileSystem.dll `
   Program.cs ui.cs
 ```
 
@@ -202,7 +211,7 @@ MicAutoSwitch=1                    ; 耳机连上自动切 2.4G 麦克风并解�
 
 1. **`/win32manifest:app.manifest` 不能省**。只用 P/Invoke 调 `SetProcessDpiAwarenessContext` 而不嵌 manifest，窗口仍会按 100% 布局在 150% 屏幕上被位图拉伸 —— 字体就是糊的。
 2. **编译前先杀掉正在运行的进程**，否则文件被占用会编译失败。
-3. **`/r:System.Runtime.WindowsRuntime.dll` 不能省**（v1.1.0 起）：手机音频用 `System.WindowsRuntimeSystemExtensions.AsTask<T>` 等待 WinRT 异步枚举，该类型在这个程序集里；本机 `C:\Windows\Microsoft.NET\Framework64\v4.0.30319\` 和 `windows-latest` 都有。
+3. **`/r:System.Runtime.WindowsRuntime.dll` 不能省**（v1.1.0 起）：手机音频用 `System.WindowsRuntimeSystemExtensions.AsTask<T>` 等待 WinRT 异步枚举，该类型在这个程序集里；本机 `C:\Windows\Microsoft.NET\Framework64\v4.0.30319\` 和 `windows-latest` 都有。**`/r:System.IO.Compression.dll` 和 `/r:System.IO.Compression.FileSystem.dll` 不能省**（v1.3.0 起）：诊断包用 `ZipFile.CreateFromDirectory` 打包。
 
 编译器是 .NET Framework 4.x 的 csc，语法上限约 **C# 5**：不能用字符串插值 `$"..."`、不能用 `?.`、不能用 `nameof`。手机音频的 WinRT 调用全部走反射（`WinRtPhone`），不要直接写 `AudioPlaybackConnection` 类型名——本地没有完整 WinRT 元数据，csc 编不过。
 
@@ -215,11 +224,11 @@ g++ mchose.cpp res.o -o MCHOSE-AutoSwitch-Cpp.exe -std=c++17 -O2 -municode -mwin
   -luser32 -lgdi32 -ladvapi32 -lwinmm -lpsapi -lwinhttp
 ```
 
-`-municode` 必需（入口是 `wWinMain`），`-static` 保证不依赖 libgcc/libstdc++ DLL，`-lwinhttp` 是「检查更新」用的 WinHTTP。手机音频不需要新增链接库：WinRT 函数是运行时 `LoadLibraryW(L"combase.dll")` + `GetProcAddress` 取的。
+`-municode` 必需（入口是 `wWinMain`），`-static` 保证不依赖 libgcc/libstdc++ DLL，`-lwinhttp` 是「检查更新」用的 WinHTTP。手机音频不需要新增链接库：WinRT 函数是运行时 `LoadLibraryW(L"combase.dll")` + `GetProcAddress` 取的。诊断/更新用到的 advapi32（注册表、CryptoAPI SHA-256）、winmm（waveIn 电平）、winhttp 都已在链接项里，v1.3.0 不需要新增库。
 
 ### 没有编译器怎么办
 
-推 GitHub，`.github/workflows/build.yml` 已配好双 job（`windows-latest` 自带 csc；`msys2/setup-msys2` 装 MINGW64）。打 `v*` tag 会自动发 Release。
+推 GitHub，`.github/workflows/build.yml` 已配好双 job（`windows-latest` 自带 csc；`msys2/setup-msys2` 装 MINGW64）。打 `v*` tag 会自动发 Release。v1.3.0 起 CI 在两个 job 的「代码签名」步骤后都会生成 `<exe>.sha256`（小写十六进制 + 两个空格 + 文件名 + 换行），artifact 和 Release 都会同时上传 exe 与 `.sha256`。
 
 ### 代码签名
 
@@ -237,6 +246,9 @@ CI 两个 job 在编译后各有一个「代码签名」步骤：读 secrets `SI
 | 诊断 V9 PRO 电量协议 | 先退出主程序，再运行 `MCHOSE-AutoSwitch.exe --probe-battery` 或 `MCHOSE-AutoSwitch-Cpp.exe --probe-battery`：发一次 `55 65 01`，日志写入原始回复/电量/状态，退出码 0 成功 / 2 未找到或不支持 / 3 无有效回复 |
 | 验证手机音频（A2DP Sink） | 主界面「手机蓝牙音频」卡片点「刷新」应枚举到已配对手机；点「立即连接」/勾选自动连接后日志出现 `[手机音频] 开始连接：<手机名>` → `[手机音频] 已连接：<手机名>`；暂停监控或退出时出现断开日志。测试时先退出 `AudioPlaybackConnector64.exe`，避免双方抢同一个手机 A2DP Sink |
 | 验证设备记忆与麦克风联动 | 先退出程序，把 Windows 默认扬声器/麦克风切成非耳机设备，再启动程序连上耳机，日志应出现「已记住原扬声器」「[麦克风] 已记住原默认麦克风」→「[麦克风] 切换 -> Mic (MCHOSE V9 PRO)」；把耳机麦克风先静音再连上应出现「[麦克风] 已取消静音」，已开启时出现「[麦克风] 麦克风已处于开启状态」；耳机断开或退出程序后，日志出现「[麦克风] 恢复默认麦克风 -> <原设备>」且默认播放恢复原扬声器；原扬声器被拔掉时应回退到兜底输出设备。也可直接看 `%APPDATA%\MCHOSE-AutoSwitch*\app.log` 里的 `[麦克风]` 行 |
+| 验证耳机麦克风卡片（v1.3.0） | 连上耳机并让默认录音成为 2.4G 麦克风，打开主界面卡片的电平条应随机房声音/说话起伏、数字与条一致且不卡顿；点静音按钮应写日志「已手动静音」且按钮变红「取消静音」，再点取消；拖音量滑条/滚轮应显示百分比并立即改变系统耳麦音量；关闭主界面后日志应出现「实时电平采集已停止」，重开恢复；默认录音切到别的麦克风后整卡应置灰且不响应点击 |
+| 验证诊断包（v1.3.0） | 点主界面「导出诊断包」或运行 `MCHOSE-AutoSwitch-Cpp.exe --export-diagnostics`，桌面生成 `MCHOSE-Diag-*.zip`，里面应有 `app.log`、`app.log.1`、`settings-redacted.ini`、`system.txt`、`audio.txt`；用文本搜索确认手机名/手机设备 ID 全部是 `<已脱敏>`，且 `audio.txt` 中端点枚举完整 |
+| 验证自动更新（v1.3.0） | 手动「检查更新」应请求 GitHub API 并在有新版本时弹窗询问，点「否」不下载；启动后若 `LastUpdateCheck` 不是今天应看到「自动检查更新（每日一次）」日志；Release 资产应同时有 exe 与 `.sha256`，校验值一致 |
 | 看运行状态 | `%APPDATA%\<程序名>\app.log`，每约 60 秒一行 `[心跳]` |
 | 抓界面截图（自动化） | 先给 PowerShell 宿主调 `SetProcessDpiAwarenessContext(-4)`，再 `PrintWindow(hwnd, hdc, 0)`；`FindWindowW` 传 class 必须用 `[NullString]::Value`（传 `$null` 会变空串匹配不到） |
 
@@ -280,6 +292,13 @@ CI 两个 job 在编译后各有一个「代码签名」步骤：读 secrets `SI
 34. **退出程序会恢复设备，暂停监控不会**：C# `Engine.Stop()` / C++ `EngineStop()` 在线程 join 后调用 `RestoreDevices` / `ApplyOffline` 并置 `_exitRestored` / `g_exitRestored` 防重复；暂停逻辑（`PauseMonitor`）只停探针，不调用恢复。关闭主窗口只是隐藏更不能恢复。界面保存设置或打开「麦克风联动」开关时会请求 `RequestOnlineRecheck()` / `g_onlineRecheck`，在主循环 `TickOnlineRetry` 之后按当前在线状态重新应用一次（含 `ApplyOnlineMic`）；改循环时别把这个检查漏掉。
 35. **麦克风切换会多等 60 ms，但仍在引擎线程**：`ApplyOnlineMic` 切换后 `Sleep(60)` 再读默认端点确认生效，并调用 `IAudioEndpointVolume::GetMute/SetMute`，只在 `MCHOSE` 麦克风上操作；C++ 的 `IAudioEndpointVolumeX` vtable 顺序必须与 SDK 一致（IUnknown 后前 13 个方法：Register/Unregister、GetChannelCount、Set/GetMasterVolumeLevel、Set/GetMasterVolumeLevelScalar、Set/GetChannelVolumeLevel、Set/GetChannelVolumeLevelScalar、SetMute、GetMute）。这些调用不能放到 UI 线程，也不要在 HID 探针收发期间并行操作音频端点；C# 里 `Audio.IsActiveCapture` 等读注册表操作耗时很短但仍应在引擎线程执行。
 36. **端点名称决定识别，换型号/语言要改匹配**：`FindHeadsetMicId` 识别名称含 `MCHOSE` 且不含 `HANDS-FREE` / `HANDSFREE` / `免提` 的活动录音端点；`IsAnyMchoseCapture` 只看名称含 `MCHOSE`（用于判断当前默认麦克风是否属于耳机、能否恢复）；`FindHeadsetId` / `IsHeadset` 对播放端点也是类似 `MCHOSE` 匹配。不要把蓝牙 Hands-Free/免提端点当成 2.4G 麦克风，也不要给其它 MCHOSE 端点发电量命令。
+37. **C++ 别直接往窗口 DC 画自绘卡片（电平闪烁的根因）**：v1.3.0 之前 `MicRepaintCard` 用 `GetDC(hwnd)` 直接在屏幕上画整个麦克风卡片，电平每 50 ms 变化一次就逐元素重画一次，文字/按钮/滑条跟着闪。现在 `MicRepaintCard` 只 `InvalidateRect` 卡片区域，由 `WM_PAINT` 的整窗内存位图统一 `BitBlt`；电平变化走 `MicRepaintLevel`：只把电平条 + 百分比文字画进一个很小的内存位图，再一次 `BitBlt` 更新那一块。改这里时保持「画进内存位图→一次 BitBlt」，不要 `GetDC` 直接在屏幕上画。
+38. **麦克风电平采集只跟 UI 可见性绑定，不能拖慢探针**：C# 用独立后台采集线程/事件，C++ 用 50 ms `WM_TIMER`（timer 3）读 `waveIn` 回调缓冲；`WM_SHOWWINDOW` / `WM_SIZE`（最小化）时必须停掉 `MicWaveStop` 并在恢复可见时重启。卡片控件和 `waveIn` 都绝不能放进 HID 探针线程或阻塞 `ApplyOnline/ApplyOffline`；当前默认录音不是 MCHOSE 2.4G 麦克风时整卡置灰且不响应点击/滑条，避免误改其它麦克风。
+39. **诊断包脱敏必须覆盖日志和端点名**：`settings-redacted.ini` 只是第一层；`app.log`/`app.log.1` 里的 `[手机音频] 开始连接：<手机名>` 和 `audio.txt` 的端点枚举（例如 `<手机名> Hands-Free HF Audio`、`Phone.Detail`）同样包含手机名称，必须在导出时替换成 `<已脱敏>`。C# 用 `Diagnostics.RedactPhone` 并重写日志；C++ 用 `DiagRedact` + `DiagCopyLogRedacted`（日志最多读到 2 MB，按 UTF-8 解码后再替换）。C++ `audio.txt` 里默认设备名/自动识别端点名/枚举列表/`PhoneGetUiState` 的 `pdet` 都要过 `DiagRedact`。不要直接 `CopyFileW` 原始日志或直接输出 `Endpoint.Name`。
+40. **自动更新必须校验 SHA-256 后再替换，且失败要能回滚**：CI 生成的 `.sha256` 格式是「小写十六进制 + 两个空格 + 文件名 + 换行」，C#/C++ 解析时取第一段十六进制比较；下载的 exe 与 `.sha256` 都要落在 `%TEMP%\MCHOSE-Update-<pid>\`，校验不一致立即删除并报错，绝不启动替换。PowerShell 助手必须 `Wait-Process` 旧 PID 退出后再 `Copy-Item`，先把旧 exe 备份为 `.old`，替换失败时用 `.old` 回滚并写 `update-failed.txt`，下一次启动检查到该文件要弹窗提示后删除。自动检查只提示、不能静默安装；每日检查用 `AutoUpdateCheck` + `LastUpdateCheck` 控制，每天最多一次。
+41. **Release 资产名和 `.sha256` 是自动更新的硬约定**：C# 版资产名必须是 `MCHOSE-AutoSwitch.exe` + `MCHOSE-AutoSwitch.exe.sha256`，C++ 版必须是 `MCHOSE-AutoSwitch-Cpp.exe` + `MCHOSE-AutoSwitch-Cpp.exe.sha256`。缺某个资产时不能下载，只能询问用户是否打开 Release 页面手动下载。旧 tag（例如 v1.2.0）没有 `.sha256`，所以旧版客户端升级到 v1.3.0 应走「缺资产→打开 Release 页」分支，这是预期行为。
+42. **C# 诊断包需要压缩程序集引用，C++ 诊断包依赖系统 tar.exe**：C# `ZipFile.CreateFromDirectory` 需要 `/r:System.IO.Compression.dll` 和 `/r:System.IO.Compression.FileSystem.dll`，`build.bat` 和 CI 都要保留；C++ 用 `tar.exe -a -c -f` 打包，失败时保留临时文件夹并返回路径，不把它当致命错误。
+43. **C++ 自绘麦克风卡片的鼠标状态要清理干净**：`WM_LBUTTONDOWN` 在滑条区域要 `SetCapture`，`WM_LBUTTONUP` / `WM_CAPTURECHANGED` 要释放捕获并结束拖动；滑条区域 `MicSliderRect` 与静音按钮 `MicMuteRect` 严格分开，静音悬停只在按钮区域触发，滚轮在滑条区域调 ±2%。`MicTimerTick` 只在状态变化时全卡刷新、仅电平变化时走 `MicRepaintLevel`，别每次定时都全窗刷新。
 
 ---
 
@@ -298,6 +317,9 @@ CI 两个 job 在编译后各有一个「代码签名」步骤：读 secrets `SI
 - [ ] 电量辅助（V9 PRO）：`--probe-battery` 退出码 0 且日志有 `55 65 xx xx`；主界面显示电量/状态/更新时间；等一个间隔或点「立即获取」能刷新；第二个托盘电量图标数字与界面一致；关闭「托盘显示电量图标」后第二图标消失；断连/重连延迟不受影响（仍约 300~400 ms）；暂停监控、接收器未插、「电量间隔=0」时提示正确；`复制日志`能写入剪贴板
 - [ ] 手机蓝牙音频：界面能枚举到已配对手机；勾选自动连接（或点立即连接）后日志出现「开始连接」→「已连接」，状态变绿、按钮变「立即断开」；耳机关机断开后日志出现「耳机已断开，已断开手机音频」（若关闭「耳机断开时同时断开」则保留连接并显示「已保留连接」）；耳机恢复后自动重连；暂停监控/退出时断开；暂停或退出后再看默认播放设备，手机音频不应占用；探测断连延迟仍约 300~400 ms；无手机/不支持系统时只显示提示不影响原功能
 - [ ] 设备记忆与麦克风联动（v1.2.0）：先选非耳机的默认扬声器和默认麦克风，再连上耳机，日志出现「已记住原扬声器」「[麦克风] 已记住原默认麦克风」「[麦克风] 切换 -> Mic (MCHOSE V9 PRO)」，系统默认录音设备变成 2.4G 麦克风（不是 `Hands-Free` / `免提`）；先把耳麦静音再连上应自动取消静音，已开启时日志显示「麦克风已处于开启状态」；断开耳机后默认播放/录音分别恢复连接前的扬声器和麦克风；退出程序也恢复，暂停监控不恢复；手动切到其它扬声器/麦克风后断开不抢回；关闭「耳机连上自动切麦克风并解除静音」后只切播放不碰麦克风；原扬声器被拔掉时回退兜底输出设备；断连/重连延迟仍约 300~400 ms；主界面「切换规则」右上角开关与提示文案在两版都可见且点击正常
+- [ ] 耳机麦克风卡片（v1.3.0）：主界面显示「耳机麦克风」卡片且电平随声音变化时卡片内其它控件不闪；电平条/百分比同步、静音按钮切换并写日志、滑条拖动和滚轮生效且系统音量同步；关闭主界面停止采集、重开恢复；默认录音非耳机麦克风时整卡置灰；断连/重连延迟仍约 300~400 ms
+- [ ] 诊断包（v1.3.0）：两版都能导出桌面 zip，`tar.exe` 正常；zip 内 5 个文本文件完整；搜索手机名/手机 ID 均为 `<已脱敏>`；C++ `--export-diagnostics` 退出码 0/1 正确
+- [ ] 自动更新（v1.3.0）：每日检查只在 `LastUpdateCheck` 不是今天时触发一次并写日志；手动检查能解析最新 tag；Release 资产同时包含两个 exe 与各自 `.sha256`，本地 `sha256sum`/PowerShell `Get-FileHash` 与 `.sha256` 一致；无新版本/网络失败不崩溃不阻塞探针
 
 ---
 

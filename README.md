@@ -12,6 +12,8 @@ v1.1.0 起还可选把**已配对手机的蓝牙音频**（A2DP Sink）自动接
 
 v1.2.0 起还会**记住连接前的默认扬声器和麦克风**：耳机连上时自动切到耳机并把默认录音设备切到 2.4G 耳机麦克风（若耳麦静音则解除一次静音），断开或退出程序时恢复原设备。
 
+v1.3.0 起新增**耳机麦克风卡片**（实时电平、音量滑条、静音按钮）、**一键导出诊断包**和**应用内自动更新**（下载后校验 `.sha256`、替换重启、失败回滚）。
+
 [![build](https://github.com/yss161/MCHOSE-AutoSwitch/actions/workflows/build.yml/badge.svg)](https://github.com/yss161/MCHOSE-AutoSwitch/actions/workflows/build.yml)
 
 </div>
@@ -98,6 +100,38 @@ MCHOSE V9 PRO 这类 2.4G 无线耳机关机后，Windows **不会**自动把默
 
 > 识别方式：录音端点名称包含 `MCHOSE` 且不包含 `HANDS-FREE` / `HANDSFREE` / `免提`。其它型号适配时如名称不同，需要同步改 `FindHeadsetMicId()` / `IsAnyMchoseCapture()` 的匹配规则。
 
+## 耳机麦克风控制、诊断包与自动更新（v1.3.0）
+
+### 耳机麦克风卡片
+
+主界面「切换规则」与「启动与运行」之间新增「耳机麦克风」卡片，两版功能一致：
+
+- **启用条件**：当前 Windows 默认录音设备是 MCHOSE 2.4G 耳机麦克风时卡片可用；默认录音是其它设备时整卡置灰，并在右上角显示「当前默认不是耳机麦克风：xxx」，不会误操作其它麦克风。
+- **实时电平**：用 `winmm` 的 `waveIn`（16 kHz / 16 bit / 单声道，每次 20 ms 小缓冲）采集，约每 50 ms 刷新一次；RMS 转 dBFS（-60~0 dB）映射成 0~100%，带快起慢落平滑，超过 85% 时电平条变橙色。电平条和百分比数字只重画自己那一小块内存位图再一次 `BitBlt`，不会让卡片里的其它控件闪烁（C++ 版 v1.3.0 修复了电平刷新时整卡重绘的闪烁问题）。**只在主窗口可见且未最小化时采集**，窗口隐藏/最小化立即停止并释放麦克风设备，不占用 100 ms HID 探针，也不会阻塞断连切换。
+- **音量滑条**：单击或拖动滑块调整耳麦音量（调用 `IAudioEndpointVolume::SetMasterVolumeLevelScalar`），支持鼠标滚轮 ±2%；修改立即生效并显示百分比。
+- **静音按钮**：一键静音/取消静音（`SetMute`）；手动静音后不会被程序自动解除，只有下次耳机重连时才按原有规则「解除一次静音」。
+- 两版都只操作 MCHOSE 2.4G 麦克风（排除蓝牙 Hands-Free / 免提端点）；窗口关闭后采集定时器停止，再次打开自动恢复。
+
+### 一键导出诊断包
+
+「启动与运行」卡片里新增「导出诊断包」按钮：把以下内容打包到桌面的 `MCHOSE-Diag-YYYYMMDD-HHmmss.zip`（桌面不可写时回退到数据目录；`tar.exe` 不可用时保留临时文件夹）：
+
+- `app.log`、`app.log.1`：当前和上一份日志（**手机设备名称/ID 已替换为 `<已脱敏>`**）
+- `settings-redacted.ini`：配置脱敏副本（`PhoneAudioDeviceId` / `PhoneAudioDeviceName` 不导出）
+- `system.txt`：Windows 版本、程序版本、时间
+- `audio.txt`：默认播放/录音端点、自动识别的耳机输出/麦克风端点、默认录音静音和音量、全部播放/录音端点枚举（端点名称中的手机名同样替换为 `<已脱敏>`）、耳机/接收器/电量/手机音频/麦克风联动运行状态
+
+**不联网上传、不录音频内容**，只包含排查问题需要的文本。C++ 版还支持命令行 `MCHOSE-AutoSwitch-Cpp.exe --export-diagnostics`，界面打不开时也能生成诊断包并输出路径。
+
+### 自动更新
+
+- 托盘右键「检查更新」可手动检查；界面「启动与运行」新增开关 **「启动时每天检查一次更新（只提示，不自动安装）」**，默认开启，每天最多静默检查一次（记录在 `LastUpdateCheck`）。
+- 通过 GitHub Releases API 获取 `yss161/MCHOSE-AutoSwitch` 的最新版本，按 `vX.Y.Z` 数字比较；发现新版后弹窗询问，点「是」才开始下载，点「否」保持当前版本。
+- 下载当前版本对应的 exe（C# 版 `MCHOSE-AutoSwitch.exe`，C++ 版 `MCHOSE-AutoSwitch-Cpp.exe`）和对应的 `.sha256` 文件到临时目录，用 SHA-256 校验；不一致立即删除并报错，不启动安装。
+- 校验通过后启动一个临时 PowerShell 助手：等待当前进程正常退出（会恢复默认播放/录音设备）→ 把旧 exe 备份为 `.old` → 替换为新 exe → 启动新版；如果替换或启动失败，自动用 `.old` 回滚并在数据目录写入 `update-failed.txt`，下次启动时弹窗提示。已启动的新版不会自动重复安装。
+- 网络不可用、API 限流或缺少对应资产只会提示失败或打开 Release 页面，不影响主功能。Release 从 v1.3.0 起附带 `.sha256`；旧版 v1.2.0 之前没有 `.sha256`，检测到缺校验文件时不会自动更新，会询问是否打开 Release 页面手动下载。
+- 自动更新不修改配置文件和开机自启路径；数据目录和你的记忆设备设置会保留。
+
 ## 断连判定有多快
 
 耳机关机 → 系统切回扬声器，**实测 296~370 ms**：
@@ -119,18 +153,20 @@ MCHOSE V9 PRO 这类 2.4G 无线耳机关机后，Windows **不会**自动把默
 | | `MCHOSE-AutoSwitch.exe`（C#） | `MCHOSE-AutoSwitch-Cpp.exe`（C++） |
 |---|---|---|
 | 运行依赖 | .NET Framework 4.x（Win10/11 自带） | 无，静态链接，拷走就能跑 |
-| 体积 | ≈219 KB | ≈564 KB（静态链接的代价） |
-| 内存（刚启动，隐藏） | 37.4 MB 工作集 / 23.4 MB 私有 | 22.2 MB 工作集 / 3.5 MB 私有 |
-| 内存（开过界面） | 56.0 MB 工作集 / 31.4 MB 私有 | 24.4 MB 工作集 / 3.9 MB 私有 |
-| 内存（关掉界面后） | 回落到 27.1 MB 私有，反复开关不再增长 | 窗口常驻不销毁，一直 22~24 MB 左右 |
-| 长时间运行 | 稳定，句柄约 314~450 | v1.0.6 起句柄稳定在约 220~230，内存不再涨 |
+| 体积（v1.3.0） | ≈253 KB | ≈638 KB（静态链接的代价） |
+| 内存（刚启动，隐藏） | 54.0 MB 工作集 / 30.1 MB 私有 | 36.6 MB 工作集 / 8.7 MB 私有 |
+| 内存（开过界面） | 66.3 MB 工作集 / 34.9 MB 私有 | 36.6 MB 工作集 / 8.8 MB 私有 |
+| 内存（关掉界面后） | 工作集回落到约 2.7 MB（Trim），私有约 34.9 MB | 窗口常驻不销毁，保持约 36.6 MB 工作集 / 8.7 MB 私有 |
+| 长时间运行 | 稳定，句柄约 470~510 | v1.0.6 起句柄稳定在约 220~230，v1.3.0 实测约 338~362，内存不再涨 |
 | 字体渲染 | GDI+ 抗锯齿 | GDI ClearType，小字更实 |
-| 界面实现 | 卡片、按钮、复选框、下拉框外壳为 WinForms 控件；下拉弹窗与数值步进器自绘 | 卡片、按钮、复选框、下拉列表、数值步进器全部自绘 |
+| 界面实现 | 卡片、按钮、复选框、下拉框外壳为 WinForms 控件；下拉弹窗、数值步进器、电平条与音量滑条自绘 | 卡片、按钮、复选框、下拉列表、数值步进器、电平条与音量滑条全部自绘 |
 
 功能完全一致，配置目录各自独立：
 
 - C# 版：`%APPDATA%\MCHOSE-AutoSwitch\`
 - C++ 版：`%APPDATA%\MCHOSE-AutoSwitch-Cpp\`
+
+> 内存数据为 v1.3.0 在本机（Windows 11 150% 缩放、手机蓝牙音频已连接）`Get-Process` 实测值，不同系统和连接状态会有几 MB 浮动；两版都新增了 WinRT 手机音频与 `waveIn` 电平采集，因此比 v1.1.0 之前的旧数据略高。
 
 > ⚠️ **两个版本不要同时运行**，会抢同一个 HID 通道和默认播放设备。v1.0.4 起已加保护：后启动的那个会弹窗说明并自动退出；万一同时跑起来了，界面「运行状态」会整块变成红底警告。
 
@@ -146,9 +182,9 @@ MCHOSE V9 PRO 这类 2.4G 无线耳机关机后，Windows **不会**自动把默
 
 **内存差在哪儿**
 
-C# 版的固定成本是 .NET 运行时本身：即使什么都不做，加载 CLR、WinForms、GDI+ 就要约 23 MB 私有内存。这部分省不掉，换任何写法都一样。
+C# 版的固定成本是 .NET 运行时本身：即使什么都不做，加载 CLR、WinForms、GDI+ 就要约 30 MB 私有内存（v1.3.0 开启手机音频后实测约 30~35 MB）。这部分省不掉，换任何写法都一样。
 
-C++ 版静态链接了自己的运行库，但常驻只需要约 3.5 MB 私有内存，约是 C# 版的 1/7（v1.0.16 加电量辅助后，两版都比旧版略增一点：多了一个托盘图标和两个步进器/电量控件）。工作集看着更接近（22 vs 37 MB），因为工作集里大部分是被映射的 DLL 页面，系统内存紧张时可以被换出，不能直接对比这两个数字下结论。
+C++ 版静态链接了自己的运行库，常驻只需要约 8.7 MB 私有内存（v1.3.0 开启手机音频后实测；旧版未开手机音频约 3.5 MB），约为 C# 版的 1/4 到 1/7。工作集看着更接近（36.6 vs 54 MB），因为工作集里大部分是被映射的 DLL 页面，系统内存紧张时可以被换出，不能直接对比这两个数字下结论。
 
 **稳定性差在哪儿**
 
@@ -163,7 +199,8 @@ C++ 版是手写 Win32 + GDI/GDI+ 混合绘制，上面那些全要自己处理�
 
 **目前的待改进点**
 
-- C++ 版窗口常驻内存不销毁，好处是打开快、无重建开销，代价是隐藏时也占着 19 MB 工作集。
+- C++ 版窗口常驻内存不销毁，好处是打开快、无重建开销，代价是隐藏时也占着约 36 MB 工作集（私有约 8.7 MB）。
+- 自动更新的替换步骤依赖 PowerShell 助手，极少数被安全软件拦截脚本的环境可能需要手动从 Release 下载新版；替换前会校验 SHA-256 并备份 `.old`，失败可回滚。
 
 **怎么选**
 
@@ -181,9 +218,10 @@ C++ 版是手写 Win32 + GDI/GDI+ 混合绘制，上面那些全要自己处理�
 1. 双击 exe，程序缩到托盘（右下角耳机图标），无窗口。托盘图标右下角有一个带颜色的小圆点表示当前状态：🟢 绿＝耳机在线、🔴 红＝耳机断开、🟠 橙＝暂停监控、⚪ 灰＝接收器未检测到/检测中。打开主界面，「运行状态」卡片会分别显示 **耳机状态**、**接收器状态**以及 **V9 PRO 电量**（百分比 / 状态 / 更新时间）。接收器没插时也会单独标出来。
 2. **双击托盘图标**打开主界面（界面是懒加载的，第一次点才创建窗口）。界面右上角会显示「监控目标」，告诉您现在实际在盯哪个耳机端点。桌面上会有两个托盘图标：耳机图标看连接状态，电量图标（可关）看电量。
 3. 在「切换规则」里选好「兜底输出设备（原扬声器不可用时）」（默认自动挑第一个非耳机的活动设备）和「回连后切到」（留空 = 自动识别耳机）；右上角「耳机连上自动切麦克风并解除静音」默认勾选，不需要自动切麦克风时取消勾选即可。
-4. 在「启动与运行」里设置 **检测间隔**、**电量间隔（分钟，0=关闭自动查询）**，按需勾选「托盘显示电量图标」「低电量提醒（20%/10%）」。
+4. 在「启动与运行」里设置 **检测间隔**、**电量间隔（分钟，0=关闭自动查询）**，按需勾选「托盘显示电量图标」「低电量提醒（20%/10%）」「启动时每天检查一次更新（只提示，不自动安装）」；需要排查问题时点「导出诊断包」。
 5. 在「手机蓝牙音频（A2DP Sink）」卡片选择已配对手机（点「刷新」重新枚举），按需勾选「耳机连上时自动连接手机」「耳机断开时同时断开」；也可随时点「立即连接 / 立即断开」。
-6. 勾上「开机自动启动」，点「保存并应用」。底部还有「立即切到所选设备」「复制日志」「打开数据目录」。
+6. 主界面「耳机麦克风」卡片可直接查看实时电平、拖动音量滑条、点击「静音 / 取消静音」（仅当前默认录音是 2.4G 耳机麦克风时可用）。
+7. 勾上「开机自动启动」，点「保存并应用」。底部还有「立即切到所选设备」「复制日志」「打开数据目录」。
 
 托盘右键菜单：V9 PRO 电量状态 / 立即获取电量 / 托盘显示电量图标 / 低电量提醒（20%/10%）/ 连接手机音频（或断开）/ 打开主界面 / 暂停监控 / 开机自动启动 / 检查更新 / 退出。关窗口不会退出程序，只隐藏。
 
@@ -203,9 +241,11 @@ C++ 版是手写 Win32 + GDI/GDI+ 混合绘制，上面那些全要自己处理�
 | 耳机断开时同时断开 | 耳机断开/接收器不在时自动断开手机音频并释放 A2DP Sink；默认开启 |
 | 手机设备 | 从 Windows 已配对设备里枚举选一个；首次找到会自动保存设备 ID 与名称 |
 | 耳机连上自动切麦克风并解除静音 | 默认开启。耳机在线时把默认录音设备切到 2.4G 耳机麦克风（排除蓝牙 Hands-Free），若静音则解除一次；断开/退出时恢复连接前的默认麦克风 |
+| 启动时每天检查一次更新（只提示，不自动安装） | 默认开启。每天最多访问一次 GitHub Releases 检查最新版本，有新版先弹窗询问是否下载更新；关闭后仍可从托盘右键「检查更新」手动检查 |
+| 导出诊断包 | 把脱敏后的日志、配置、系统/音频信息打包到桌面 zip；不联网、不录音频内容，手机名称和 ID 会替换为 `<已脱敏>` |
 | 兜底输出设备 | 原默认扬声器已被记住并优先恢复；只有原设备不可用时才切到这里，再不可用则自动挑选内置扬声器 |
 
-配置文件 `settings.ini` 就在上面说的数据目录里，键位：`OfflineId` / `OfflineName` / `OnlineId` / `PollMs` / `PauseMonitor` / `BatteryPollMin` / `ShowBatteryTray` / `LowBatteryNotify` / `PhoneAudioAuto` / `PhoneAudioDeviceId` / `PhoneAudioDeviceName` / `PhoneAudioDisconnectOffline` / `SpeakerRestoreId` / `SpeakerRestoreName` / `MicRestoreId` / `MicRestoreName` / `MicAutoSwitch`。
+配置文件 `settings.ini` 就在上面说的数据目录里，键位：`OfflineId` / `OfflineName` / `OnlineId` / `PollMs` / `PauseMonitor` / `BatteryPollMin` / `ShowBatteryTray` / `LowBatteryNotify` / `PhoneAudioAuto` / `PhoneAudioDeviceId` / `PhoneAudioDeviceName` / `PhoneAudioDisconnectOffline` / `SpeakerRestoreId` / `SpeakerRestoreName` / `MicRestoreId` / `MicRestoreName` / `MicAutoSwitch` / `AutoUpdateCheck` / `LastUpdateCheck`。
 
 ## 从源码构建
 
@@ -225,10 +265,11 @@ build.bat
   /platform:anycpu /optimize+ /win32icon:"app.ico" /win32manifest:"app.manifest" ^
   /out:"..\MCHOSE-AutoSwitch.exe" ^
   /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.Runtime.WindowsRuntime.dll ^
+  /r:System.IO.Compression.dll /r:System.IO.Compression.FileSystem.dll ^
   Program.cs ui.cs
 ```
 
-> `/win32manifest` 那一段不能省。只靠代码里 P/Invoke `SetProcessDpiAwarenessContext` 不够，在高 DPI 下整个窗口会被位图拉伸，字体发虚。`System.Runtime.WindowsRuntime.dll` 用于在运行时反射调用 WinRT 的 `AudioPlaybackConnection` / `DeviceInformation`（不需要装 Windows SDK）。
+> `/win32manifest` 那一段不能省。只靠代码里 P/Invoke `SetProcessDpiAwarenessContext` 不够，在高 DPI 下整个窗口会被位图拉伸，字体发虚。`System.Runtime.WindowsRuntime.dll` 用于在运行时反射调用 WinRT 的 `AudioPlaybackConnection` / `DeviceInformation`（不需要装 Windows SDK）；`System.IO.Compression.dll` / `System.IO.Compression.FileSystem.dll` 用于打包诊断包 zip。
 
 ### C++ 版
 
@@ -241,7 +282,7 @@ build.bat
 
 ### 云编译
 
-仓库已配好 GitHub Actions（`.github/workflows/build.yml`），push 到 `main` 或手动 `Run workflow` 就会编译两版并上传 artifact；**打 `v*` 标签会自动发 Release 并附上两个 exe**。如果仓库里设置了 `SIGN_PFX_BASE64` 和 `SIGN_PFX_PASSWORD` 两个 secrets，编译完会自动给两个 exe 做自签名（SHA-256 + 时间戳）；没设就跳过签名步骤。
+仓库已配好 GitHub Actions（`.github/workflows/build.yml`），push 到 `main` 或手动 `Run workflow` 就会编译两版并上传 artifact；**打 `v*` 标签会自动发 Release 并附上两个 exe 及对应的 `.sha256` 校验文件**。如果仓库里设置了 `SIGN_PFX_BASE64` 和 `SIGN_PFX_PASSWORD` 两个 secrets，编译完会自动给两个 exe 做自签名（SHA-256 + 时间戳）；没设就跳过签名步骤。
 
 ## 已知限制
 
@@ -252,6 +293,8 @@ build.bat
 - 耳机麦克风联动按端点名称识别（含 `MCHOSE`、排除 `Hands-Free`/`免提`）；如果换了其它型号或系统语言导致端点名称不同，需要调整匹配规则。当前无法检测耳机物理麦克风按键的位置，只自动切换默认录音设备并按静音状态解除一次静音。
 - 耳机开机后接收器要几秒才恢复回显，这段时间程序会认为「离线」，属于正常现象。
 - 部分分区的系统自带 Win11 主题差异会导致界面观感略有不同（例如按钮圆角/阴影）；复选框等个别控件仍是原生控件。
+- 自动更新依赖 GitHub Releases API 与 `api.github.com` 可访问；公司代理/离线环境会提示检查失败，不影响自动切换、电量、手机音频等功能。自动更新只替换当前版本的 exe，不会自动覆盖你的配置。
+- 诊断包默认导出到桌面（不可写时数据目录）；只导出文本信息，不包含音频录制内容，手机设备名称和 ID 会脱敏为 `<已脱敏>`。
 
 ## 自检
 
@@ -281,6 +324,14 @@ MCHOSE-AutoSwitch-Cpp.exe --probe-battery
 
 会向 V9 PRO 发送一次 `55 65 01` 并把原始回复写入日志（例如 `原始回复: 55 65 32 02` = 50%、使用中），退出码 `0` 成功 / `2` 未找到接收器或不是 V9 PRO / `3` 超时无有效回复。
 
+导出诊断包（C++ 版还支持命令行，界面打不开时也能用）：
+
+```bat
+MCHOSE-AutoSwitch-Cpp.exe --export-diagnostics
+```
+
+会在桌面生成 `MCHOSE-Diag-YYYYMMDD-HHmmss.zip` 并输出路径，退出码 `0` 成功 / `1` 失败。
+
 ## 抓包复现
 
 项目里的协议结论是用 USBPcap + 一个自写的采样器抓出来的。如果你想给自己的设备做适配，思路是：用 USBPcap 抓 `MCHOSE HUB` 与接收器的全部 HID 流量，找出周期性出现的 64 字节输出报告，那就是探针命令；再确认它的应答模式（回显 / 固定值 / 带状态位）。
@@ -291,6 +342,7 @@ MCHOSE-AutoSwitch-Cpp.exe --probe-battery
 
 ## 更新记录
 
+- **v1.3.0** — 两版新增：① **「耳机麦克风」卡片**（实时电平 + 音量滑条 + 静音按钮）：仅当前默认录音是 MCHOSE 2.4G 麦克风时启用，否则整卡置灰；`waveIn` 16 kHz/16 bit/单声道约 50 ms 刷新 RMS→dBFS→0~100%，只在主窗口可见且非最小化时采集、隐藏即释放；音量滑条调用 `SetMasterVolumeLevelScalar`（支持滚轮 ±2%），静音按钮 `SetMute` 只响应当前操作且不自动解除手动静音（下次重连仍按原规则解除一次）。② **一键导出诊断包**：桌面生成 `MCHOSE-Diag-*.zip`，含日志、脱敏配置、系统信息、音频/运行状态；手机名称和 ID 在配置、日志和端点枚举中全部替换为 `<已脱敏>`；C++ 版新增 `--export-diagnostics` 命令行入口。③ **应用内自动更新**：托盘「检查更新」+「启动时每天检查一次更新（只提示，不自动安装）」开关（默认开、每日最多一次）；发现新版先询问，下载对应 exe 与 `.sha256` 并校验 SHA-256，通过后由临时 PowerShell 助手等旧进程退出→备份 `.old`→替换→启动新版，失败自动回滚并写入 `update-failed.txt` 下次启动提示；CI 在签名后为两版生成并上传/发布 `.sha256`。④ 修复 C++ 版电平刷新时「耳机麦克风」卡片内组件闪烁：电平变化改为只重画电平条和百分比文字到独立内存位图后一次 `BitBlt`，不再直接往窗口 DC 绘制；状态/交互变化走整窗内存位图。新增配置键 `AutoUpdateCheck`、`LastUpdateCheck`；C# 构建新增 `System.IO.Compression.dll` / `System.IO.Compression.FileSystem.dll` 引用；更新了 README 截图与说明。
 - **v1.2.0** — 两版加入**扬声器/麦克风设备记忆与麦克风联动**：耳机连上时记住当前默认扬声器并切到耳机，同时自动把 Windows 默认录音设备切到 2.4G 耳机麦克风（`Mic (MCHOSE V9 PRO)`，排除蓝牙 Hands-Free），若耳麦静音则解除一次、已开启不动；断开/接收器不在/退出程序时，仅在当前默认仍是 MCHOSE 耳机扬声器或麦克风时恢复连接前记住的原设备，原扬声器不可用回退到配置的「兜底输出设备」再自动挑选内置扬声器，原麦克风不可用回退内置麦克风；暂停监控不恢复、不抢用户手动选择的其它设备。主界面「切换规则」新增「耳机连上自动切麦克风并解除静音」开关（默认开），原「断开后切换到」改名「兜底输出设备（原扬声器不可用时）」；诊断日志新增 `[麦克风]` 切换/静音/恢复记录；新增 `SpeakerRestoreId/Name`、`MicRestoreId/Name`、`MicAutoSwitch` 配置键。HID 探针、断连判定与手机音频调度均不受影响。
 - **v1.1.0** — 两版加入 **手机蓝牙音频（A2DP Sink）**：直接集成 Windows `Windows.Media.Audio.AudioPlaybackConnection`，不新增 exe；主界面新增手机音频卡片（状态、自动连接开关、耳机断开时同时断开开关、已配对手机下拉、刷新、立即连接/立即断开），托盘菜单新增手动连接/断开；耳机上线并切到耳机后自动连接已选手机，失败 2 秒间隔最多重试 3 次，耳机关机/断开/接收器不在/暂停/退出时断开并释放连接，耳机恢复后重连；支持「耳机断开时保留连接」。C# 版通过反射调用 WinRT（新增 `System.Runtime.WindowsRuntime.dll` 引用），C++ 版手写 ABI 动态调用 `combase.dll`（不依赖 MinGW 缺少的 `windows.media.audio.h`）。所有手机音频调用都在独立后台线程串行执行，不阻塞 100 ms HID 探针与断连判定。
 - **v1.0.17** — 两版电量托盘图标文字优化：字体从 Segoe UI 换成更清晰的 **Bahnschrift**（缺失时自动退回 Segoe UI），数字整体放大（两位数约 0.66×图标尺寸，三位数 0.53×，单字符 0.76×），改用 `AntiAliasGridFit` 渲染并用点对齐居中，解决小尺寸下数字发虚、偏小的问题。
